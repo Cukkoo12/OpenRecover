@@ -771,7 +771,8 @@ impl OpenRecoverApp {
             .entries
             .iter()
             .enumerate()
-            .filter_map(|(i, e)| self.selected.get(i).copied().unwrap_or(false).then(|| e.clone()))
+            .filter(|(i, _)| self.selected.get(*i).copied().unwrap_or(false))
+            .map(|(_, e)| e.clone())
             .collect();
         if chosen.is_empty() {
             return;
@@ -1580,12 +1581,12 @@ impl OpenRecoverApp {
             let rows = total_slots.div_ceil(2);
             for r in 0..rows {
                 ui.columns(2, |cols| {
-                    for c in 0..2 {
+                    for (c, col) in cols.iter_mut().enumerate() {
                         let pos = r * 2 + c;
                         if let Some(&dev_idx) = indices.get(pos) {
-                            self.render_device_card(&mut cols[c], dev_idx);
+                            self.render_device_card(col, dev_idx);
                         } else if pos == indices.len() {
-                            self.render_open_image_card_slot(&mut cols[c]);
+                            self.render_open_image_card_slot(col);
                         }
                     }
                 });

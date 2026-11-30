@@ -162,7 +162,7 @@ pub fn parse_boot_sector(boot: &[u8]) -> io::Result<NtfsVolumeInfo> {
     } else {
         ((cpr_raw as u64) * cluster_size) as usize
     };
-    if record_size < 512 || record_size > 16384 {
+    if !(512..=16384).contains(&record_size) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "Unsupported MFT record size",
@@ -277,8 +277,10 @@ fn parse_compact_record(buf: &[u8]) -> Option<(u64, CompactRecord)> {
                 let byte_len = fname_len * 2;
                 if abs + 66 + byte_len <= off + rec_len && fname_len > 0 {
                     let u16s: Vec<u16> = buf[abs + 66..abs + 66 + byte_len]
-                        .chunks_exact(2)
-                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|c| u16::from_le_bytes(*c))
                         .collect();
                     let fname = String::from_utf16_lossy(&u16s);
                     if fname != "." && fname != ".." {
@@ -319,16 +321,20 @@ fn parse_compact_record(buf: &[u8]) -> Option<(u64, CompactRecord)> {
     ))
 }
 
+/// One non-resident `$DATA` attribute piece: (starting VCN, runs, data size,
+/// compressed, compression unit in clusters).
+type NonResidentSegment = (u64, Vec<(Option<u64>, u64)>, u64, bool, u64);
+
 /// Extract the unnamed `$DATA` stream spec from an MFT record (and optional extension records).
 fn parse_unnamed_data_spec(
     buf: &[u8],
-    cluster_size: u64,
     total_clusters: u64,
     ext_reader: Option<&dyn Fn(u64) -> Option<Vec<u8>>>,
 ) -> Option<DataStreamSpec> {
     let first_attr = u16::from_le_bytes([buf[20], buf[21]]) as usize;
     let mut off = first_attr;
-    let mut non_res_segments: Vec<(u64, Vec<(Option<u64>, u64)>, u64, bool, u64)> = Vec::new();
+    // (starting VCN, runs, data size, compressed, compression unit clusters)
+    let mut non_res_segments: Vec<NonResidentSegment> = Vec::new();
     let mut attr_list_entries: Vec<u64> = Vec::new();
 
     while off + 16 <= buf.len() {
@@ -404,7 +410,7 @@ fn parse_unnamed_data_spec(
     if let Some(reader) = ext_reader {
         for ext_seg in attr_list_entries {
             if let Some(ext_buf) = reader(ext_seg) {
-                if let Some(ext_spec) = parse_unnamed_data_spec(&ext_buf, cluster_size, total_clusters, None) {
+                if let Some(ext_spec) = parse_unnamed_data_spec(&ext_buf, total_clusters, None) {
                     if ext_spec.resident.is_some() && non_res_segments.is_empty() {
                         return Some(ext_spec);
                     }
@@ -595,7 +601,7 @@ fn read_volume_bitmap(
     if !apply_usa_fixup(&mut rec, info.sector_size as usize) {
         return None;
     }
-    let spec = parse_unnamed_data_spec(&rec, info.cluster_size, info.total_clusters, None)?;
+    let spec = parse_unnamed_data_spec(&rec, info.total_clusters, None)?;
     if let Some(inline) = spec.resident {
         return Some(inline);
     }
@@ -621,7 +627,7 @@ pub fn scan_ntfs(
         ));
     }
 
-    let mft_spec = parse_unnamed_data_spec(&mft0, info.cluster_size, info.total_clusters, None)
+    let mft_spec = parse_unnamed_data_spec(&mft0, info.total_clusters, None)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Cannot locate $MFT $DATA runs"))?;
     let mut mft_runs = mft_spec.runs;
     let mft_size = mft_spec.size;
@@ -669,7 +675,7 @@ pub fn scan_ntfs(
         {
             if apply_usa_fixup(&mut ext_buf, info.sector_size as usize) {
                 if let Some(ext_spec) =
-                    parse_unnamed_data_spec(&ext_buf, info.cluster_size, info.total_clusters, None)
+                    parse_unnamed_data_spec(&ext_buf, info.total_clusters, None)
                 {
                     mft_runs.extend(ext_spec.runs);
                 }
@@ -715,7 +721,7 @@ pub fn scan_ntfs(
             }
         }
         seg += count as u64;
-        if seg % 65536 == 0 || seg >= total_segments {
+        if seg.is_multiple_of(65536) || seg >= total_segments {
             let frac = (seg as f32 / total_segments.max(1) as f32) * 0.6;
             progress_cb(ScanEvent::Progress {
                 stage: "MFT".to_string(),
@@ -757,7 +763,7 @@ pub fn scan_ntfs(
             continue;
         };
         let Some(spec) =
-            parse_unnamed_data_spec(&rec_buf, info.cluster_size, info.total_clusters, Some(&read_mft_seg))
+            parse_unnamed_data_spec(&rec_buf, info.total_clusters, Some(&read_mft_seg))
         else {
             continue;
         };

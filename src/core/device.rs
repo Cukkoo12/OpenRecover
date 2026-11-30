@@ -244,7 +244,7 @@ impl BlockDevice for CachedBlockDevice {
             let align = (self.inner.sector_size().max(512)) as u64;
             let aligned_start = (offset / align) * align;
             let end = offset + target_len as u64;
-            let aligned_end = ((end + align - 1) / align) * align;
+            let aligned_end = end.div_ceil(align) * align;
             let raw_len = (aligned_end - aligned_start) as usize;
             let raw = self.inner.read_at(aligned_start, raw_len)?;
             let head = (offset - aligned_start) as usize;
@@ -380,8 +380,10 @@ pub fn parse_partitions(dev: &dyn BlockDevice) -> Vec<PartitionEntry> {
                         continue;
                     }
                     let name_u16: Vec<u16> = e[56..128]
-                        .chunks_exact(2)
-                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|c| u16::from_le_bytes(*c))
                         .take_while(|&v| v != 0)
                         .collect();
                     let label = String::from_utf16_lossy(&name_u16);
@@ -733,7 +735,7 @@ mod win {
             } else {
                 len
             };
-            let aligned_end = ((offset + req_len as u64 + align - 1) / align) * align;
+            let aligned_end = (offset + req_len as u64).div_ceil(align) * align;
             let read_len = (aligned_end - aligned_start) as usize;
 
             let mut raw = vec![0u8; read_len];

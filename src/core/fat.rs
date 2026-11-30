@@ -127,7 +127,7 @@ fn read_exfat_bitmap(
     let mut found = None;
     'dirs: for c in root_chain {
         let dir = cluster_bytes(c)?;
-        for e in dir.chunks_exact(32) {
+        for e in dir.as_chunks::<32>().0 {
             match e[0] {
                 0x00 => break 'dirs,
                 0x81 => {
@@ -223,7 +223,7 @@ pub fn scan_exfat(
 
         let dir_clusters = if dir_nofat {
             let cnt = dir_len_opt
-                .map(|l| ((l + cluster_size - 1) / cluster_size).max(1) as usize)
+                .map(|l| l.div_ceil(cluster_size).max(1) as usize)
                 .unwrap_or(1)
                 .min(512);
             (0..cnt).map(|i| dir_clus + i as u32).collect()
@@ -274,7 +274,7 @@ pub fn scan_exfat(
                             if ne[0] != 0xC1 && ne[0] != 0x41 {
                                 break;
                             }
-                            for pair in ne[2..32].chunks_exact(2) {
+                            for pair in ne[2..32].as_chunks::<2>().0 {
                                 if utf16_chars.len() >= name_len {
                                     break;
                                 }
@@ -447,7 +447,7 @@ pub fn scan_fat32(
         }
 
         let mut lfn_parts: Vec<Vec<u16>> = Vec::new();
-        for e in dir_bytes.chunks_exact(32) {
+        for e in dir_bytes.as_chunks::<32>().0 {
             let first = e[0];
             if first == 0x00 {
                 break;
@@ -574,7 +574,7 @@ fn build_fat_payload(
     if first_cluster < 2 || (first_cluster as u64) >= cluster_count + 2 {
         return (FileHealth::PartialOrCorrupted, FilePayload::Empty);
     }
-    let needed_clusters = ((file_size + cluster_size - 1) / cluster_size).max(1) as usize;
+    let needed_clusters = file_size.div_ceil(cluster_size).max(1) as usize;
     let chain = if assume_contiguous {
         (0..needed_clusters)
             .map(|i| first_cluster + i as u32)

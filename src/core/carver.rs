@@ -509,8 +509,8 @@ fn carve_ole(dev: &dyn BlockDevice, start: u64) -> Option<(&'static str, &'stati
         }
         highest = highest.max(u64::from(fs));
         let fat = dev.read_at(sector_off(fs), sector as usize).ok()?;
-        for (i, e) in fat.chunks_exact(4).enumerate() {
-            if u32::from_le_bytes(e.try_into().ok()?) != 0xFFFF_FFFF {
+        for (i, e) in fat.as_chunks::<4>().0.iter().enumerate() {
+            if u32::from_le_bytes(*e) != 0xFFFF_FFFF {
                 highest = highest.max((k as u64) * (sector / 4) + i as u64);
             }
         }
@@ -522,12 +522,16 @@ fn carve_ole(dev: &dyn BlockDevice, start: u64) -> Option<(&'static str, &'stati
 
     let dir = dev.read_at(sector_off(dir_start), sector as usize).ok()?;
     let names: Vec<String> = dir
-        .chunks_exact(128)
+        .as_chunks::<128>()
+        .0
+        .iter()
         .map(|e| {
             let len = (u16::from_le_bytes([e[64], e[65]]) as usize).min(64) / 2;
             let units: Vec<u16> = e[..len * 2]
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
                 .take_while(|&c| c != 0)
                 .collect();
             String::from_utf16_lossy(&units)
@@ -574,7 +578,7 @@ fn carve_tiff_raw(dev: &dyn BlockDevice, sec: &[u8], start: u64) -> Option<(&'st
     let (mut strip_offs, mut strip_lens): (Vec<u64>, Vec<u64>) = (Vec::new(), Vec::new());
 
     while let Some(ifd) = queue.pop() {
-        if ifd < 8 || ifd > MAX_CARVE_RAW || !seen.insert(ifd) || seen.len() > 64 {
+        if !(8..=MAX_CARVE_RAW).contains(&ifd) || !seen.insert(ifd) || seen.len() > 64 {
             continue;
         }
         let head = dev.read_at(start + ifd, 2).ok()?;
@@ -776,6 +780,7 @@ fn detect_at(
 }
 
 /// Scans every sector start of one block read from `block_off` and records each hit.
+#[allow(clippy::too_many_arguments)]
 fn scan_block(
     dev: &dyn BlockDevice,
     block_off: u64,

@@ -244,7 +244,7 @@ fn shift_extents_by(entries: &mut [RecoveredEntry], base_offset: u64) {
             compression_unit_bytes,
         } = e.payload
         {
-            if unit_bytes > 1 && base_offset % unit_bytes == 0 {
+            if unit_bytes > 1 && base_offset.is_multiple_of(unit_bytes) {
                 let delta_units = base_offset / unit_bytes;
                 for (lcn_opt, _) in runs.iter_mut() {
                     if let Some(lcn) = lcn_opt {

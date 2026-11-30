@@ -162,7 +162,7 @@ pub fn find_lost_partitions(
         if buf.is_empty() {
             break;
         }
-        for (i, sec) in buf.chunks_exact(SECTOR as usize).enumerate() {
+        for (i, sec) in buf.as_chunks::<512>().0.iter().enumerate() {
             let Some(boot) = parse_boot(sec) else { continue };
             let at = offset + i as u64 * SECTOR;
             if let Some(p) = resolve(dev, at, &boot, &found) {

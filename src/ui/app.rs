@@ -15,6 +15,7 @@ use crate::core::types::{
     RecoveredEntry, ScanEvent, ScanMode,
 };
 use crate::core::imaging::{create_image, ImageSummary};
+use crate::core::session::{load_session, save_session};
 use crate::core::lost_partitions::{as_devices, find_lost_partitions, FoundPartition};
 use crate::core::{run_scan, FolderNode};
 use crate::i18n::Lang;
@@ -587,6 +588,108 @@ impl OpenRecoverApp {
         } else {
             self.img_rx = Some(rx);
         }
+    }
+
+    /// Saves the current results to a `.orscan` file the user picks.
+    fn save_scan_dialog(&mut self) {
+        let tr = self.lang.is_tr();
+        let Some(device) = self.selected_device_idx.and_then(|i| self.devices.get(i)) else {
+            return;
+        };
+        let default_name = format!(
+            "{}_scan.orscan",
+            crate::core::recover::sanitize_component(&short_device_title(device)).replace(' ', "_")
+        );
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("OpenRecover scan", &["orscan"])
+            .set_file_name(default_name)
+            .save_file()
+        else {
+            return;
+        };
+        let result = save_session(
+            &path,
+            device,
+            self.scan_elapsed.unwrap_or(0.0),
+            &self.scan_warnings,
+            &self.entries,
+        );
+        self.home_notice = Some(match (result, tr) {
+            (Ok(()), true) => format!("Tarama kaydedildi: {}", path.display()),
+            (Ok(()), false) => format!("Scan saved: {}", path.display()),
+            (Err(e), true) => format!("Tarama kaydedilemedi: {}", e),
+            (Err(e), false) => format!("Could not save the scan: {}", e),
+        });
+    }
+
+    /// Opens a `.orscan` file and shows its results as if the scan just finished.
+    fn open_scan_dialog(&mut self) {
+        let tr = self.lang.is_tr();
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("OpenRecover scan", &["orscan"])
+            .pick_file()
+        else {
+            return;
+        };
+        let session = match load_session(&path) {
+            Ok(s) => s,
+            Err(e) => {
+                self.scan_error = Some(if tr {
+                    format!("Tarama dosyası açılamadı: {}", e)
+                } else {
+                    format!("Could not open the scan file: {}", e)
+                });
+                self.show_home = true;
+                return;
+            }
+        };
+
+        // Reuse the matching source if it is already listed, otherwise add it.
+        let dev = session.device;
+        let idx = self
+            .devices
+            .iter()
+            .position(|d| {
+                d.raw_device_path == dev.raw_device_path
+                    && d.base_offset == dev.base_offset
+                    && d.part_length == dev.part_length
+            })
+            .unwrap_or_else(|| {
+                self.devices.push(dev.clone());
+                self.devices.len() - 1
+            });
+        self.selected_device_idx = Some(idx);
+
+        self.active_reader = open_device_reader(&dev).ok();
+        self.scan_warnings = session.warnings;
+        if self.active_reader.is_none() {
+            self.scan_warnings.push(if tr {
+                format!("Kaynak şu an açılamıyor ({}). Önizleme ve kurtarma için diski / imajı bağlayın.", dev.display_name)
+            } else {
+                format!("The source cannot be opened right now ({}). Connect the disk / image to preview and recover.", dev.display_name)
+            });
+        }
+        self.selected = vec![false; session.entries.len()];
+        self.folder_tree = FolderNode::build(&session.entries);
+        self.entries = session.entries;
+        self.scan_elapsed = Some(session.elapsed_secs);
+        self.scan_found = self.entries.len();
+        self.scan_error = None;
+        self.home_notice = Some(if tr {
+            format!("Tarama açıldı: {}", path.display())
+        } else {
+            format!("Scan opened: {}", path.display())
+        });
+        self.focused_entry_idx = None;
+        self.drawer_last_idx = None;
+        self.preview = PreviewData::None;
+        self.recover_summary = None;
+        self.recover_error = None;
+        self.active_folder_filter = None;
+        self.selected_count = 0;
+        self.selected_bytes = 0;
+        self.filters_dirty = true;
+        self.show_home = false;
     }
 
     fn poll_scan(&mut self) {
@@ -1164,6 +1267,10 @@ impl OpenRecoverApp {
                         }
 
                         if !self.scanning {
+                            let open_scan = if self.lang.is_tr() { "Tarama Aç" } else { "Open Scan" };
+                            if subtle_button(ui, open_scan).clicked() {
+                                self.open_scan_dialog();
+                            }
                             if subtle_button(ui, self.lang.btn_open_img()).clicked() {
                                 self.open_image_dialog();
                             }
@@ -1864,6 +1971,10 @@ impl OpenRecoverApp {
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let save_label = if self.lang.is_tr() { "Taramayı Kaydet" } else { "Save Scan" };
+                if subtle_button(ui, save_label).clicked() {
+                    self.save_scan_dialog();
+                }
                 if subtle_button(ui, self.lang.btn_clear_sel()).clicked() {
                     self.selected.fill(false);
                     self.recompute_selection_stats();
@@ -1929,9 +2040,12 @@ impl OpenRecoverApp {
             .active_folder_filter
             .as_ref()
             .is_some_and(|fp| !fp.is_empty());
-        if has_active_folder || !self.scan_warnings.is_empty() {
+        if has_active_folder || !self.scan_warnings.is_empty() || self.home_notice.is_some() {
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
+                if let Some(note) = &self.home_notice {
+                    ui.label(RichText::new(note).size(11.5).color(EMERALD));
+                }
                 if let Some(ref fp) = self.active_folder_filter {
                     if !fp.is_empty() {
                         pill_badge(ui, fp, ACCENT, ACCENT_SOFT, BORDER_SUBTLE);

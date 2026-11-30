@@ -6,6 +6,7 @@ pub mod lost_partitions;
 pub mod ntfs;
 pub mod recover;
 pub mod recycle;
+pub mod session;
 pub mod types;
 
 use std::collections::BTreeMap;

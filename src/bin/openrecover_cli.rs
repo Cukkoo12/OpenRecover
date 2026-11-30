@@ -9,6 +9,7 @@ use openrecover::core::imaging::create_image;
 use openrecover::core::lost_partitions::{as_devices, find_lost_partitions, probe_at};
 use openrecover::core::recover::recover_entries;
 use openrecover::core::run_scan;
+use openrecover::core::session::save_session;
 use openrecover::core::types::{
     format_bytes, BusKind, DeviceInfo, FileSystemKind, RecoverEvent, ScanEvent, ScanMode,
 };
@@ -17,7 +18,7 @@ fn print_usage() {
     println!("OpenRecover CLI v{}", env!("CARGO_PKG_VERSION"));
     println!("Usage:");
     println!("  openrecover-cli list");
-    println!("  openrecover-cli scan <source> [--mode quick|carve|combined] [--at <offset>] [--filter <substr>] [--out <dest_dir>]");
+    println!("  openrecover-cli scan <source> [--mode quick|carve|combined] [--at <offset>] [--filter <substr>] [--out <dest_dir>] [--save <scan.orscan>]");
     println!("  openrecover-cli find-partitions <source>");
     println!("  openrecover-cli image <source> <output.img>");
     println!("Examples:");
@@ -159,6 +160,7 @@ fn scan_cmd(args: &[String]) {
     let mut filter: Option<String> = None;
     let mut out_dir: Option<PathBuf> = None;
     let mut at: Option<u64> = None;
+    let mut save_to: Option<PathBuf> = None;
 
     let mut i = 3;
     while i < args.len() {
@@ -177,6 +179,10 @@ fn scan_cmd(args: &[String]) {
             }
             "--out" if i + 1 < args.len() => {
                 out_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--save" if i + 1 < args.len() => {
+                save_to = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             "--at" if i + 1 < args.len() => {
@@ -234,6 +240,12 @@ fn scan_cmd(args: &[String]) {
     };
     for w in &warnings {
         eprintln!("Note: {}", w);
+    }
+    if let Some(path) = &save_to {
+        match save_session(path, &device, elapsed_secs, &warnings, &entries) {
+            Ok(()) => println!("Scan saved: {} (open it in the GUI with \"Open Scan\")", path.display()),
+            Err(e) => eprintln!("Could not save the scan: {}", e),
+        }
     }
     let matched: Vec<_> = entries
         .into_iter()

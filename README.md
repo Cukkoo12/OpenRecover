@@ -55,6 +55,7 @@ Geliştirirken yapay zekâ desteği (Claude) kullandım ve bunu saklamıyorum. K
 - **Geri Dönüşüm Kutusu:** Boşaltılmış Geri Dönüşüm Kutusundaki `$R…` dosyalarına orijinal adları ve klasörleri geri verilir.
 - **Kurtarma Raporu:** Her kurtarmada hedef klasöre dosya dosya durum, boyut ve hata nedenini içeren bir CSV rapor yazılır. Önceki kurtarmaların üzerine asla yazılmaz.
 - **Tarihler ve Sıralama:** "Değiştirilme" sütunu, tüm sütunlara göre sıralama; kurtarılan dosyalar orijinal tarihlerini korur.
+- **Klasör Tara:** Bir klasör seçin (ör. Masaüstü); klasörün sürücüsü hızlı taranır ve sonuçlar doğrudan o klasör ve alt klasörleriyle açılır. Sonuç ekranındaki klasör ağacında da klasör klasör gezinebilirsiniz.
 - **Taramayı Kaydet / Aç:** Uzun taramalar `.orscan` dosyasına kaydedilip sonra yeniden açılabilir.
 - **Kurtarma Öncesi Canlı Önizleme:** Fotoğraflar (`PNG`, `JPG`, `GIF`, `BMP`, `WEBP`), UTF-8 metin/JSON/kod dosyaları ve Hex dökümü uygulama içinden canlı görüntülenir.
 - **Aynı Disk Koruması:** Taranan diskin (harf atanmamış fiziksel diskler dahil) üzerine kurtarma veya imaj yazmayı engeller.
@@ -139,6 +140,7 @@ I built it with AI assistance (Claude) and I don't hide that. The code is open, 
 - **Recycle Bin:** Files from an emptied Recycle Bin (`$R…`) get their original names and folders back.
 - **Recovery Report:** Every recovery writes a CSV to the destination with per-file status, size and error reason. Earlier recoveries are never overwritten.
 - **Dates & Sorting:** "Modified" column, sort by any column; recovered files keep their original modified time.
+- **Scan a Folder:** Pick a folder (e.g. Desktop); its drive gets a quick scan and the results open filtered to that folder and its subfolders. You can also browse folder by folder in the results' folder tree.
 - **Save / Open Scans:** Long scans can be saved as `.orscan` and reopened later.
 - **Live Preview Before Recovery:** Renders recovered photos (`PNG`, `JPG`, `GIF`, `BMP`, `WEBP`), UTF-8 text/JSON/code files, and Hex/ASCII headers inside the UI.
 - **Same-Disk Safety Guard:** Blocks recovering or imaging onto the disk being scanned, including physical disks without a drive letter.

@@ -163,6 +163,22 @@ impl Lang {
         }
     }
 
+    pub fn btn_scan_folder(self) -> &'static str {
+        if self.is_tr() {
+            "Klasör Tara"
+        } else {
+            "Scan a Folder"
+        }
+    }
+
+    pub fn scan_folder_hint(self) -> &'static str {
+        if self.is_tr() {
+            "Bir klasör seçin: klasörün bulunduğu sürücü hızlı taranır ve sonuçlar yalnızca o klasör ve alt klasörleriyle açılır. Silinen dosyalar sürücü genelindeki kayıtlarda tutulduğu için tarama sürücünün kayıtlarının tamamını okur."
+        } else {
+            "Pick a folder: its drive gets a quick scan and the results open filtered to that folder and its subfolders. Deleted files are recorded drive-wide, so the scan reads all of the drive's records."
+        }
+    }
+
     pub fn btn_find_partitions(self) -> &'static str {
         if self.is_tr() {
             "Kayıp Bölüm Ara"

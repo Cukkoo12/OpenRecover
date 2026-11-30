@@ -584,6 +584,35 @@ pub fn inspect_image_file(path: &Path) -> io::Result<Vec<DeviceInfo>> {
     Ok(out)
 }
 
+/// Maps a folder on a mounted drive to (index into `devices`, folder path inside
+/// that volume using `/`, e.g. `Users/me/Desktop`). The longest matching mount
+/// point wins, so folder-mounted volumes are found too. The volume root gives "".
+///
+/// Deleted files are only listed in the volume-wide MFT / FAT, not inside their
+/// old folder, so "scan this folder" means: scan its volume, show that subtree.
+pub fn locate_folder(devices: &[DeviceInfo], folder: &Path) -> Option<(usize, String)> {
+    let raw = folder.to_string_lossy().replace('/', "\\");
+    let path = raw.strip_prefix("\\\\?\\").unwrap_or(&raw);
+    let path_lower = path.to_lowercase();
+    let (idx, mount_len) = devices
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| d.bus_kind != BusKind::ImageFile && !d.is_physical_partition)
+        .filter_map(|(i, d)| {
+            let m = d
+                .mount_point
+                .as_deref()?
+                .trim_end_matches('\\')
+                .to_lowercase();
+            let rest = path_lower.strip_prefix(&m)?;
+            (rest.is_empty() || rest.starts_with('\\')).then_some((i, m.chars().count()))
+        })
+        .max_by_key(|&(_, len)| len)?;
+    let inside: String = path.chars().skip(mount_len).collect();
+    let rel = inside.trim_matches('\\').replace('\\', "/");
+    Some((idx, rel))
+}
+
 /// Drive-letter prefix comparison, used when the volume APIs are unavailable.
 fn mount_prefix_matches(mount: &str, dest_dir: &Path) -> bool {
     let src_prefix = mount.trim_end_matches(['\\', '/']).to_ascii_uppercase();
@@ -1399,5 +1428,51 @@ mod resilient_tests {
         }));
         assert_eq!(dev.read_at(512, 4096).unwrap().len(), 488);
         assert_eq!(dev.unreadable_sectors(), 0);
+    }
+}
+
+#[cfg(test)]
+mod locate_folder_tests {
+    use super::*;
+
+    fn vol(mount: &str) -> DeviceInfo {
+        DeviceInfo {
+            id: format!("vol:{}", mount),
+            display_name: mount.into(),
+            mount_point: Some(mount.into()),
+            volume_label: String::new(),
+            fs_kind: FileSystemKind::Ntfs,
+            bus_kind: BusKind::Nvme,
+            is_removable: false,
+            is_physical_partition: false,
+            total_bytes: 0,
+            free_bytes: 0,
+            sector_size: 512,
+            base_offset: 0,
+            part_length: 0,
+            raw_device_path: String::new(),
+            physical_disk_number: None,
+        }
+    }
+
+    #[test]
+    fn folder_maps_to_its_volume_and_inner_path() {
+        let devices = vec![vol(r"C:\"), vol(r"D:\"), vol(r"C:\Mount\Data\")];
+        let at = |p: &str| locate_folder(&devices, Path::new(p));
+
+        assert_eq!(
+            at(r"C:\Users\Musa\Desktop"),
+            Some((0, "Users/Musa/Desktop".into()))
+        );
+        assert_eq!(
+            at(r"c:\users\Musa\Masaüstü\"),
+            Some((0, "users/Musa/Masaüstü".into()))
+        );
+        assert_eq!(at(r"D:\"), Some((1, String::new())));
+        // A volume mounted into a folder wins over the drive that holds the folder.
+        assert_eq!(at(r"C:\Mount\Data\Photos"), Some((2, "Photos".into())));
+        // "C:\Mount\DataOld" is not inside the "C:\Mount\Data" mount point.
+        assert_eq!(at(r"C:\Mount\DataOld"), Some((0, "Mount/DataOld".into())));
+        assert_eq!(at(r"E:\Nothing"), None);
     }
 }

@@ -6,8 +6,8 @@ use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke, TextureHandle,
 use egui_extras::{Column, TableBuilder};
 
 use crate::core::device::{
-    enumerate_devices, inspect_image_file, is_elevated, is_same_volume, open_device_reader,
-    relaunch_as_admin, BlockDevice,
+    enumerate_devices, inspect_image_file, is_elevated, is_same_volume, locate_folder,
+    open_device_reader, relaunch_as_admin, BlockDevice,
 };
 use crate::core::imaging::{create_image, ImageSummary};
 use crate::core::lost_partitions::{as_devices, find_lost_partitions, FoundPartition};
@@ -189,6 +189,9 @@ pub struct OpenRecoverApp {
     img_out: Option<PathBuf>,
     busy_task: BusyTask,
 
+    // Folder picked with "Scan a Folder": applied as the folder filter once the scan ends
+    pending_folder: Option<String>,
+
     // Width the top bar's right-hand buttons used last frame
     top_right_width: f32,
 
@@ -301,6 +304,7 @@ impl OpenRecoverApp {
             same_vol_cache: None,
             sort: None,
             top_right_width: 480.0,
+            pending_folder: None,
             part_rx: None,
             part_parent: None,
             home_notice: None,
@@ -354,6 +358,8 @@ impl OpenRecoverApp {
         self.show_home = false;
         self.scanning = true;
         self.busy_task = BusyTask::Scan;
+        // A folder filter only applies to the scan "Scan a Folder" starts right after.
+        self.pending_folder = None;
         self.scan_error = None;
         self.home_notice = None;
         self.scan_warnings.clear();
@@ -707,6 +713,33 @@ impl OpenRecoverApp {
         self.show_home = false;
     }
 
+    /// "Scan a Folder": deleted files are listed volume-wide, so scan the volume
+    /// that holds the folder (quick scan) and open the results filtered to it.
+    fn scan_folder_dialog(&mut self, ctx: &egui::Context) {
+        let tr = self.lang.is_tr();
+        let Some(folder) = rfd::FileDialog::new().pick_folder() else {
+            return;
+        };
+        let Some((idx, rel)) = locate_folder(&self.devices, &folder) else {
+            self.scan_error = Some(if tr {
+                format!(
+                    "{} bağlı bir sürücüde bulunamadı. Sürücüyü veya imajı kaynak listesinden seçin.",
+                    folder.display()
+                )
+            } else {
+                format!(
+                    "{} is not on a mounted drive. Pick the drive or image from the source list instead.",
+                    folder.display()
+                )
+            });
+            return;
+        };
+        self.selected_device_idx = Some(idx);
+        self.scan_mode = ScanMode::QuickTree;
+        self.start_scan(ctx);
+        self.pending_folder = Some(rel);
+    }
+
     fn poll_scan(&mut self) {
         let mut done = false;
         if let Some(ref rx) = self.scan_rx {
@@ -736,12 +769,16 @@ impl OpenRecoverApp {
                         self.selected = vec![false; entries.len()];
                         self.folder_tree = FolderNode::build(&entries);
                         self.entries = entries;
+                        if let Some(folder) = self.pending_folder.take() {
+                            self.active_folder_filter = (!folder.is_empty()).then_some(folder);
+                        }
                         self.filters_dirty = true;
                         done = true;
                     }
                     ScanEvent::Failed(err) => {
                         self.scanning = false;
                         self.scan_error = Some(err);
+                        self.pending_folder = None;
                         done = true;
                     }
                 }
@@ -887,10 +924,8 @@ impl OpenRecoverApp {
                 continue;
             }
             if let Some(fp) = folder {
-                if !fp.is_empty()
-                    && e.folder_path != fp
-                    && !e.folder_path.starts_with(&format!("{}/", fp))
-                {
+                // Case-insensitive like Windows: a picked folder may differ in case.
+                if !fp.is_empty() && !in_folder(&e.folder_path, fp) {
                     continue;
                 }
             }
@@ -1557,6 +1592,12 @@ impl OpenRecoverApp {
                                                     self.start_scan(ctx);
                                                 }
                                                 ui.add_space(6.0);
+                                                if subtle_button(ui, self.lang.btn_scan_folder())
+                                                    .on_hover_text(self.lang.scan_folder_hint())
+                                                    .clicked()
+                                                {
+                                                    self.scan_folder_dialog(ctx);
+                                                }
                                                 let search = ui.add_enabled_ui(can_start, |ui| {
                                                     subtle_button(
                                                         ui,
@@ -2723,6 +2764,15 @@ fn short_device_title(dev: &DeviceInfo) -> String {
         return drive.to_string();
     }
     dev.display_name.clone()
+}
+
+/// `folder_path` equals `folder` or lies below it, ignoring ASCII case.
+fn in_folder(folder_path: &str, folder: &str) -> bool {
+    let n = folder.len();
+    folder_path.len() >= n
+        && folder_path.is_char_boundary(n)
+        && folder_path[..n].eq_ignore_ascii_case(folder)
+        && (folder_path.len() == n || folder_path.as_bytes()[n] == b'/')
 }
 
 /// `short_device_title` cut to `max` characters with an ellipsis, for pills

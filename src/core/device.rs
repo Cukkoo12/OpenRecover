@@ -489,11 +489,8 @@ pub fn inspect_image_file(path: &Path) -> io::Result<Vec<DeviceInfo>> {
     Ok(out)
 }
 
-/// Prevent overwriting deleted files by checking whether destination sits on the scanned drive.
-pub fn is_same_volume(source: &DeviceInfo, dest_dir: &Path) -> bool {
-    let Some(ref mount) = source.mount_point else {
-        return false;
-    };
+/// Drive-letter prefix comparison, used when the volume APIs are unavailable.
+fn mount_prefix_matches(mount: &str, dest_dir: &Path) -> bool {
     let src_prefix = mount.trim_end_matches(['\\', '/']).to_ascii_uppercase();
     if src_prefix.len() < 2 {
         return false;
@@ -504,6 +501,39 @@ pub fn is_same_volume(source: &DeviceInfo, dest_dir: &Path) -> bool {
         dst_str = stripped.to_string();
     }
     dst_str.starts_with(&src_prefix)
+}
+
+/// Decides whether writing into `dest_dir` could overwrite the data being recovered.
+///
+/// - Mounted volume as source: blocked when the destination is on the same volume,
+///   compared by volume GUID so folder mount points are caught too.
+/// - Whole physical disk / unmounted partition as source: blocked when the
+///   destination lives anywhere on that physical disk. These have no drive letter,
+///   so the old letter check let `C:\Restored` through while scanning the disk
+///   that holds C:.
+/// - Disk image files are plain files and can be recovered next to themselves.
+pub fn is_same_volume(source: &DeviceInfo, dest_dir: &Path) -> bool {
+    if source.bus_kind == BusKind::ImageFile {
+        return false;
+    }
+    let dest = volume_identity(dest_dir);
+
+    if let Some(mount) = source.mount_point.as_deref() {
+        if mount_prefix_matches(mount, dest_dir) {
+            return true;
+        }
+        if let (Some((dest_vol, _)), Some((src_vol, _))) =
+            (dest.as_ref(), volume_identity(Path::new(mount)))
+        {
+            return *dest_vol == src_vol;
+        }
+        return false;
+    }
+
+    match (source.physical_disk_number, dest) {
+        (Some(src_disk), Some((_, Some(dest_disk)))) => src_disk == dest_disk,
+        _ => false,
+    }
 }
 
 // ======================= WINDOWS RAW DEVICE & ENUMERATION =======================
@@ -521,7 +551,7 @@ mod win {
         BusTypeAta, BusTypeAtapi, BusTypeFileBackedVirtual, BusTypeMmc, BusTypeNvme, BusTypeSas,
         BusTypeSata, BusTypeScsi, BusTypeSd, BusTypeSpaces, BusTypeUsb, CreateFileW,
         GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDriveStringsW, GetVolumeInformationW,
-        ReadFile, SetFilePointerEx, FILE_ATTRIBUTE_NORMAL, FILE_BEGIN, FILE_SHARE_DELETE,
+        GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, ReadFile, SetFilePointerEx, FILE_ATTRIBUTE_NORMAL, FILE_BEGIN, FILE_SHARE_DELETE,
         FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
     use windows_sys::Win32::System::Ioctl::{
@@ -727,6 +757,59 @@ mod win {
         } else {
             None
         }
+    }
+
+    /// Volume GUID path (lowercased `\\?\volume{...}\`) and physical disk number of
+    /// the volume that holds `path`. Works for paths that do not exist yet, for
+    /// folder mount points and without Administrator rights.
+    pub fn volume_identity(path: &Path) -> Option<(String, Option<u32>)> {
+        let abs = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir().ok()?.join(path)
+        };
+        let mut probe = abs.as_path();
+        while !probe.exists() {
+            probe = probe.parent()?;
+        }
+
+        let wide = to_wide(&probe.to_string_lossy());
+        let mut root = vec![0u16; 1024];
+        if unsafe { GetVolumePathNameW(wide.as_ptr(), root.as_mut_ptr(), root.len() as u32) } == 0 {
+            return None;
+        }
+        let mut guid = vec![0u16; 128];
+        if unsafe {
+            GetVolumeNameForVolumeMountPointW(root.as_ptr(), guid.as_mut_ptr(), guid.len() as u32)
+        } == 0
+        {
+            return None;
+        }
+        let end = guid.iter().position(|&c| c == 0).unwrap_or(guid.len());
+        let guid = String::from_utf16_lossy(&guid[..end]).to_ascii_lowercase();
+
+        // The volume device is the GUID path without its trailing backslash.
+        let h = unsafe {
+            CreateFileW(
+                to_wide(guid.trim_end_matches('\\')).as_ptr(),
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                null(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                null_mut(),
+            )
+        };
+        let disk = if h != INVALID_HANDLE_VALUE && !h.is_null() {
+            let d = query_device_number(h);
+            unsafe {
+                CloseHandle(h);
+            }
+            d
+        } else {
+            None
+        };
+        Some((guid, disk))
     }
 
     fn query_bus_type(handle: HANDLE) -> (BusKind, bool, String) {
@@ -992,7 +1075,14 @@ mod win {
 }
 
 #[cfg(windows)]
-pub use win::{enumerate_devices, is_elevated, relaunch_as_admin, WindowsRawDevice};
+pub use win::{
+    enumerate_devices, is_elevated, relaunch_as_admin, volume_identity, WindowsRawDevice,
+};
+
+#[cfg(not(windows))]
+pub fn volume_identity(_path: &Path) -> Option<(String, Option<u32>)> {
+    None
+}
 
 #[cfg(not(windows))]
 pub fn is_elevated() -> bool {
@@ -1070,4 +1160,57 @@ pub fn enumerate_devices() -> Vec<DeviceInfo> {
         }
     }
     devices
+}
+
+#[cfg(all(test, windows))]
+mod same_volume_tests {
+    use super::*;
+
+    fn source(mount: Option<&str>, disk: Option<u32>, bus: BusKind) -> DeviceInfo {
+        DeviceInfo {
+            id: "test".into(),
+            display_name: "test".into(),
+            mount_point: mount.map(str::to_string),
+            volume_label: String::new(),
+            fs_kind: FileSystemKind::Unknown,
+            bus_kind: bus,
+            is_removable: false,
+            is_physical_partition: mount.is_none(),
+            total_bytes: 0,
+            free_bytes: 0,
+            sector_size: 512,
+            base_offset: 0,
+            part_length: 0,
+            raw_device_path: String::new(),
+            physical_disk_number: disk,
+        }
+    }
+
+    #[test]
+    fn volume_identity_resolves_missing_paths_to_their_volume() {
+        let existing = volume_identity(Path::new(r"C:\Windows")).expect("C: volume");
+        let missing = volume_identity(Path::new(r"C:\Windows\no\such\folder\yet")).expect("C: volume");
+        assert_eq!(existing, missing);
+        assert!(existing.0.starts_with(r"\\?\volume{"), "{}", existing.0);
+    }
+
+    #[test]
+    fn whole_disk_source_blocks_any_destination_on_that_disk() {
+        // Regression: a PhysicalDrive source has no drive letter, so the old check
+        // allowed recovering into C:\ while scanning the disk that holds C:.
+        let (_, disk) = volume_identity(Path::new(r"C:\")).expect("C: volume");
+        let Some(disk) = disk else {
+            return; // spanned / virtual system volume: no single disk number
+        };
+        let dest = Path::new(r"C:\OpenRecover_Restored");
+        assert!(is_same_volume(&source(None, Some(disk), BusKind::Nvme), dest));
+        assert!(!is_same_volume(&source(None, Some(disk + 100), BusKind::Nvme), dest));
+    }
+
+    #[test]
+    fn mounted_volume_and_image_sources() {
+        let dest = Path::new(r"C:\OpenRecover_Restored\sub");
+        assert!(is_same_volume(&source(Some(r"C:\"), None, BusKind::Sata), dest));
+        assert!(!is_same_volume(&source(None, None, BusKind::ImageFile), dest));
+    }
 }

@@ -139,6 +139,9 @@ pub struct OpenRecoverApp {
     preview_changed_at: f64,
     filters_changed_at: f64,
     drawer_last_idx: Option<usize>,
+
+    // (source index, destination) -> "would overwrite the source" verdict
+    same_vol_cache: Option<(Option<usize>, String, bool)>,
 }
 
 impl OpenRecoverApp {
@@ -241,6 +244,7 @@ impl OpenRecoverApp {
             preview_changed_at: 0.0,
             filters_changed_at: f64::NEG_INFINITY,
             drawer_last_idx: None,
+            same_vol_cache: None,
         }
     }
 
@@ -366,15 +370,36 @@ impl OpenRecoverApp {
         }
     }
 
+    /// Whether the chosen destination would write onto the scanned source.
+    /// Cached per (source, destination) because the bottom bar asks every frame
+    /// and the check opens volume handles.
+    fn dest_on_source_volume(&mut self) -> bool {
+        let dest = self.dest_dir.trim();
+        if dest.is_empty() {
+            return false;
+        }
+        if let Some((idx, cached_dest, verdict)) = &self.same_vol_cache {
+            if *idx == self.selected_device_idx && cached_dest == dest {
+                return *verdict;
+            }
+        }
+        let verdict = self
+            .selected_device_idx
+            .and_then(|i| self.devices.get(i))
+            .is_some_and(|d| is_same_volume(d, std::path::Path::new(dest)));
+        self.same_vol_cache = Some((self.selected_device_idx, dest.to_string(), verdict));
+        verdict
+    }
+
     fn start_recovery(&mut self, ctx: &egui::Context) {
         let Some(dev_idx) = self.selected_device_idx else {
             return;
         };
-        let device = &self.devices[dev_idx];
-        let dest = PathBuf::from(self.dest_dir.trim());
-        if self.dest_dir.trim().is_empty() || is_same_volume(device, &dest) {
+        if self.dest_dir.trim().is_empty() || self.dest_on_source_volume() {
             return;
         }
+        let device = &self.devices[dev_idx];
+        let dest = PathBuf::from(self.dest_dir.trim());
         let chosen: Vec<RecoveredEntry> = self
             .entries
             .iter()
@@ -1882,13 +1907,7 @@ impl OpenRecoverApp {
                     .inner_margin(egui::Margin::symmetric(18, 10)),
             )
             .show_collapsible(ui, open, |ui| {
-                let same_vol = self
-                    .selected_device_idx
-                    .and_then(|i| self.devices.get(i))
-                    .is_some_and(|d| {
-                        !self.dest_dir.trim().is_empty()
-                            && is_same_volume(d, PathBuf::from(self.dest_dir.trim()).as_path())
-                    });
+                let same_vol = self.dest_on_source_volume();
 
                 if same_vol {
                     ui.colored_label(RED, RichText::new(self.lang.same_drive_warning()).size(12.0));

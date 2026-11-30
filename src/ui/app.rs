@@ -3076,6 +3076,8 @@ fn format_hex_dump(bytes: &[u8]) -> String {
 }
 
 fn load_system_fonts(ctx: &egui::Context) {
+    // Only Windows adds fonts below; other platforms keep egui's bundled ones.
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut fonts = egui::FontDefinitions::default();
 
     #[cfg(windows)]

@@ -1183,7 +1183,7 @@ pub fn volume_identity(_path: &Path) -> Option<(String, Option<u32>)> {
 
 #[cfg(not(windows))]
 pub fn is_elevated() -> bool {
-    unsafe { libc_geteuid() == 0 }
+    libc_geteuid() == 0
 }
 
 #[cfg(not(windows))]

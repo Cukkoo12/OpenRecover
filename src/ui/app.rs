@@ -11,7 +11,7 @@ use crate::core::device::{
 };
 use crate::core::recover::{read_entry_bytes, recover_entries};
 use crate::core::types::{
-    format_bytes, BusKind, DeviceInfo, FileCategory, FileHealth, RecoverEvent, RecoverSummary,
+    format_bytes, format_date, local_utc_offset_secs, BusKind, DeviceInfo, FileCategory, FileHealth, RecoverEvent, RecoverSummary,
     RecoveredEntry, ScanEvent, ScanMode,
 };
 use crate::core::{run_scan, FolderNode};
@@ -50,6 +50,17 @@ const CARD_STAGGER: f64 = 0.045;
 /// Without a cap they redraw at the monitor's refresh rate (144+ Hz), which costs
 /// more CPU/GPU than the scan itself.
 const BUSY_FRAME: std::time::Duration = std::time::Duration::from_millis(33);
+
+/// Results table column used for sorting.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SortKey {
+    Name,
+    Size,
+    Date,
+    Health,
+    Source,
+    Path,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ViewKind {
@@ -142,6 +153,11 @@ pub struct OpenRecoverApp {
 
     // (source index, destination) -> "would overwrite the source" verdict
     same_vol_cache: Option<(Option<usize>, String, bool)>,
+
+    // Results table sort: (column, descending)
+    sort: Option<(SortKey, bool)>,
+    // Local time offset for the "Modified" column
+    utc_offset: i64,
 }
 
 impl OpenRecoverApp {
@@ -245,6 +261,8 @@ impl OpenRecoverApp {
             filters_changed_at: f64::NEG_INFINITY,
             drawer_last_idx: None,
             same_vol_cache: None,
+            sort: None,
+            utc_offset: local_utc_offset_secs(),
         }
     }
 
@@ -508,6 +526,38 @@ impl OpenRecoverApp {
                 continue;
             }
             self.filtered_indices.push(i);
+        }
+
+        if let Some((key, desc)) = self.sort {
+            let entries = &self.entries;
+            let health_rank = |h: FileHealth| match h {
+                FileHealth::Intact | FileHealth::Resident => 0,
+                FileHealth::PartialOrCorrupted => 1,
+                FileHealth::ZeroByte => 2,
+                FileHealth::LikelyTrimmedZero => 3,
+                FileHealth::Overwritten => 4,
+            };
+            if key == SortKey::Name {
+                // Lower-case each name once instead of twice per comparison.
+                self.filtered_indices
+                    .sort_by_cached_key(|&i| entries[i].name.to_lowercase());
+                if desc {
+                    self.filtered_indices.reverse();
+                }
+                return;
+            }
+            self.filtered_indices.sort_by(|&a, &b| {
+                let (x, y) = (&entries[a], &entries[b]);
+                let ord = match key {
+                    SortKey::Name => std::cmp::Ordering::Equal,
+                    SortKey::Size => x.size.cmp(&y.size),
+                    SortKey::Date => x.modified_unix.cmp(&y.modified_unix),
+                    SortKey::Health => health_rank(x.health).cmp(&health_rank(y.health)),
+                    SortKey::Source => x.source_desc.cmp(&y.source_desc),
+                    SortKey::Path => x.rel_path_lower.cmp(&y.rel_path_lower),
+                };
+                if desc { ord.reverse() } else { ord }
+            });
         }
     }
 
@@ -1672,6 +1722,16 @@ impl OpenRecoverApp {
 
                         let mut clicked_row: Option<usize> = None;
                         let mut toggled_selection = false;
+                        let mut sort_clicked: Option<SortKey> = None;
+                        let date_label = if self.lang.is_tr() { "Değiştirilme" } else { "Modified" };
+                        let headers: [(SortKey, &str); 6] = [
+                            (SortKey::Name, self.lang.col_name()),
+                            (SortKey::Size, self.lang.col_size()),
+                            (SortKey::Date, date_label),
+                            (SortKey::Health, self.lang.col_health()),
+                            (SortKey::Source, self.lang.col_source()),
+                            (SortKey::Path, self.lang.col_path()),
+                        ];
 
                         TableBuilder::new(ui)
                             .striped(true)
@@ -1680,28 +1740,41 @@ impl OpenRecoverApp {
                             .column(Column::exact(26.0))
                             .column(Column::initial(145.0).at_least(85.0))
                             .column(Column::exact(68.0))
-                            .column(Column::exact(96.0))
+                            .column(Column::exact(112.0))
+                            .column(Column::exact(112.0))
                             .column(Column::exact(96.0))
                             .column(Column::remainder().at_least(80.0))
                             .header(28.0, |mut header| {
                                 header.col(|ui| {
                                     ui.label("");
                                 });
-                                header.col(|ui| {
-                                    ui.label(RichText::new(self.lang.col_name()).size(12.0).strong().color(TEXT_SEC));
-                                });
-                                header.col(|ui| {
-                                    ui.label(RichText::new(self.lang.col_size()).size(12.0).strong().color(TEXT_SEC));
-                                });
-                                header.col(|ui| {
-                                    ui.label(RichText::new(self.lang.col_health()).size(12.0).strong().color(TEXT_SEC));
-                                });
-                                header.col(|ui| {
-                                    ui.label(RichText::new(self.lang.col_source()).size(12.0).strong().color(TEXT_SEC));
-                                });
-                                header.col(|ui| {
-                                    ui.label(RichText::new(self.lang.col_path()).size(12.0).strong().color(TEXT_SEC));
-                                });
+                                for (key, label) in headers {
+                                    header.col(|ui| {
+                                        // Click to sort, click again to flip the direction.
+                                        let arrow = match self.sort {
+                                            Some((k, desc)) if k == key => {
+                                                if desc { " ▼" } else { " ▲" }
+                                            }
+                                            _ => "",
+                                        };
+                                        let resp = ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format!("{}{}", label, arrow))
+                                                    .size(12.0)
+                                                    .strong()
+                                                    .color(if arrow.is_empty() { TEXT_SEC } else { ACCENT }),
+                                            )
+                                            .selectable(false)
+                                            .sense(egui::Sense::click()),
+                                        );
+                                        if resp.hovered() {
+                                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+                                        if resp.clicked() {
+                                            sort_clicked = Some(key);
+                                        }
+                                    });
+                                }
                             })
                             .body(|body| {
                                 body.rows(26.0, self.filtered_indices.len(), |mut row| {
@@ -1725,6 +1798,13 @@ impl OpenRecoverApp {
                                     });
                                     row.col(|ui| {
                                         ui.label(RichText::new(format_bytes(e.size)).size(12.0).color(TEXT_SEC));
+                                    });
+                                    row.col(|ui| {
+                                        ui.label(
+                                            RichText::new(format_date(e.modified_unix, self.utc_offset))
+                                                .size(11.5)
+                                                .color(TEXT_SEC),
+                                        );
                                     });
                                     row.col(|ui| {
                                         ui.colored_label(
@@ -1751,6 +1831,14 @@ impl OpenRecoverApp {
                         }
                         if let Some(idx) = clicked_row {
                             self.load_preview(ctx, idx);
+                        }
+                        if let Some(key) = sort_clicked {
+                            self.sort = match self.sort {
+                                Some((k, desc)) if k == key => Some((key, !desc)),
+                                // Newest / largest first is what people look for.
+                                _ => Some((key, matches!(key, SortKey::Date | SortKey::Size))),
+                            };
+                            self.filters_dirty = true;
                         }
                     });
                 });

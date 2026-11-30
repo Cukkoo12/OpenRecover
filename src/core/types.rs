@@ -326,6 +326,69 @@ pub struct RecoverSummary {
     pub elapsed_secs: f64,
 }
 
+/// Splits Unix seconds into (year, month, day, hour, minute, second), UTC.
+/// Howard Hinnant's civil-from-days algorithm; no date crate needed.
+pub fn civil_from_unix(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    (
+        year,
+        month,
+        day,
+        (rem / 3600) as u32,
+        ((rem % 3600) / 60) as u32,
+        (rem % 60) as u32,
+    )
+}
+
+/// Seconds to add to UTC to get the machine's local time (current offset).
+pub fn local_utc_offset_secs() -> i64 {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::Storage::FileSystem::FileTimeToLocalFileTime;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let ft = (now + 11_644_473_600) * 10_000_000;
+        let utc = FILETIME {
+            dwLowDateTime: ft as u32,
+            dwHighDateTime: (ft >> 32) as u32,
+        };
+        let mut local = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        if unsafe { FileTimeToLocalFileTime(&utc, &mut local) } != 0 {
+            let l = ((local.dwHighDateTime as u64) << 32) | local.dwLowDateTime as u64;
+            return (l as i64 - ft as i64) / 10_000_000;
+        }
+        0
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+/// `YYYY-MM-DD HH:MM` for a Unix timestamp shifted by `offset_secs`; empty when unknown.
+pub fn format_date(unix: i64, offset_secs: i64) -> String {
+    if unix <= 0 {
+        return String::new();
+    }
+    let (y, mo, d, h, mi, _) = civil_from_unix(unix + offset_secs);
+    format!("{:04}-{:02}-{:02} {:02}:{:02}", y, mo, d, h, mi)
+}
+
 /// Format byte sizes cleanly for display.
 pub fn format_bytes(bytes: u64) -> String {
     const KB: f64 = 1024.0;
@@ -349,5 +412,23 @@ pub fn format_bytes(bytes: u64) -> String {
 impl fmt::Display for FileSystemKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+
+#[cfg(test)]
+mod date_tests {
+    use super::*;
+
+    #[test]
+    fn civil_from_unix_matches_known_dates() {
+        assert_eq!(civil_from_unix(0), (1970, 1, 1, 0, 0, 0));
+        assert_eq!(civil_from_unix(1_700_000_000), (2023, 11, 14, 22, 13, 20));
+        assert_eq!(civil_from_unix(951_782_400), (2000, 2, 29, 0, 0, 0)); // leap day
+    }
+
+    #[test]
+    fn format_date_applies_offset_and_hides_unknown() {
+        assert_eq!(format_date(1_700_000_000, 3 * 3600), "2023-11-15 01:13");
+        assert_eq!(format_date(0, 0), "");
     }
 }

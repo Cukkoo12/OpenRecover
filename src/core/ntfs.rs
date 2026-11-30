@@ -259,8 +259,10 @@ fn parse_compact_record(buf: &[u8]) -> Option<(u64, CompactRecord)> {
             let voff = u16::from_le_bytes(buf[off + 20..off + 22].try_into().ok()?) as usize;
             let abs = off + voff;
             if vlen >= 24 && abs + 24 <= off + rec_len {
-                let mft_chg = u64::from_le_bytes(buf[abs + 16..abs + 24].try_into().ok()?);
-                modified_unix = filetime_to_unix(mft_chg);
+                // $STANDARD_INFORMATION: +0 created, +8 content modified,
+                // +16 MFT record changed (also bumped by the delete), +24 accessed.
+                let modified = u64::from_le_bytes(buf[abs + 8..abs + 16].try_into().ok()?);
+                modified_unix = filetime_to_unix(modified);
             }
         } else if attr_type == ATTR_FILE_NAME && non_res == 0 && off + 24 <= buf.len() {
             let vlen = u32::from_le_bytes(buf[off + 16..off + 20].try_into().ok()?) as usize;
@@ -1038,7 +1040,14 @@ mod tests {
 
         let payload = b"\xFF\xD8\xFF\xE0 deleted photo";
         img[10 * cluster_size..10 * cluster_size + payload.len()].copy_from_slice(payload);
-        let mut attrs9 = make_fn_attr("photo.jpg", 5, 5);
+        // $STANDARD_INFORMATION with distinct created / modified / MFT-changed times.
+        let ft = |unix: u64| (unix + 11_644_473_600) * 10_000_000;
+        let mut si = vec![0u8; 48];
+        si[0..8].copy_from_slice(&ft(1_500_000_000).to_le_bytes());
+        si[8..16].copy_from_slice(&ft(1_600_000_000).to_le_bytes());
+        si[16..24].copy_from_slice(&ft(1_700_000_000).to_le_bytes());
+        let mut attrs9 = make_res_attr(ATTR_STANDARD_INFO, &si);
+        attrs9.extend_from_slice(&make_fn_attr("photo.jpg", 5, 5));
         attrs9.extend_from_slice(&make_nonres_data(&[0x11, 1, 10], payload.len() as u64));
         put(&mut img, 9, make_mft_record(2, 0, &attrs9));
         img
@@ -1053,6 +1062,8 @@ mod tests {
             assert_eq!(entries.len(), 1);
             assert_eq!(entries[0].rel_path, "photo.jpg");
             assert_eq!(entries[0].health, expected, "cluster 10 in use: {}", in_use);
+            // "Modified", not "MFT record changed" (which the delete itself bumps).
+            assert_eq!(entries[0].modified_unix, 1_600_000_000);
         }
     }
 

@@ -281,6 +281,15 @@ fn not_existing(path: PathBuf, id: u64) -> PathBuf {
     unreachable!()
 }
 
+/// Gives the recovered file its original "modified" time (known for NTFS / FAT /
+/// exFAT entries; carved files have none). Must run after the last write.
+fn restore_mtime(f: &File, entry: &RecoveredEntry) {
+    if entry.modified_unix > 0 {
+        let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(entry.modified_unix as u64);
+        let _ = f.set_modified(t);
+    }
+}
+
 /// One line of the recovery report.
 struct ReportRow {
     status: &'static str,
@@ -304,28 +313,10 @@ fn csv_field(s: &str) -> String {
 fn utc_stamp() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
+        .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-    let (days, rem) = (secs / 86_400, secs % 86_400);
-    // Civil-from-days (Howard Hinnant's algorithm).
-    let z = days as i64 + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    format!(
-        "{:04}{:02}{:02}-{:02}{:02}{:02}",
-        year,
-        month,
-        day,
-        rem / 3600,
-        (rem % 3600) / 60,
-        rem % 60
-    )
+    let (y, mo, d, h, mi, s) = crate::core::types::civil_from_unix(secs);
+    format!("{:04}{:02}{:02}-{:02}{:02}{:02}", y, mo, d, h, mi, s)
 }
 
 /// Writes `OpenRecover_Report_<UTC stamp>.csv` (UTF-8 with BOM so Excel shows
@@ -396,7 +387,8 @@ pub fn recover_entries(
                 let _ = fs::create_dir_all(parent);
             }
             match File::create(&lp) {
-                Ok(_) => {
+                Ok(f) => {
+                    restore_mtime(&f, entry);
                     summary.recovered_zero_size += 1;
                     row.status = "zero_byte";
                     row.saved = dest.to_string_lossy().to_string();
@@ -430,6 +422,7 @@ pub fn recover_entries(
                         }
                         let mut f = File::create(&lp)?;
                         f.write_all(data)?;
+                        restore_mtime(&f, entry);
                         wrote_bytes = data.len() as u64;
                         Ok(())
                     }
@@ -462,6 +455,7 @@ pub fn recover_entries(
                                 Ok(())
                             },
                         )?;
+                        restore_mtime(&f, entry);
                         drop(f);
                         if separate_trimmed && !has_nonzero && wrote_bytes > 0 {
                             let trim_target = not_existing(
@@ -694,6 +688,20 @@ mod tests {
         assert!(lines[2].starts_with("recovered,"), "{}", lines[2]);
         let a = fs::read(dest.join("a.bin")).unwrap();
         assert!(a[2048..2560].iter().all(|&b| b == 0));
+        fs::remove_dir_all(&dest).unwrap();
+    }
+
+    #[test]
+    fn recovered_file_gets_its_original_modified_time() {
+        let dest = temp_dir("mtime");
+        let mut e = entry(1, "old.txt", 0, 4);
+        e.modified_unix = 1_600_000_000;
+        let sum = run(MemDev { data: b"data".to_vec(), readable: usize::MAX }, &[e], &dest);
+        assert_eq!(sum.recovered_intact, 1);
+
+        let modified = fs::metadata(dest.join("old.txt")).unwrap().modified().unwrap();
+        let secs = modified.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        assert_eq!(secs, 1_600_000_000);
         fs::remove_dir_all(&dest).unwrap();
     }
 

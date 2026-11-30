@@ -272,6 +272,65 @@ fn carve_zip_size(dev: &dyn BlockDevice, start: u64) -> Option<u64> {
     None
 }
 
+/// Picks the real container type of an ISO-BMFF (`ftyp`) file from its major brand.
+/// iPhone photos (HEIC), QuickTime (MOV) and M4A share the `ftyp` signature with
+/// MP4, so labelling every hit ".mp4" left them unopenable after recovery.
+fn classify_isobmff(major_brand: &[u8]) -> (&'static str, &'static str) {
+    match major_brand {
+        b"heic" | b"heix" | b"heim" | b"heis" | b"hevc" | b"hevx" | b"mif1" | b"msf1" => {
+            ("heic", "HEIC")
+        }
+        b"avif" | b"avis" => ("avif", "AVIF"),
+        b"qt  " => ("mov", "MOV"),
+        b"M4A " | b"M4B " | b"M4P " => ("m4a", "M4A"),
+        b"crx " => ("cr3", "CR3"),
+        b if b.starts_with(b"3g") => ("3gp", "3GP"),
+        _ => ("mp4", "MP4"),
+    }
+}
+
+/// Tells Office Open XML, OpenDocument, EPUB and APK files apart from plain ZIPs
+/// by peeking at entry names at the start of the archive and in its central directory.
+fn classify_zip(dev: &dyn BlockDevice, start: u64, size: u64) -> (&'static str, &'static str) {
+    const PEEK: u64 = 64 * 1024;
+    let head = dev.read_at(start, PEEK.min(size) as usize).unwrap_or_default();
+
+    // OpenDocument / EPUB: the first entry is an uncompressed "mimetype" file.
+    if head.len() > 38 && &head[30..38] == b"mimetype" {
+        let body = &head[38..head.len().min(38 + 80)];
+        let kinds: [(&[u8], (&'static str, &'static str)); 4] = [
+            (b"application/vnd.oasis.opendocument.text", ("odt", "ODT")),
+            (b"application/vnd.oasis.opendocument.spreadsheet", ("ods", "ODS")),
+            (b"application/vnd.oasis.opendocument.presentation", ("odp", "ODP")),
+            (b"application/epub+zip", ("epub", "EPUB")),
+        ];
+        for (mime, kind) in kinds {
+            if body.starts_with(mime) {
+                return kind;
+            }
+        }
+    }
+
+    let tail_len = PEEK.min(size);
+    let tail = dev
+        .read_at(start + size - tail_len, tail_len as usize)
+        .unwrap_or_default();
+    let has = |needle: &[u8]| {
+        find_bytes(&head, needle).is_some() || find_bytes(&tail, needle).is_some()
+    };
+    if has(b"word/document.xml") {
+        ("docx", "DOCX")
+    } else if has(b"xl/workbook.xml") {
+        ("xlsx", "XLSX")
+    } else if has(b"ppt/presentation.xml") {
+        ("pptx", "PPTX")
+    } else if has(b"AndroidManifest.xml") && has(b"classes.dex") {
+        ("apk", "APK")
+    } else {
+        ("zip", "ZIP")
+    }
+}
+
 /// A signature hit found by a worker: offset, extension, folder label, carved size.
 type Hit = (u64, &'static str, &'static str, u64);
 
@@ -304,11 +363,15 @@ fn detect_at(
     } else if sec.starts_with(b"RIFF") {
         carve_riff_size(sec)
     } else if sec.len() >= 12 && &sec[4..8] == b"ftyp" {
-        carve_mp4_size(dev, abs_off).map(|s| ("mp4", "MP4", s))
+        let (ext, folder) = classify_isobmff(&sec[8..12]);
+        carve_mp4_size(dev, abs_off).map(|s| (ext, folder, s))
     } else if sec.starts_with(b"%PDF-") {
         carve_marker_end(dev, abs_off, b"%%EOF", 2, MAX_CARVE_DOC).map(|s| ("pdf", "PDF", s))
     } else if sec.starts_with(b"PK\x03\x04") {
-        carve_zip_size(dev, abs_off).map(|s| ("zip", "ZIP", s))
+        carve_zip_size(dev, abs_off).map(|s| {
+            let (ext, folder) = classify_zip(dev, abs_off, s);
+            (ext, folder, s)
+        })
     } else if sec.starts_with(b"SQLite format 3\0") {
         carve_sqlite_size(sec, total, abs_off).map(|s| ("sqlite", "SQLite", s))
     } else {
@@ -636,6 +699,60 @@ mod tests {
                 (second_off as u64, "pdf".to_string(), second.len() as u64),
             ]
         );
+    }
+
+    /// ISO-BMFF file: `ftyp` with the given major brand, a `meta` box and an `mdat` box.
+    fn make_isobmff(brand: &[u8; 4]) -> Vec<u8> {
+        let mut f = Vec::new();
+        f.extend_from_slice(&24u32.to_be_bytes());
+        f.extend_from_slice(b"ftyp");
+        f.extend_from_slice(brand);
+        f.extend_from_slice(&[0, 0, 0, 0]);
+        f.extend_from_slice(b"mif1heic");
+        f.extend_from_slice(&32u32.to_be_bytes());
+        f.extend_from_slice(b"meta");
+        f.extend_from_slice(&[0x11; 24]);
+        f.extend_from_slice(&64u32.to_be_bytes());
+        f.extend_from_slice(b"mdat");
+        f.extend_from_slice(&[0x22; 56]);
+        f
+    }
+
+    /// ZIP with one local header naming `entry` and a valid end-of-central-directory.
+    fn make_zip(entry: &[u8], data: &[u8]) -> Vec<u8> {
+        let mut z = b"PK\x03\x04".to_vec();
+        z.extend_from_slice(&[0u8; 22]);
+        z.extend_from_slice(&(entry.len() as u16).to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(entry);
+        z.extend_from_slice(data);
+        z.extend_from_slice(b"PK\x05\x06");
+        z.extend_from_slice(&[0u8; 18]);
+        z
+    }
+
+    #[test]
+    fn test_ftyp_and_zip_hits_get_their_real_extension() {
+        let files: Vec<(Vec<u8>, &str)> = vec![
+            (make_isobmff(b"heic"), "heic"),
+            (make_isobmff(b"qt  "), "mov"),
+            (make_isobmff(b"M4A "), "m4a"),
+            (make_isobmff(b"isom"), "mp4"),
+            (make_zip(b"word/document.xml", b"<w/>"), "docx"),
+            (make_zip(b"xl/workbook.xml", b"<x/>"), "xlsx"),
+            (make_zip(b"mimetype", b"application/vnd.oasis.opendocument.text"), "odt"),
+            (make_zip(b"notes.txt", b"hello"), "zip"),
+        ];
+        let mut disk = vec![0u8; 64 * 1024];
+        let mut off = 4096;
+        for (bytes, _) in &files {
+            disk[off..off + bytes.len()].copy_from_slice(bytes);
+            off += 4096;
+        }
+
+        let found: Vec<String> = scan(disk).into_iter().map(|(_, ext, _)| ext).collect();
+        let expected: Vec<String> = files.iter().map(|(_, e)| e.to_string()).collect();
+        assert_eq!(found, expected);
     }
 
     #[test]

@@ -21,7 +21,7 @@ OpenRecover is an open-source, 100% offline data recovery utility for Windows, L
 - **Administrative privileges (Windows):** Reading raw local volumes (`C:`, `D:`, USB/SD block devices) on Windows requires local Administrator privileges granted through standard Windows UAC only when requested by the user. Disk image files can be scanned without Administrator privileges.
 
 ### 3. Third-Party Services
-OpenRecover does not integrate with any third-party analytics, cloud storage, or advertising providers. External links (such as GitHub `github.com/Cukkoo12/OpenRecover` or optional support link `buymeacoffee.com/Cukkoo` in standalone builds) are opened in your web browser only if you explicitly choose to click them.
+OpenRecover does not integrate with any third-party analytics, cloud storage, or advertising providers. External links (such as GitHub `github.com/Cukkoo12/OpenRecover` or the optional "Buy Me a Coffee" support link `buymeacoffee.com/Cukkoo`) are opened in your web browser only if you explicitly choose to click them. Donations are entirely voluntary and do not unlock any features in the app.
 
 ### 4. Contact
 For privacy questions or security reports, please open an issue at:  
@@ -43,7 +43,7 @@ OpenRecover; Windows, Linux ve macOS için MIT Lisansı ile sunulan, açık kayn
 - **Yönetici izinleri (Windows):** Canlı yerel sürücülerin (`C:`, `D:`, USB/SD blok aygıtları) ham sektörlerini okumak için yalnızca kullanıcının talebi üzerine standart Windows UAC üzerinden yerel Yönetici yetkisi kullanılır. Disk imajları yönetici izni olmadan taranabilir.
 
 ### 3. Üçüncü Taraf Hizmetler
-OpenRecover hiçbir üçüncü taraf analitik, bulut veya reklam hizmeti kullanmaz.
+OpenRecover hiçbir üçüncü taraf analitik, bulut veya reklam hizmeti kullanmaz. Harici bağlantılar (GitHub `github.com/Cukkoo12/OpenRecover` veya isteğe bağlı "Buy Me a Coffee" destek bağlantısı `buymeacoffee.com/Cukkoo`) yalnızca siz tıkladığınızda web tarayıcınızda açılır. Bağış tamamen gönüllüdür ve uygulamada hiçbir özelliğin kilidini açmaz.
 
 ### 4. İletişim
 Gizlilik veya güvenlik sorularınız için GitHub üzerinden bildirim açabilirsiniz:  

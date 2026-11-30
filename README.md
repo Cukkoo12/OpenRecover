@@ -19,6 +19,12 @@ Free, fast, open-source data recovery for **SSDs, HDDs, USB flash drives, SD/mic
 **Ücretsiz, sınırsız ve açık kaynak dosya kurtarma programı.**  
 500 MB sınırı, dosya sayısı kotası veya abonelik yok. Klasör ağacını koruyarak kurtarma, derin sektör taraması ve kurtarma öncesi canlı önizleme sunar.
 
+### Neden yaptım?
+
+Kullandığım veri kurtarma programları belli bir boyuttan sonra ücret istiyordu, ben de kendi aracımı yazdım. OpenRecover'ı ilk olarak kendi bilgisayarımın SSD'sinde kullandım ve silinen **268.000'den fazla dosyayı (~40 GB)** kurtardım.
+
+Geliştirirken yapay zekâ desteği (Claude) kullandım ve bunu saklamıyorum. Kod açık; testler depoda, sorun bildirimlerine de açığım.
+
 ### Ekran Görüntüleri (Türkçe Arayüz)
 
 | Kaynak Seçimi                                                 | Sonuçlar & Canlı Önizleme                                                   |
@@ -32,7 +38,7 @@ Free, fast, open-source data recovery for **SSDs, HDDs, USB flash drives, SD/mic
 </a>
 
 - **Microsoft Store:** Tek tıkla kurulum ve otomatik güncellemeler için **[Microsoft Store sayfasından](https://apps.microsoft.com/detail/9p7107gzt7rv)** yükleyebilirsiniz.
-- **Taşınabilir Sürüm (Kurulum Gerektirmez):** **[GitHub Releases (v0.1.1)](https://github.com/Cukkoo12/OpenRecover/releases/latest)** sayfasından tek başına çalışan **[openrecover.exe](https://github.com/Cukkoo12/OpenRecover/releases/latest/download/openrecover.exe)** (`~15.0 MB`) dosyasını veya `OpenRecover-v0.1.1-windows-x64.zip` paketini indirebilirsiniz.
+- **Taşınabilir Sürüm (Kurulum Gerektirmez):** **[GitHub Releases (v0.1.1)](https://github.com/Cukkoo12/OpenRecover/releases/latest)** sayfasından tek başına çalışan **[openrecover.exe](https://github.com/Cukkoo12/OpenRecover/releases/latest/download/openrecover.exe)** (`~5.6 MB`) dosyasını veya `OpenRecover-v0.1.1-windows-x64.zip` paketini indirebilirsiniz.
 
 ### Özellikler
 
@@ -83,6 +89,12 @@ openrecover-cli scan sdcard.img --mode combined --out D:\SD_Recovered
 **Zero paywalls. Zero 500 MB / 4,000-file limits.**  
 Full folder-tree reconstruction + sector-level signature carving + live preview before recovery — a free open-source alternative to paid data recovery tools.
 
+### Why I built it
+
+The recovery tools I tried started charging past a size limit, so I wrote my own. The first real run was on my own PC's SSD: OpenRecover recovered **268,000+ deleted files (~40 GB)**.
+
+I built it with AI assistance (Claude) and I don't hide that. The code is open, tests are in the repo, and bug reports are welcome.
+
 ### Screenshots (English UI)
 
 | Drive Selection                                                  | Results & Live Preview                                                    |
@@ -96,7 +108,7 @@ Full folder-tree reconstruction + sector-level signature carving + live preview 
 </a>
 
 - **Microsoft Store:** Install with one click and automatic updates from the **[Microsoft Store](https://apps.microsoft.com/detail/9p7107gzt7rv)**.
-- **Portable (No Installer):** Grab the standalone **[openrecover.exe](https://github.com/Cukkoo12/OpenRecover/releases/latest/download/openrecover.exe)** (`~15.0 MB`) or the full archive from **[GitHub Releases](https://github.com/Cukkoo12/OpenRecover/releases/latest)**.
+- **Portable (No Installer):** Grab the standalone **[openrecover.exe](https://github.com/Cukkoo12/OpenRecover/releases/latest/download/openrecover.exe)** (`~5.6 MB`) or the full archive from **[GitHub Releases](https://github.com/Cukkoo12/OpenRecover/releases/latest)**.
 
 ### Features
 

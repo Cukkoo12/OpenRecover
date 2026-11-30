@@ -23,10 +23,27 @@ name = "openrecover-cli"
 path = "src/bin/openrecover_cli.rs"
 
 [dependencies]
-eframe = "0.37.0"
-egui_extras = { version = "0.37.0", features = ["image"] }
+# Lean eframe: OpenGL (glow) renderer instead of the default wgpu/DX12 stack,
+# no bundled system-font provider. Previews decode images ourselves via `image`,
+# so egui_extras only needs TableBuilder.
+eframe = { version = "0.37.0", default-features = false, features = [
+    "glow",
+    "accesskit",
+    "clipboard",
+    "links",
+] }
+egui_extras = { version = "0.37.0", default-features = false }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"] }
 rfd = "0.18.0"
+
+# Windows loads Segoe UI / Consolas from C:\Windows\Fonts at runtime; other
+# platforms need egui's bundled fonts plus a windowing backend.
+[target.'cfg(not(windows))'.dependencies]
+eframe = { version = "0.37.0", default-features = false, features = [
+    "default_fonts",
+    "wayland",
+    "x11",
+] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [
@@ -42,6 +59,11 @@ windows-sys = { version = "0.61.2", features = [
 
 [profile.release]
 opt-level = 3
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 strip = true
+
+# Size-optimize third-party crates (GUI toolkit, image decoders); our own crate,
+# which holds the hot scan/carve loops, keeps opt-level 3 from above.
+[profile.release.package."*"]
+opt-level = "s"

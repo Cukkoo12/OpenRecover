@@ -105,6 +105,59 @@ fn dos_time_to_unix(dos_date: u16, dos_time: u16) -> i64 {
 
 // ==================================== exFAT ====================================
 
+/// Reads the exFAT allocation bitmap (root directory entry 0x81): bit `n` is set
+/// when cluster `n + 2` is in use.
+fn read_exfat_bitmap(
+    dev: &dyn BlockDevice,
+    fat_offset: u64,
+    heap_offset: u64,
+    cluster_size: u64,
+    cluster_count: u64,
+    root_cluster: u32,
+) -> Option<Vec<u8>> {
+    let cluster_bytes = |c: u32| -> Option<Vec<u8>> {
+        if c < 2 || (c as u64) >= cluster_count + 2 {
+            return None;
+        }
+        dev.read_at(heap_offset + (c as u64 - 2) * cluster_size, cluster_size as usize)
+            .ok()
+    };
+
+    let root_chain = follow_fat32_chain(dev, fat_offset, root_cluster, cluster_count, 64);
+    let mut found = None;
+    'dirs: for c in root_chain {
+        let dir = cluster_bytes(c)?;
+        for e in dir.chunks_exact(32) {
+            match e[0] {
+                0x00 => break 'dirs,
+                0x81 => {
+                    let first = u32::from_le_bytes(e[20..24].try_into().unwrap());
+                    let len = u64::from_le_bytes(e[24..32].try_into().unwrap());
+                    found = Some((first, len));
+                    break 'dirs;
+                }
+                _ => {}
+            }
+        }
+    }
+    let (first, len) = found?;
+    if len == 0 || len > cluster_count / 8 + cluster_size {
+        return None;
+    }
+
+    let needed = len.div_ceil(cluster_size) as usize;
+    let mut chain = follow_fat32_chain(dev, fat_offset, first, cluster_count, needed);
+    if chain.len() < needed {
+        chain = (0..needed as u32).map(|i| first + i).collect();
+    }
+    let mut bitmap = Vec::with_capacity(len as usize);
+    for c in chain {
+        bitmap.extend_from_slice(&cluster_bytes(c)?);
+    }
+    bitmap.truncate(len as usize);
+    Some(bitmap)
+}
+
 pub fn scan_exfat(
     dev: &Arc<dyn BlockDevice>,
     cancel: &AtomicBool,
@@ -129,6 +182,31 @@ pub fn scan_exfat(
 
     let mut entries = Vec::new();
     let mut warnings = Vec::new();
+
+    // exFAT tracks free/used clusters in an allocation bitmap, not in the FAT.
+    let alloc_bitmap = read_exfat_bitmap(
+        dev.as_ref(),
+        fat_offset,
+        cluster_heap_off,
+        cluster_size,
+        cluster_count,
+        root_cluster,
+    );
+    if alloc_bitmap.is_none() {
+        warnings.push(
+            "exFAT scan note: allocation bitmap unreadable, overwritten files cannot be detected"
+                .to_string(),
+        );
+    }
+    let in_use = |c: u32| -> bool {
+        let Some(bm) = alloc_bitmap.as_deref() else {
+            return false;
+        };
+        let bit = (c as u64).wrapping_sub(2);
+        bm.get((bit / 8) as usize)
+            .is_some_and(|b| (b >> (bit % 8)) & 1 == 1)
+    };
+
     let mut visited_dirs: HashSet<u32> = HashSet::new();
     // Queue: (cluster, is_parent_deleted, no_fat_chain, dir_size_opt, dir_rel_path)
     let mut queue: Vec<(u32, bool, bool, Option<u64>, String)> =
@@ -237,6 +315,7 @@ pub fn scan_exfat(
                                     first_cluster,
                                     data_len,
                                     no_fat_chain || entry_deleted,
+                                    &in_use,
                                 );
                                 entries.push(RecoveredEntry {
                                     id: next_id,
@@ -441,6 +520,8 @@ pub fn scan_fat32(
                     first_cluster,
                     file_size,
                     false,
+                    // FAT32 clears a deleted file's FAT links; a non-zero entry means reuse.
+                    &|c| read_fat32_entry(dev.as_ref(), fat_offset, c).is_some_and(|v| v != 0),
                 );
                 entries.push(RecoveredEntry {
                     id: next_id,
@@ -485,6 +566,7 @@ fn build_fat_payload(
     first_cluster: u32,
     file_size: u64,
     assume_contiguous: bool,
+    in_use: &dyn Fn(u32) -> bool,
 ) -> (FileHealth, FilePayload) {
     if file_size == 0 {
         return (FileHealth::ZeroByte, FilePayload::Empty);
@@ -524,8 +606,13 @@ fn build_fat_payload(
     } else {
         Vec::new()
     };
+    // A deleted file's clusters are free; any that are in use again now hold
+    // another file's data.
+    let reused = chain.iter().any(|&c| in_use(c));
     let health = if runs.is_empty() {
         FileHealth::PartialOrCorrupted
+    } else if reused {
+        FileHealth::Overwritten
     } else if !peek.is_empty() && peek.iter().all(|&b| b == 0) {
         FileHealth::LikelyTrimmedZero
     } else if chain.len() < needed_clusters {
@@ -567,8 +654,11 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_exfat_deleted_file_recovery() {
+    const EXFAT_PAYLOAD: &[u8] = b"\xFF\xD8\xFF\xE0exfat-photo-data";
+
+    /// exFAT image with a deleted "photo.jpg" at cluster 5. `bitmap` adds an
+    /// allocation bitmap (entry 0x81, stored at cluster 10) with that first byte.
+    fn exfat_image(bitmap: Option<u8>) -> Vec<u8> {
         let sector = 512usize;
         let cluster = 4096usize;
         let mut img = vec![0u8; 32 * cluster];
@@ -582,10 +672,8 @@ mod tests {
         img[109] = 3; // 4096B
 
         let heap = 16 * sector;
-        // Root dir at cluster 2 (heap + 0): deleted file "photo.jpg" at cluster 5
-        let payload = b"\xFF\xD8\xFF\xE0exfat-photo-data";
         let clus5_off = heap + (5 - 2) * cluster;
-        img[clus5_off..clus5_off + payload.len()].copy_from_slice(payload);
+        img[clus5_off..clus5_off + EXFAT_PAYLOAD.len()].copy_from_slice(EXFAT_PAYLOAD);
 
         // Entry 0: 0x05 deleted File
         img[heap] = 0x05;
@@ -596,7 +684,7 @@ mod tests {
         img[s + 1] = 0x02; // NoFatChain
         img[s + 3] = 9; // "photo.jpg".len()
         img[s + 20..s + 24].copy_from_slice(&5u32.to_le_bytes());
-        img[s + 24..s + 32].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+        img[s + 24..s + 32].copy_from_slice(&(EXFAT_PAYLOAD.len() as u64).to_le_bytes());
         // Entry 2: 0x41 deleted Name
         let n = heap + 64;
         img[n] = 0x41;
@@ -604,19 +692,51 @@ mod tests {
             img[n + 2 + i * 2..n + 2 + i * 2 + 2].copy_from_slice(&u.to_le_bytes());
         }
 
+        if let Some(first_byte) = bitmap {
+            // Entry 3: allocation bitmap at cluster 10, 4 bytes (28 clusters).
+            let b = heap + 96;
+            img[b] = 0x81;
+            img[b + 20..b + 24].copy_from_slice(&10u32.to_le_bytes());
+            img[b + 24..b + 32].copy_from_slice(&4u64.to_le_bytes());
+            let bm = heap + (10 - 2) * cluster;
+            img[bm] = first_byte;
+        }
+        img
+    }
+
+    fn scan_exfat_image(img: Vec<u8>) -> (Vec<RecoveredEntry>, Arc<dyn BlockDevice>) {
         let dev: Arc<dyn BlockDevice> = Arc::new(MemDev(img));
-        let cancel = AtomicBool::new(false);
-        let (entries, _) = scan_exfat(&dev, &cancel, &mut |_| {}).unwrap();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].rel_path, "photo.jpg");
-        assert_eq!(entries[0].health, FileHealth::Intact);
-        assert_eq!(entries[0].size, payload.len() as u64);
-        let recovered = crate::core::recover::read_entry_bytes(dev.as_ref(), &entries[0], 1024).unwrap();
-        assert_eq!(recovered, payload);
+        let (entries, _) = scan_exfat(&dev, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        (entries, dev)
     }
 
     #[test]
-    fn test_fat32_deleted_lfn_file_recovery() {
+    fn test_exfat_deleted_file_recovery() {
+        let (entries, dev) = scan_exfat_image(exfat_image(None));
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].rel_path, "photo.jpg");
+        assert_eq!(entries[0].health, FileHealth::Intact);
+        assert_eq!(entries[0].size, EXFAT_PAYLOAD.len() as u64);
+        let recovered = crate::core::recover::read_entry_bytes(dev.as_ref(), &entries[0], 1024).unwrap();
+        assert_eq!(recovered, EXFAT_PAYLOAD);
+    }
+
+    #[test]
+    fn test_exfat_bitmap_marks_reused_clusters_as_overwritten() {
+        // Bits: cluster 2 (root) = bit 0. Cluster 5 = bit 3.
+        let (free, _) = scan_exfat_image(exfat_image(Some(0b0000_0001)));
+        assert_eq!(free[0].health, FileHealth::Intact);
+
+        let (reused, _) = scan_exfat_image(exfat_image(Some(0b0000_1001)));
+        assert_eq!(reused[0].health, FileHealth::Overwritten);
+    }
+
+    const FAT32_MSG: &[u8] = b"FAT32 LFN OK";
+
+    /// FAT32 image with a deleted LFN file "TatildeCekim.txt" at cluster 4.
+    /// `reused` puts an end-of-chain marker in cluster 4's FAT entry, as if a
+    /// new file had taken that cluster.
+    fn fat32_image(reused: bool) -> Vec<u8> {
         let sector = 512usize;
         let cluster = 512usize; // 1 sector/cluster for compact test
         let mut img = vec![0u8; 64 * cluster];
@@ -630,10 +750,8 @@ mod tests {
         img[82..90].copy_from_slice(b"FAT32   ");
 
         let data_off = (2 + 2) * sector;
-        // Root at cluster 2 (data_off): deleted LFN "TatildeCekim.txt" -> SFN at cluster 4
-        let msg = b"FAT32 LFN OK";
         let clus4 = data_off + (4 - 2) * cluster;
-        img[clus4..clus4 + msg.len()].copy_from_slice(msg);
+        img[clus4..clus4 + FAT32_MSG.len()].copy_from_slice(FAT32_MSG);
 
         // LFN part 2 ("im.txt") at entry 0, deleted 0xE5
         let mut e0 = [0xFFu8; 32];
@@ -667,16 +785,37 @@ mod tests {
         sfn[0..11].copy_from_slice(b"\xE5ATILDE~TXT");
         sfn[11] = 0x20;
         sfn[26..28].copy_from_slice(&4u16.to_le_bytes()); // cluster 4
-        sfn[28..32].copy_from_slice(&(msg.len() as u32).to_le_bytes());
+        sfn[28..32].copy_from_slice(&(FAT32_MSG.len() as u32).to_le_bytes());
         img[data_off + 64..data_off + 96].copy_from_slice(&sfn);
 
+        if reused {
+            let fat_off = 2 * sector; // reserved sectors
+            img[fat_off + 4 * 4..fat_off + 4 * 4 + 4].copy_from_slice(&0x0FFF_FFFFu32.to_le_bytes());
+        }
+        img
+    }
+
+    fn scan_fat32_image(img: Vec<u8>) -> (Vec<RecoveredEntry>, Arc<dyn BlockDevice>) {
         let dev: Arc<dyn BlockDevice> = Arc::new(MemDev(img));
-        let cancel = AtomicBool::new(false);
-        let (entries, _) = scan_fat32(&dev, &cancel, &mut |_| {}).unwrap();
+        let (entries, _) = scan_fat32(&dev, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        (entries, dev)
+    }
+
+    #[test]
+    fn test_fat32_deleted_lfn_file_recovery() {
+        let (entries, dev) = scan_fat32_image(fat32_image(false));
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].rel_path, "TatildeCekim.txt");
-        assert_eq!(entries[0].size, msg.len() as u64);
+        assert_eq!(entries[0].size, FAT32_MSG.len() as u64);
+        assert_eq!(entries[0].health, FileHealth::Intact);
         let recovered = crate::core::recover::read_entry_bytes(dev.as_ref(), &entries[0], 1024).unwrap();
-        assert_eq!(recovered, msg);
+        assert_eq!(recovered, FAT32_MSG);
+    }
+
+    #[test]
+    fn test_fat32_reused_cluster_is_overwritten() {
+        let (entries, _) = scan_fat32_image(fat32_image(true));
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].health, FileHealth::Overwritten);
     }
 }

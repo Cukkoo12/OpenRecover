@@ -488,7 +488,9 @@ impl OpenRecoverApp {
 
         self.filtered_indices.clear();
         for (i, e) in self.entries.iter().enumerate() {
-            if self.hide_trimmed && e.health == FileHealth::LikelyTrimmedZero {
+            if self.hide_trimmed
+                && matches!(e.health, FileHealth::LikelyTrimmedZero | FileHealth::Overwritten)
+            {
                 continue;
             }
             if self.category_filter != FileCategory::All && e.category != self.category_filter {
@@ -2398,6 +2400,7 @@ fn health_color(h: FileHealth) -> Color32 {
         FileHealth::ZeroByte => TEXT_MUTED,
         FileHealth::LikelyTrimmedZero => RED,
         FileHealth::PartialOrCorrupted => AMBER,
+        FileHealth::Overwritten => RED,
     }
 }
 

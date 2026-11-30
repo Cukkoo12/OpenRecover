@@ -109,6 +109,9 @@ pub enum FileHealth {
     ZeroByte,
     LikelyTrimmedZero,
     PartialOrCorrupted,
+    /// Some of the deleted file's clusters now belong to another file, so its
+    /// content has been (at least partly) replaced.
+    Overwritten,
 }
 
 impl FileHealth {
@@ -147,6 +150,13 @@ impl FileHealth {
                     "Kısmi / Riskli"
                 } else {
                     "Partial / Risky"
+                }
+            }
+            Self::Overwritten => {
+                if tr {
+                    "Üzerine Yazılmış"
+                } else {
+                    "Overwritten"
                 }
             }
         }

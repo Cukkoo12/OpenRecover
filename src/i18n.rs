@@ -152,7 +152,8 @@ impl Lang {
     }
 
     pub fn hide_trimmed(self) -> &'static str {
-        if self.is_tr() { "TRIM Gizle" } else { "Hide TRIM" }
+        // Hides TRIM-zeroed and overwritten files: neither has usable content.
+        if self.is_tr() { "Bozukları Gizle" } else { "Hide Unusable" }
     }
 
     pub fn btn_select_visible(self) -> &'static str {

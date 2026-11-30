@@ -560,6 +560,47 @@ fn reconstruct_path(seg: u64, records: &HashMap<u64, CompactRecord>) -> String {
 }
 
 /// Scan an NTFS volume/partition for recoverable deleted files.
+/// Number of clusters in `runs` that the volume bitmap marks as in use.
+/// For a deleted file any such cluster has been handed to another file.
+pub(crate) fn allocated_clusters(bitmap: &[u8], runs: &[(Option<u64>, u64)]) -> u64 {
+    let mut used = 0u64;
+    for &(lcn, count) in runs {
+        let Some(start) = lcn else { continue };
+        for c in start..start.saturating_add(count) {
+            let Some(&byte) = bitmap.get((c / 8) as usize) else {
+                break;
+            };
+            used += u64::from((byte >> (c % 8)) & 1);
+        }
+    }
+    used
+}
+
+/// Loads `$Bitmap` (MFT record 6): one bit per cluster, set when in use.
+fn read_volume_bitmap(
+    dev: &dyn BlockDevice,
+    mft_runs: &[(Option<u64>, u64)],
+    info: &NtfsVolumeInfo,
+) -> Option<Vec<u8>> {
+    let mut rec = read_runs_bytes(
+        dev,
+        mft_runs,
+        info.cluster_size,
+        6 * info.record_size as u64,
+        info.record_size,
+    )
+    .ok()?;
+    if !apply_usa_fixup(&mut rec, info.sector_size as usize) {
+        return None;
+    }
+    let spec = parse_unnamed_data_spec(&rec, info.cluster_size, info.total_clusters, None)?;
+    if let Some(inline) = spec.resident {
+        return Some(inline);
+    }
+    let bytes = read_runs_bytes(dev, &spec.runs, info.cluster_size, 0, spec.size as usize).ok()?;
+    (!bytes.is_empty()).then_some(bytes)
+}
+
 pub fn scan_ntfs(
     dev: &Arc<dyn BlockDevice>,
     cancel: &AtomicBool,
@@ -683,6 +724,14 @@ pub fn scan_ntfs(
         }
     }
 
+    // Cluster allocation map; without it files can only be judged by their first 4 KB.
+    let bitmap = read_volume_bitmap(dev.as_ref(), &mft_runs, &info);
+    if bitmap.is_none() {
+        warnings.push(
+            "NTFS scan note: $Bitmap unreadable, overwritten files cannot be detected".to_string(),
+        );
+    }
+
     let read_mft_seg = |s: u64| -> Option<Vec<u8>> {
         let off = s * info.record_size as u64;
         let mut buf =
@@ -751,7 +800,15 @@ pub fn scan_ntfs(
                     read_runs_bytes(dev.as_ref(), &spec.runs, info.cluster_size, 0, peek_len)
                         .unwrap_or_default()
                 };
-                if !spec.compressed && !first_bytes.is_empty() && first_bytes.iter().all(|&b| b == 0) {
+                let reused = bitmap
+                    .as_deref()
+                    .is_some_and(|bm| allocated_clusters(bm, &spec.runs) > 0);
+                if reused {
+                    FileHealth::Overwritten
+                } else if !spec.compressed
+                    && !first_bytes.is_empty()
+                    && first_bytes.iter().all(|&b| b == 0)
+                {
                     FileHealth::LikelyTrimmedZero
                 } else {
                     FileHealth::Intact
@@ -945,5 +1002,65 @@ mod tests {
         assert_eq!(entries[0].size, payload.len() as u64);
         let recovered = crate::core::recover::read_entry_bytes(dev.as_ref(), &entries[0], 1024).unwrap();
         assert_eq!(recovered, payload);
+    }
+
+    /// NTFS image laid out like a real volume: record 6 is `$Bitmap` (resident,
+    /// 64 clusters) and a deleted "photo.jpg" (record 9) lives at cluster 10.
+    /// `cluster10_in_use` marks that cluster as taken by another file.
+    fn ntfs_with_bitmap(cluster10_in_use: bool) -> Vec<u8> {
+        let cluster_size = 4096usize;
+        let total_clusters = 64usize;
+        let mut img = vec![0u8; total_clusters * cluster_size];
+        img[3..11].copy_from_slice(b"NTFS    ");
+        img[11..13].copy_from_slice(&512u16.to_le_bytes());
+        img[13] = 8;
+        img[40..48].copy_from_slice(&((total_clusters * 8) as u64).to_le_bytes());
+        img[48..56].copy_from_slice(&2u64.to_le_bytes());
+        img[64] = (-10i8) as u8;
+
+        // 12 records (3 clusters) starting at cluster 2.
+        let mft_base = 2 * cluster_size;
+        let put = |img: &mut Vec<u8>, n: usize, rec: Vec<u8>| {
+            img[mft_base + n * 1024..mft_base + (n + 1) * 1024].copy_from_slice(&rec);
+        };
+        put(&mut img, 0, make_mft_record(1, FLAG_IN_USE, &make_nonres_data(&[0x11, 3, 2], 12 * 1024)));
+        put(&mut img, 5, make_mft_record(5, FLAG_IN_USE | FLAG_IS_DIR, &make_fn_attr(".", 5, 5)));
+
+        // Clusters 0-4 hold boot + MFT; optionally cluster 10 too.
+        let mut bitmap = [0u8; 8];
+        bitmap[0] = 0b0001_1111;
+        if cluster10_in_use {
+            bitmap[1] |= 1 << 2;
+        }
+        let mut attrs6 = make_fn_attr("$Bitmap", 5, 5);
+        attrs6.extend_from_slice(&make_res_attr(ATTR_DATA, &bitmap));
+        put(&mut img, 6, make_mft_record(6, FLAG_IN_USE, &attrs6));
+
+        let payload = b"\xFF\xD8\xFF\xE0 deleted photo";
+        img[10 * cluster_size..10 * cluster_size + payload.len()].copy_from_slice(payload);
+        let mut attrs9 = make_fn_attr("photo.jpg", 5, 5);
+        attrs9.extend_from_slice(&make_nonres_data(&[0x11, 1, 10], payload.len() as u64));
+        put(&mut img, 9, make_mft_record(2, 0, &attrs9));
+        img
+    }
+
+    #[test]
+    fn test_bitmap_marks_reused_clusters_as_overwritten() {
+        for (in_use, expected) in [(false, FileHealth::Intact), (true, FileHealth::Overwritten)] {
+            let dev: Arc<dyn BlockDevice> = Arc::new(MemDevice(ntfs_with_bitmap(in_use)));
+            let (entries, warnings) = scan_ntfs(&dev, &AtomicBool::new(false), &mut |_| {}).unwrap();
+            assert!(warnings.iter().all(|w| !w.contains("$Bitmap")), "{:?}", warnings);
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].rel_path, "photo.jpg");
+            assert_eq!(entries[0].health, expected, "cluster 10 in use: {}", in_use);
+        }
+    }
+
+    #[test]
+    fn test_allocated_clusters_counts_only_set_bits() {
+        let bitmap = [0b1010_0000u8, 0b0000_0001];
+        assert_eq!(allocated_clusters(&bitmap, &[(Some(4), 4)]), 2); // clusters 5, 7
+        assert_eq!(allocated_clusters(&bitmap, &[(Some(0), 4), (None, 9)]), 0);
+        assert_eq!(allocated_clusters(&bitmap, &[(Some(8), 100)]), 1); // past end ignored
     }
 }

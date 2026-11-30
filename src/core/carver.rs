@@ -249,6 +249,16 @@ fn carve_marker_end(dev: &dyn BlockDevice, start: u64, end_marker: &[u8], extra_
     None
 }
 
+/// Line ending after a PDF's `%%EOF`: "\r\n" = 2, "\n" or "\r" = 1, none = 0.
+/// Assuming a fixed 2 bytes added a stray byte to PDFs ending in "\n".
+fn pdf_eol_len(dev: &dyn BlockDevice, at: u64) -> u64 {
+    match dev.read_at(at, 2).unwrap_or_default().as_slice() {
+        [b'\r', b'\n'] => 2,
+        [b'\n', ..] | [b'\r', ..] => 1,
+        _ => 0,
+    }
+}
+
 fn carve_zip_size(dev: &dyn BlockDevice, start: u64) -> Option<u64> {
     // Locate End of Central Directory PK\x05\x06 and add comment length at +20..22
     let mut pos = 0u64;
@@ -739,7 +749,8 @@ fn detect_at(
         let (ext, folder) = classify_isobmff(&sec[8..12]);
         carve_mp4_size(dev, abs_off).map(|s| (ext, folder, s))
     } else if sec.starts_with(b"%PDF-") {
-        carve_marker_end(dev, abs_off, b"%%EOF", 2, MAX_CARVE_DOC).map(|s| ("pdf", "PDF", s))
+        carve_marker_end(dev, abs_off, b"%%EOF", 0, MAX_CARVE_DOC)
+            .map(|s| ("pdf", "PDF", s + pdf_eol_len(dev, abs_off + s)))
     } else if sec.starts_with(b"PK\x03\x04") {
         carve_zip_size(dev, abs_off).map(|s| {
             let (ext, folder) = classify_zip(dev, abs_off, s);

@@ -2401,6 +2401,8 @@ fn apply_theme(ctx: &egui::Context) {
         v.extreme_bg_color = BG_SUBTLE;
         v.selection.bg_fill = ACCENT_SOFT;
         v.selection.stroke = Stroke::new(1.0, ACCENT);
+        // Hand cursor on every button (top bar, pills, CTAs), not just the cards.
+        v.interact_cursor = Some(egui::CursorIcon::PointingHand);
 
         let r = CornerRadius::same(7);
         v.widgets.noninteractive.bg_fill = BG_SURFACE;

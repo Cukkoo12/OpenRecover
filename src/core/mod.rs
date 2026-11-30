@@ -168,6 +168,11 @@ pub fn run_scan(
         }
     }
 
+    let unreadable = dev.unreadable_sectors();
+    if unreadable > 0 {
+        warnings.push(format!("Unreadable sectors skipped: {} (read as zeros)", unreadable));
+    }
+
     ScanEvent::Finished {
         entries: all_entries,
         elapsed_secs: started.elapsed().as_secs_f64(),

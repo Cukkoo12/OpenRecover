@@ -11,6 +11,86 @@ pub trait BlockDevice: Send + Sync {
     fn read_at(&self, offset: u64, len: usize) -> io::Result<Vec<u8>>;
     fn total_size(&self) -> u64;
     fn sector_size(&self) -> u32;
+
+    /// Number of sectors that could not be read and were returned as zeros so far.
+    /// Wrappers forward this; only [`ResilientDevice`] ever reports a non-zero value.
+    fn unreadable_sectors(&self) -> u64 {
+        0
+    }
+}
+
+/// Keeps going over bad sectors instead of failing the whole read.
+///
+/// A failed read is split in halves and retried until a single sector is left;
+/// sectors that still fail are returned as zeros and counted. Errors that mean
+/// "you may not read this at all" (permission, missing device) are passed through
+/// unchanged so the user still sees them.
+pub struct ResilientDevice {
+    inner: Arc<dyn BlockDevice>,
+    bad_sectors: std::sync::atomic::AtomicU64,
+}
+
+impl ResilientDevice {
+    pub fn new(inner: Arc<dyn BlockDevice>) -> Self {
+        Self {
+            inner,
+            bad_sectors: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn is_fatal(e: &io::Error) -> bool {
+        matches!(
+            e.kind(),
+            io::ErrorKind::PermissionDenied | io::ErrorKind::NotFound | io::ErrorKind::InvalidInput
+        )
+    }
+
+    /// Reads `len` bytes at `offset` into `out`, splitting around failures.
+    /// Returns `false` once the device reports end-of-data (short read).
+    fn read_split(&self, offset: u64, len: usize, out: &mut Vec<u8>) -> io::Result<bool> {
+        match self.inner.read_at(offset, len) {
+            Ok(buf) => {
+                let complete = buf.len() == len;
+                out.extend_from_slice(&buf);
+                Ok(complete)
+            }
+            Err(e) if Self::is_fatal(&e) => Err(e),
+            Err(_) => {
+                let sector = self.inner.sector_size().max(512) as usize;
+                if len <= sector {
+                    out.resize(out.len() + len, 0);
+                    self.bad_sectors
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return Ok(true);
+                }
+                let half = ((len / 2) / sector).max(1) * sector;
+                if !self.read_split(offset, half, out)? {
+                    return Ok(false);
+                }
+                self.read_split(offset + half as u64, len - half, out)
+            }
+        }
+    }
+}
+
+impl BlockDevice for ResilientDevice {
+    fn read_at(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(len);
+        self.read_split(offset, len, &mut out)?;
+        Ok(out)
+    }
+
+    fn total_size(&self) -> u64 {
+        self.inner.total_size()
+    }
+
+    fn sector_size(&self) -> u32 {
+        self.inner.sector_size()
+    }
+
+    fn unreadable_sectors(&self) -> u64 {
+        self.bad_sectors.load(std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 /// Partition / byte-range view over an underlying `BlockDevice`.
@@ -47,6 +127,10 @@ impl BlockDevice for SliceBlockDevice {
 
     fn sector_size(&self) -> u32 {
         self.inner.sector_size()
+    }
+
+    fn unreadable_sectors(&self) -> u64 {
+        self.inner.unreadable_sectors()
     }
 }
 
@@ -215,6 +299,10 @@ impl BlockDevice for CachedBlockDevice {
 
     fn sector_size(&self) -> u32 {
         self.inner.sector_size()
+    }
+
+    fn unreadable_sectors(&self) -> u64 {
+        self.inner.unreadable_sectors()
     }
 }
 
@@ -393,6 +481,8 @@ pub fn open_device_reader(info: &DeviceInfo) -> io::Result<Arc<dyn BlockDevice>>
             Arc::new(ImageFileDevice::open(Path::new(&info.raw_device_path))?)
         }
     };
+    // Bad sectors are zero-filled and counted instead of aborting the scan.
+    let raw: Arc<dyn BlockDevice> = Arc::new(ResilientDevice::new(raw));
 
     let ranged: Arc<dyn BlockDevice> = if info.base_offset > 0 || info.part_length > 0 {
         let len = if info.part_length > 0 {
@@ -1212,5 +1302,82 @@ mod same_volume_tests {
         let dest = Path::new(r"C:\OpenRecover_Restored\sub");
         assert!(is_same_volume(&source(Some(r"C:\"), None, BusKind::Sata), dest));
         assert!(!is_same_volume(&source(None, None, BusKind::ImageFile), dest));
+    }
+}
+
+#[cfg(test)]
+mod resilient_tests {
+    use super::*;
+
+    /// Device whose reads fail whenever they touch `bad` (byte range), like a
+    /// disk with a damaged area. `fatal` makes every read fail with that kind.
+    pub(crate) struct FlakyDev {
+        pub data: Vec<u8>,
+        pub bad: std::ops::Range<u64>,
+        pub fatal: Option<io::ErrorKind>,
+    }
+
+    impl BlockDevice for FlakyDev {
+        fn read_at(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+            if let Some(kind) = self.fatal {
+                return Err(io::Error::new(kind, "fatal"));
+            }
+            let end = (offset + len as u64).min(self.data.len() as u64);
+            if offset < self.bad.end && end > self.bad.start {
+                return Err(io::Error::other("CRC error"));
+            }
+            if offset >= end {
+                return Ok(Vec::new());
+            }
+            Ok(self.data[offset as usize..end as usize].to_vec())
+        }
+        fn total_size(&self) -> u64 {
+            self.data.len() as u64
+        }
+        fn sector_size(&self) -> u32 {
+            512
+        }
+    }
+
+    #[test]
+    fn bad_sector_is_zero_filled_and_counted() {
+        let data: Vec<u8> = (0..64 * 1024).map(|i| (i % 251 + 1) as u8).collect();
+        let dev = ResilientDevice::new(Arc::new(FlakyDev {
+            data: data.clone(),
+            bad: 10_240..10_752, // exactly sector 20
+            fatal: None,
+        }));
+
+        let got = dev.read_at(0, data.len()).unwrap();
+        assert_eq!(got.len(), data.len());
+        assert!(got[10_240..10_752].iter().all(|&b| b == 0));
+        assert_eq!(&got[..10_240], &data[..10_240]);
+        assert_eq!(&got[10_752..], &data[10_752..]);
+        assert_eq!(dev.unreadable_sectors(), 1);
+    }
+
+    #[test]
+    fn permission_errors_are_not_hidden() {
+        let dev = ResilientDevice::new(Arc::new(FlakyDev {
+            data: vec![0; 4096],
+            bad: 0..0,
+            fatal: Some(io::ErrorKind::PermissionDenied),
+        }));
+        assert_eq!(
+            dev.read_at(0, 4096).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(dev.unreadable_sectors(), 0);
+    }
+
+    #[test]
+    fn short_read_at_end_of_device_is_not_a_bad_sector() {
+        let dev = ResilientDevice::new(Arc::new(FlakyDev {
+            data: vec![7; 1000],
+            bad: 0..0,
+            fatal: None,
+        }));
+        assert_eq!(dev.read_at(512, 4096).unwrap().len(), 488);
+        assert_eq!(dev.unreadable_sectors(), 0);
     }
 }

@@ -411,6 +411,7 @@ pub fn recover_entries(
             let mut wrote_bytes = 0u64;
             let mut has_nonzero = false;
             let mut saved_at = dest.clone();
+            let bad_before = dev.unreadable_sectors();
 
             let res: io::Result<()> = (|| -> io::Result<()> {
                 match &entry.payload {
@@ -482,11 +483,18 @@ pub fn recover_entries(
 
             row.written = wrote_bytes;
             row.saved = saved_at.to_string_lossy().to_string();
+            let bad_in_file = dev.unreadable_sectors().saturating_sub(bad_before);
             match res {
                 Ok(()) => {
                     if separate_trimmed && !has_nonzero && wrote_bytes > 0 {
                         summary.separated_trimmed += 1;
                         row.status = "trim_zeroed";
+                    } else if bad_in_file > 0 {
+                        // Full length written, but some sectors are zeros from a bad area.
+                        summary.recovered_partial += 1;
+                        summary.bytes_written += wrote_bytes;
+                        row.status = "partial";
+                        row.error = format!("{} unreadable sector(s) filled with zeros", bad_in_file);
                     } else if wrote_bytes < entry.size {
                         summary.recovered_partial += 1;
                         summary.bytes_written += wrote_bytes;
@@ -635,6 +643,57 @@ mod tests {
         assert_eq!(second.recovered_intact, 1);
         assert_eq!(fs::read(dest.join("x/photo.jpg")).unwrap(), b"ONE!");
         assert_eq!(fs::read(dest.join("x/photo_7.jpg")).unwrap(), b"TWO!");
+        fs::remove_dir_all(&dest).unwrap();
+    }
+
+    /// Fails every read that touches `bad`, like a damaged disk area.
+    struct BadAreaDev {
+        data: Vec<u8>,
+        bad: std::ops::Range<u64>,
+    }
+    impl BlockDevice for BadAreaDev {
+        fn read_at(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+            let end = (offset + len as u64).min(self.data.len() as u64);
+            if offset < self.bad.end && end > self.bad.start {
+                return Err(io::Error::other("CRC error"));
+            }
+            Ok(self.data[offset as usize..end as usize].to_vec())
+        }
+        fn total_size(&self) -> u64 {
+            self.data.len() as u64
+        }
+        fn sector_size(&self) -> u32 {
+            512
+        }
+    }
+
+    #[test]
+    fn file_over_bad_sector_is_partial_and_the_rest_still_recovers() {
+        let dest = temp_dir("badsector");
+        let dev: Arc<dyn BlockDevice> = Arc::new(crate::core::device::ResilientDevice::new(
+            Arc::new(BadAreaDev {
+                data: vec![0x77; 16 * 1024],
+                bad: 2048..2560, // inside the first file only
+            }),
+        ));
+        let sum = recover_entries(
+            &dev,
+            &[entry(1, "a.bin", 0, 4096), entry(2, "b.bin", 8192, 4096)],
+            &dest,
+            true,
+            &AtomicBool::new(false),
+            &mut |_| {},
+        );
+
+        assert_eq!(sum.recovered_partial, 1);
+        assert_eq!(sum.recovered_intact, 1);
+        assert_eq!(sum.skipped_errors, 0);
+        let lines = report_lines(&sum);
+        assert!(lines[1].starts_with("partial,4096,4096,"), "{}", lines[1]);
+        assert!(lines[1].contains("1 unreadable sector(s)"), "{}", lines[1]);
+        assert!(lines[2].starts_with("recovered,"), "{}", lines[2]);
+        let a = fs::read(dest.join("a.bin")).unwrap();
+        assert!(a[2048..2560].iter().all(|&b| b == 0));
         fs::remove_dir_all(&dest).unwrap();
     }
 

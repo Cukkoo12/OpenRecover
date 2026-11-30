@@ -32,7 +32,7 @@ Free, fast, open-source data recovery for **SSDs, HDDs, USB flash drives, SD/mic
 </a>
 
 - **Microsoft Store:** Tek tıkla kurulum ve otomatik güncellemeler için **[Microsoft Store sayfasından](https://apps.microsoft.com/detail/9p7107gzt7rv)** yükleyebilirsiniz.
-- **Taşınabilir Sürüm (Kurulum Gerektirmez):** **[GitHub Releases (v0.1.1)](https://github.com/Cukkoo12/OpenRecover/releases/latest)** sayfasından tek başına çalışan **[openrecover.exe](https://github.com/Cukkoo12/OpenRecover/releases/latest/download/openrecover.exe)** (`~15.0 MB`) dosyasını veya `OpenRecover-v0.1.1-windows-x64.zip` paketini indirebilirsiniz.
+- **Taşınabilir Sürüm (Kurulum Gerektirmez):** **[GitHub Releases (v0.1.1)](https://github.com/Cukkoo12/OpenRecover/releases/latest)** sayfasından tek başına çalışan **[openrecover.exe](https://github.com/Cukkoo12/OpenRecover/releases/latest/download/openrecover.exe)** (`~5.6 MB`) dosyasını veya `OpenRecover-v0.1.1-windows-x64.zip` paketini indirebilirsiniz.
 
 ### Özellikler
 
@@ -96,7 +96,7 @@ Full folder-tree reconstruction + sector-level signature carving + live preview 
 </a>
 
 - **Microsoft Store:** Install with one click and automatic updates from the **[Microsoft Store](https://apps.microsoft.com/detail/9p7107gzt7rv)**.
-- **Portable (No Installer):** Grab the standalone **[openrecover.exe](https://github.com/Cukkoo12/OpenRecover/releases/latest/download/openrecover.exe)** (`~15.0 MB`) or the full archive from **[GitHub Releases](https://github.com/Cukkoo12/OpenRecover/releases/latest)**.
+- **Portable (No Installer):** Grab the standalone **[openrecover.exe](https://github.com/Cukkoo12/OpenRecover/releases/latest/download/openrecover.exe)** (`~5.6 MB`) or the full archive from **[GitHub Releases](https://github.com/Cukkoo12/OpenRecover/releases/latest)**.
 
 ### Features
 

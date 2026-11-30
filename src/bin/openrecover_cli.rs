@@ -5,6 +5,7 @@ use std::sync::Arc;
 use openrecover::core::device::{
     enumerate_devices, inspect_image_file, is_same_volume, open_device_reader,
 };
+use openrecover::core::imaging::create_image;
 use openrecover::core::lost_partitions::{as_devices, find_lost_partitions, probe_at};
 use openrecover::core::recover::recover_entries;
 use openrecover::core::run_scan;
@@ -18,12 +19,14 @@ fn print_usage() {
     println!("  openrecover-cli list");
     println!("  openrecover-cli scan <source> [--mode quick|carve|combined] [--at <offset>] [--filter <substr>] [--out <dest_dir>]");
     println!("  openrecover-cli find-partitions <source>");
+    println!("  openrecover-cli image <source> <output.img>");
     println!("Examples:");
     println!("  openrecover-cli list");
     println!("  openrecover-cli scan C: --mode quick --filter AppData/Roaming --out D:\\Restored");
     println!("  openrecover-cli scan sdcard.img --mode combined --out D:\\SD_Out");
     println!("  openrecover-cli find-partitions phys:1");
     println!("  openrecover-cli scan phys:1 --at 1048576 --out D:\\Lost_Partition");
+    println!("  openrecover-cli image phys:1 E:\\failing_disk.img");
 }
 
 fn fail(msg: &str, code: i32) -> ! {
@@ -112,6 +115,42 @@ fn find_partitions_cmd(src: &str) {
         );
     }
     println!("Scan one with: openrecover-cli scan {} --at <offset>", src);
+}
+
+fn image_cmd(src: &str, out: &str) {
+    let source = resolve_source(src, true);
+    let out = PathBuf::from(out);
+    let out_dir = out.parent().map(PathBuf::from).unwrap_or_default();
+    if is_same_volume(&source, &out_dir) {
+        fail(
+            &format!("Refusing to write the image onto the source disk: {}", out.display()),
+            3,
+        );
+    }
+    let dev = open_device_reader(&source).unwrap_or_else(|e| fail(&e.to_string(), 2));
+    println!("Imaging {} -> {}", source.display_name, out.display());
+    let cancel = AtomicBool::new(false);
+    let sum = create_image(dev.as_ref(), &out, &cancel, &mut |done, total, bad| {
+        eprint!(
+            "\r  {:>5.1}% | {} / {} | unreadable sectors={}   ",
+            done as f64 * 100.0 / total.max(1) as f64,
+            format_bytes(done),
+            format_bytes(total),
+            bad
+        );
+    })
+    .unwrap_or_else(|e| fail(&e.to_string(), 2));
+    eprintln!();
+    println!(
+        "Image written: {} ({}) in {:.1}s, unreadable sectors: {}",
+        out.display(),
+        format_bytes(sum.bytes_written),
+        sum.elapsed_secs,
+        sum.unreadable_sectors
+    );
+    if let Some(log) = &sum.bad_sector_log {
+        println!("Bad sector list: {}", log.display());
+    }
 }
 
 fn scan_cmd(args: &[String]) {
@@ -281,6 +320,7 @@ fn main() {
         }
         Some("scan") if args.len() >= 3 => scan_cmd(&args),
         Some("find-partitions") if args.len() >= 3 => find_partitions_cmd(&args[2]),
+        Some("image") if args.len() >= 4 => image_cmd(&args[2], &args[3]),
         _ => print_usage(),
     }
 }

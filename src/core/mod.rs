@@ -1,6 +1,7 @@
 pub mod carver;
 pub mod device;
 pub mod fat;
+pub mod imaging;
 pub mod lost_partitions;
 pub mod ntfs;
 pub mod recover;

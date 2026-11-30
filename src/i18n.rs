@@ -131,6 +131,18 @@ impl Lang {
         }
     }
 
+    pub fn btn_create_image(self) -> &'static str {
+        if self.is_tr() { "Disk İmajı Al" } else { "Create Disk Image" }
+    }
+
+    pub fn create_image_hint(self) -> &'static str {
+        if self.is_tr() {
+            "Seçili diskin birebir kopyasını (.img) başka bir diske kaydeder. Arızalı disklerde önce imaj alıp imajı taramak en güvenlisidir; okunamayan sektörler sıfırla doldurulup kaydedilir."
+        } else {
+            "Saves an exact copy (.img) of the selected disk to another drive. On failing disks, image first and scan the image; unreadable sectors are zero-filled and logged."
+        }
+    }
+
     pub fn btn_start_scan(self) -> &'static str {
         if self.is_tr() { "Taramayı Başlat  →" } else { "Start Scan  →" }
     }
@@ -293,6 +305,7 @@ impl Lang {
                 "exFAT" => "Scanning exFAT".to_string(),
                 "FAT32" => "Scanning FAT32".to_string(),
                 "Lost Partition Search" => "Searching for Lost Partitions".to_string(),
+                "Imaging" => "Creating Disk Image".to_string(),
                 _ => stage.to_string(),
             };
         }
@@ -303,6 +316,7 @@ impl Lang {
             "exFAT" => "exFAT Dizinleri Taranıyor".to_string(),
             "FAT32" => "FAT32 Dizinleri Taranıyor".to_string(),
             "Lost Partition Search" => "Kayıp Bölümler Aranıyor".to_string(),
+            "Imaging" => "Disk İmajı Alınıyor".to_string(),
             _ => stage.to_string(),
         }
     }

@@ -14,6 +14,7 @@ use crate::core::types::{
     format_bytes, format_date, local_utc_offset_secs, BusKind, DeviceInfo, FileCategory, FileHealth, RecoverEvent, RecoverSummary,
     RecoveredEntry, ScanEvent, ScanMode,
 };
+use crate::core::imaging::{create_image, ImageSummary};
 use crate::core::lost_partitions::{as_devices, find_lost_partitions, FoundPartition};
 use crate::core::{run_scan, FolderNode};
 use crate::i18n::Lang;
@@ -57,6 +58,21 @@ enum PartEvent {
     Progress(f32, usize),
     Done(Vec<FoundPartition>),
     Failed(String),
+}
+
+/// Messages from the disk imaging thread.
+enum ImgEvent {
+    Progress(u64, u64, u64),
+    Done(ImageSummary),
+    Failed(String),
+}
+
+/// Which long-running job the scanning view is currently showing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BusyTask {
+    Scan,
+    PartitionSearch,
+    Imaging,
 }
 
 /// Results table column used for sorting.
@@ -166,6 +182,11 @@ pub struct OpenRecoverApp {
     part_rx: Option<mpsc::Receiver<PartEvent>>,
     part_parent: Option<DeviceInfo>,
     home_notice: Option<String>,
+
+    // Disk imaging: progress channel and the image being written
+    img_rx: Option<mpsc::Receiver<ImgEvent>>,
+    img_out: Option<PathBuf>,
+    busy_task: BusyTask,
 
     // Results table sort: (column, descending)
     sort: Option<(SortKey, bool)>,
@@ -278,6 +299,9 @@ impl OpenRecoverApp {
             part_rx: None,
             part_parent: None,
             home_notice: None,
+            img_rx: None,
+            img_out: None,
+            busy_task: BusyTask::Scan,
             utc_offset: local_utc_offset_secs(),
         }
     }
@@ -321,6 +345,7 @@ impl OpenRecoverApp {
 
         self.show_home = false;
         self.scanning = true;
+        self.busy_task = BusyTask::Scan;
         self.scan_error = None;
         self.home_notice = None;
         self.scan_warnings.clear();
@@ -369,6 +394,7 @@ impl OpenRecoverApp {
         let device = self.devices[dev_idx].clone();
         self.part_parent = Some(device.clone());
         self.scanning = true;
+        self.busy_task = BusyTask::PartitionSearch;
         self.scan_error = None;
         self.home_notice = None;
         self.scan_stage = "Lost Partition Search".to_string();
@@ -445,6 +471,121 @@ impl OpenRecoverApp {
             self.show_home = true;
         } else {
             self.part_rx = Some(rx);
+        }
+    }
+
+    /// Copies the selected source into a new `.img` the user picks, then adds
+    /// that image as a source so it can be scanned instead of the disk.
+    fn start_imaging(&mut self, ctx: &egui::Context) {
+        let Some(dev_idx) = self.selected_device_idx else {
+            return;
+        };
+        let device = self.devices[dev_idx].clone();
+        let tr = self.lang.is_tr();
+        let default_name = format!(
+            "{}.img",
+            crate::core::recover::sanitize_component(&short_device_title(&device)).replace(' ', "_")
+        );
+        let Some(out) = rfd::FileDialog::new()
+            .add_filter("Disk image", &["img"])
+            .set_file_name(default_name)
+            .save_file()
+        else {
+            return;
+        };
+        let out_dir = out.parent().map(PathBuf::from).unwrap_or_default();
+        if is_same_volume(&device, &out_dir) {
+            self.scan_error = Some(self.lang.same_drive_warning().to_string());
+            return;
+        }
+        if out.exists() {
+            self.scan_error = Some(if tr {
+                format!("{} zaten var; üzerine yazılmaz. Başka bir ad seçin.", out.display())
+            } else {
+                format!("{} already exists and will not be overwritten. Pick another name.", out.display())
+            });
+            return;
+        }
+
+        self.scanning = true;
+        self.busy_task = BusyTask::Imaging;
+        self.scan_error = None;
+        self.home_notice = None;
+        self.scan_stage = "Imaging".to_string();
+        self.scan_fraction = 0.0;
+        self.scan_found = 0;
+        self.scan_detail.clear();
+        self.img_out = Some(out.clone());
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.scan_cancel = Arc::clone(&cancel);
+        let (tx, rx) = mpsc::channel();
+        self.img_rx = Some(rx);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let ev = match open_device_reader(&device) {
+                Ok(dev) => {
+                    let progress_tx = tx.clone();
+                    match create_image(dev.as_ref(), &out, &cancel, &mut |done, total, bad| {
+                        let _ = progress_tx.send(ImgEvent::Progress(done, total, bad));
+                    }) {
+                        Ok(sum) => ImgEvent::Done(sum),
+                        Err(e) => ImgEvent::Failed(e.to_string()),
+                    }
+                }
+                Err(e) => ImgEvent::Failed(e.to_string()),
+            };
+            let _ = tx.send(ev);
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_imaging(&mut self) {
+        let Some(rx) = self.img_rx.take() else {
+            return;
+        };
+        let tr = self.lang.is_tr();
+        let mut finished = false;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                ImgEvent::Progress(done, total, bad) => {
+                    self.scan_fraction = done as f32 / total.max(1) as f32;
+                    self.scan_found = bad as usize;
+                    self.scan_detail = format!("{} / {}", format_bytes(done), format_bytes(total));
+                }
+                ImgEvent::Failed(err) => {
+                    self.scan_error = Some(err);
+                    finished = true;
+                }
+                ImgEvent::Done(sum) => {
+                    let out = self.img_out.clone().unwrap_or_default();
+                    let first_new = self.devices.len();
+                    if let Ok(imgs) = inspect_image_file(&out) {
+                        self.devices.extend(imgs);
+                        if self.devices.len() > first_new {
+                            self.selected_device_idx = Some(first_new);
+                        }
+                    }
+                    let bad_note = match (&sum.bad_sector_log, tr) {
+                        (Some(log), true) => format!(" Okunamayan {} sektör sıfırla dolduruldu (liste: {}).", sum.unreadable_sectors, log.display()),
+                        (Some(log), false) => format!(" {} unreadable sector(s) were zero-filled (list: {}).", sum.unreadable_sectors, log.display()),
+                        (None, _) => String::new(),
+                    };
+                    self.home_notice = Some(match (sum.cancelled, tr) {
+                        (false, true) => format!("İmaj kaydedildi: {} ({}).{} Kaynak listesine eklendi ve seçildi; şimdi taratabilirsiniz.", out.display(), format_bytes(sum.bytes_written), bad_note),
+                        (false, false) => format!("Image saved: {} ({}).{} It was added to the sources and selected; scan it now.", out.display(), format_bytes(sum.bytes_written), bad_note),
+                        (true, true) => format!("İmaj alma durduruldu; eksik imaj: {} ({} / {}).{}", out.display(), format_bytes(sum.bytes_written), format_bytes(sum.total_bytes), bad_note),
+                        (true, false) => format!("Imaging stopped; partial image: {} ({} of {}).{}", out.display(), format_bytes(sum.bytes_written), format_bytes(sum.total_bytes), bad_note),
+                    });
+                    finished = true;
+                }
+            }
+        }
+        if finished {
+            self.scanning = false;
+            self.show_home = true;
+        } else {
+            self.img_rx = Some(rx);
         }
     }
 
@@ -856,6 +997,7 @@ impl eframe::App for OpenRecoverApp {
         self.poll_scan();
         self.poll_recovery();
         self.poll_partition_search();
+        self.poll_imaging();
         if self.scanning || self.recovering {
             // Single, capped heartbeat that drives progress polling and all busy animations.
             ctx.request_repaint_after(BUSY_FRAME);
@@ -1258,6 +1400,16 @@ impl OpenRecoverApp {
                                         {
                                             self.start_partition_search(ctx);
                                         }
+                                        let image = ui.add_enabled_ui(can_start, |ui| {
+                                            subtle_button(ui, self.lang.btn_create_image())
+                                        });
+                                        if image
+                                            .inner
+                                            .on_hover_text(self.lang.create_image_hint())
+                                            .clicked()
+                                        {
+                                            self.start_imaging(ctx);
+                                        }
                                     });
                                 });
                             });
@@ -1591,11 +1743,13 @@ impl OpenRecoverApp {
                     ui.horizontal(|ui| {
                         pill_badge(
                             ui,
-                            &match (self.lang.is_tr(), self.part_rx.is_some()) {
-                                (true, false) => format!("Bulunan: {} dosya", found_shown),
-                                (false, false) => format!("Found: {} files", found_shown),
-                                (true, true) => format!("Bulunan: {} bölüm", found_shown),
-                                (false, true) => format!("Found: {} partitions", found_shown),
+                            &match (self.lang.is_tr(), self.busy_task) {
+                                (true, BusyTask::Scan) => format!("Bulunan: {} dosya", found_shown),
+                                (false, BusyTask::Scan) => format!("Found: {} files", found_shown),
+                                (true, BusyTask::PartitionSearch) => format!("Bulunan: {} bölüm", found_shown),
+                                (false, BusyTask::PartitionSearch) => format!("Found: {} partitions", found_shown),
+                                (true, BusyTask::Imaging) => format!("Okunamayan: {} sektör", found_shown),
+                                (false, BusyTask::Imaging) => format!("Unreadable: {} sectors", found_shown),
                             },
                             EMERALD,
                             EMERALD_SOFT,

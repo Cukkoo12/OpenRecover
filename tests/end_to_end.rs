@@ -11,7 +11,8 @@ use openrecover::core::recover::recover_entries;
 use openrecover::core::run_scan;
 use openrecover::core::session::{load_session, save_session};
 use openrecover::core::types::{
-    BusKind, DeviceInfo, FileHealth, FileSystemKind, RecoveredEntry, ScanEvent, ScanMode,
+    local_utc_offset_secs, BusKind, DeviceInfo, FileHealth, FileSystemKind, RecoveredEntry,
+    ScanEvent, ScanMode,
 };
 
 const SECTOR: usize = 512;
@@ -172,7 +173,9 @@ fn fat32_image_deleted_files_recover_byte_identical() {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        assert_eq!(secs, 1_592_222_400, "{}", name);
+        // FAT stores local time: 12:00 on this machine's clock, as UTC.
+        let expected = 1_592_222_400 - local_utc_offset_secs();
+        assert_eq!(secs as i64, expected, "{}", name);
     }
 }
 

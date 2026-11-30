@@ -62,6 +62,23 @@ fn clusters_to_byte_runs(
     runs
 }
 
+/// FAT and exFAT store local wall-clock time, not UTC. Converts to UTC using the
+/// zone exFAT recorded (UtcOffset byte: bit 7 = valid, low 7 bits = signed
+/// 15-minute steps) or, failing that, `machine_offset` (this PC's current zone).
+fn local_to_utc(local_unix: i64, exfat_utc_offset: Option<u8>, machine_offset: i64) -> i64 {
+    if local_unix == 0 {
+        return 0;
+    }
+    let offset = match exfat_utc_offset {
+        Some(b) if b & 0x80 != 0 => {
+            let steps = ((b << 1) as i8 >> 1) as i64; // sign-extend 7 bits
+            steps * 15 * 60
+        }
+        _ => machine_offset,
+    };
+    local_unix - offset
+}
+
 fn dos_time_to_unix(dos_date: u16, dos_time: u16) -> i64 {
     if dos_date == 0 {
         return 0;
@@ -210,6 +227,7 @@ pub fn scan_exfat(
             .is_some_and(|b| (b >> (bit % 8)) & 1 == 1)
     };
 
+    let machine_offset = crate::core::types::local_utc_offset_secs();
     let mut visited_dirs: HashSet<u32> = HashSet::new();
     // Queue: (cluster, is_parent_deleted, no_fat_chain, dir_size_opt, dir_rel_path)
     let mut queue: Vec<(u32, bool, bool, Option<u64>, String)> =
@@ -262,8 +280,11 @@ pub fn scan_exfat(
                 let file_attrs = u16::from_le_bytes([e[4], e[5]]);
                 let is_dir = (file_attrs & 0x0010) != 0;
                 let mod_ts = u32::from_le_bytes(e[12..16].try_into().unwrap());
-                let modified_unix =
-                    dos_time_to_unix((mod_ts >> 16) as u16, (mod_ts & 0xFFFF) as u16);
+                let modified_unix = local_to_utc(
+                    dos_time_to_unix((mod_ts >> 16) as u16, (mod_ts & 0xFFFF) as u16),
+                    Some(e[23]), // LastModifiedUtcOffset
+                    machine_offset,
+                );
 
                 if sec_count >= 2 && idx + sec_count < num_entries {
                     let s_ext = &dir_bytes[(idx + 1) * 32..(idx + 2) * 32];
@@ -431,6 +452,7 @@ pub fn scan_fat32(
 
     let mut entries = Vec::new();
     let mut warnings = Vec::new();
+    let machine_offset = crate::core::types::local_utc_offset_secs();
     let mut visited_dirs: HashSet<u32> = HashSet::new();
     let mut queue: Vec<(u32, bool, String)> = vec![(root_clus, false, String::new())];
     let mut next_id = 1u64;
@@ -503,7 +525,8 @@ pub fn scan_fat32(
             let file_size = u32::from_le_bytes(e[28..32].try_into().unwrap()) as u64;
             let mod_time = u16::from_le_bytes([e[22], e[23]]);
             let mod_date = u16::from_le_bytes([e[24], e[25]]);
-            let modified_unix = dos_time_to_unix(mod_date, mod_time);
+            let modified_unix =
+                local_to_utc(dos_time_to_unix(mod_date, mod_time), None, machine_offset);
             let is_dir = (attr & 0x10) != 0;
 
             let rel_path = if prefix.is_empty() {
@@ -742,6 +765,19 @@ mod tests {
 
         let (reused, _) = scan_exfat_image(exfat_image(Some(0b0000_1001)));
         assert_eq!(reused[0].health, FileHealth::Overwritten);
+    }
+
+    #[test]
+    fn fat_local_times_are_converted_to_utc() {
+        let local = 1_592_222_400; // 2020-06-15 12:00 as written on the disk
+                                   // FAT32 / exFAT without a recorded zone: this machine's offset (here +3 h).
+        assert_eq!(local_to_utc(local, None, 3 * 3600), local - 3 * 3600);
+        assert_eq!(local_to_utc(local, Some(0x00), 3 * 3600), local - 3 * 3600);
+        // exFAT recorded UTC+3 (12 x 15 min) and UTC-5 (-20 x 15 min, 7-bit two's complement).
+        assert_eq!(local_to_utc(local, Some(0x80 | 12), 0), local - 3 * 3600);
+        assert_eq!(local_to_utc(local, Some(0x80 | 0x6C), 0), local + 5 * 3600);
+        // Unknown date stays unknown.
+        assert_eq!(local_to_utc(0, None, 3600), 0);
     }
 
     const FAT32_MSG: &[u8] = b"FAT32 LFN OK";

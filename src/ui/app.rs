@@ -189,6 +189,9 @@ pub struct OpenRecoverApp {
     img_out: Option<PathBuf>,
     busy_task: BusyTask,
 
+    // Width the top bar's right-hand buttons used last frame
+    top_right_width: f32,
+
     // Results table sort: (column, descending)
     sort: Option<(SortKey, bool)>,
     // Local time offset for the "Modified" column
@@ -297,6 +300,7 @@ impl OpenRecoverApp {
             drawer_last_idx: None,
             same_vol_cache: None,
             sort: None,
+            top_right_width: 480.0,
             part_rx: None,
             part_parent: None,
             home_notice: None,
@@ -486,11 +490,7 @@ impl OpenRecoverApp {
         };
         let device = self.devices[dev_idx].clone();
         let tr = self.lang.is_tr();
-        let default_name = format!(
-            "{}.img",
-            crate::core::recover::sanitize_component(&short_device_title(&device))
-                .replace(' ', "_")
-        );
+        let default_name = format!("{}.img", file_stem(&device));
         let Some(out) = rfd::FileDialog::new()
             .add_filter("Disk image", &["img"])
             .set_file_name(default_name)
@@ -614,10 +614,7 @@ impl OpenRecoverApp {
         let Some(device) = self.selected_device_idx.and_then(|i| self.devices.get(i)) else {
             return;
         };
-        let default_name = format!(
-            "{}_scan.orscan",
-            crate::core::recover::sanitize_component(&short_device_title(device)).replace(' ', "_")
-        );
+        let default_name = format!("{}_scan.orscan", file_stem(device));
         let Some(path) = rfd::FileDialog::new()
             .add_filter("OpenRecover scan", &["orscan"])
             .set_file_name(default_name)
@@ -1229,17 +1226,23 @@ impl OpenRecoverApp {
                         if subtle_button(ui, self.lang.btn_back_sources()).clicked() {
                             self.show_home = true;
                         }
+                        // Fit the source pill into what the right-hand buttons leave
+                        // free (measured last frame); skip it when there is no room.
+                        let room = ui.available_width() - self.top_right_width - 24.0;
                         if let Some(dev) =
                             self.selected_device_idx.and_then(|i| self.devices.get(i))
                         {
-                            ui.add_space(6.0);
-                            pill_badge(
-                                ui,
-                                &short_device_title(dev),
-                                TEXT_SEC,
-                                BG_SUBTLE,
-                                BORDER_SUBTLE,
-                            );
+                            if room > 90.0 {
+                                ui.add_space(6.0);
+                                let max_chars = ((room - 20.0) / 6.8) as usize;
+                                pill_badge(
+                                    ui,
+                                    &compact_title(dev, max_chars.clamp(8, 48)),
+                                    TEXT_SEC,
+                                    BG_SUBTLE,
+                                    BORDER_SUBTLE,
+                                );
+                            }
                         }
                     } else if self.show_home && !self.entries.is_empty() && !self.scanning {
                         ui.add_space(10.0);
@@ -1248,104 +1251,106 @@ impl OpenRecoverApp {
                         }
                     }
 
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // Segmented TR | EN switch
-                        egui::Frame::NONE
-                            .fill(BG_SUBTLE)
-                            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                            .corner_radius(8.0)
-                            .inner_margin(egui::Margin::same(2))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 2.0;
-                                    if pill_button(ui, self.lang == Lang::En, "EN").clicked() {
-                                        self.lang = Lang::En;
-                                    }
-                                    if pill_button(ui, self.lang == Lang::Tr, "TR").clicked() {
-                                        self.lang = Lang::Tr;
-                                    }
+                    let right =
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            // Segmented TR | EN switch
+                            egui::Frame::NONE
+                                .fill(BG_SUBTLE)
+                                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                                .corner_radius(8.0)
+                                .inner_margin(egui::Margin::same(2))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 2.0;
+                                        if pill_button(ui, self.lang == Lang::En, "EN").clicked() {
+                                            self.lang = Lang::En;
+                                        }
+                                        if pill_button(ui, self.lang == Lang::Tr, "TR").clicked() {
+                                            self.lang = Lang::Tr;
+                                        }
+                                    });
                                 });
-                            });
 
-                        ui.add_space(6.0);
+                            ui.add_space(6.0);
 
-                        if self.is_admin {
-                            pill_badge(
-                                ui,
-                                &format!("● {}", self.lang.title_admin_ok()),
-                                EMERALD,
-                                EMERALD_SOFT,
-                                Color32::from_rgba_unmultiplied(16, 185, 129, 90),
-                            );
-                        } else if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(self.lang.btn_elevate())
-                                        .size(12.0)
-                                        .strong()
-                                        .color(AMBER),
-                                )
-                                .fill(AMBER_SOFT)
-                                .stroke(Stroke::new(
-                                    1.0,
-                                    Color32::from_rgba_unmultiplied(245, 158, 11, 100),
-                                ))
-                                .corner_radius(8.0),
-                            )
-                            .clicked()
-                        {
-                            if relaunch_as_admin().is_ok() {
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                            } else {
-                                self.elevate_failed = true;
-                                if !self.scanning && self.entries.is_empty() {
-                                    self.show_home = true;
-                                }
-                            }
-                        }
-
-                        if !self.scanning {
-                            let open_scan = if self.lang.is_tr() {
-                                "Tarama Aç"
-                            } else {
-                                "Open Scan"
-                            };
-                            if subtle_button(ui, open_scan).clicked() {
-                                self.open_scan_dialog();
-                            }
-                            if subtle_button(ui, self.lang.btn_open_img()).clicked() {
-                                self.open_image_dialog();
-                            }
-                            if self.show_home
-                                && subtle_button(ui, self.lang.btn_refresh()).clicked()
-                            {
-                                self.refresh_devices();
-                            }
-                        }
-
-                        #[cfg(feature = "donate-link")]
-                        {
-                            let support_resp = ui
+                            if self.is_admin {
+                                pill_badge(
+                                    ui,
+                                    &format!("● {}", self.lang.title_admin_ok()),
+                                    EMERALD,
+                                    EMERALD_SOFT,
+                                    Color32::from_rgba_unmultiplied(16, 185, 129, 90),
+                                );
+                            } else if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new(self.lang.btn_support())
+                                        RichText::new(self.lang.btn_elevate())
                                             .size(12.0)
                                             .strong()
-                                            .color(ACCENT),
+                                            .color(AMBER),
                                     )
-                                    .fill(ACCENT_SOFT)
-                                    .stroke(Stroke::new(1.0, ACCENT_BORDER))
+                                    .fill(AMBER_SOFT)
+                                    .stroke(Stroke::new(
+                                        1.0,
+                                        Color32::from_rgba_unmultiplied(245, 158, 11, 100),
+                                    ))
                                     .corner_radius(8.0),
                                 )
-                                .on_hover_text(self.lang.support_tooltip());
-                            if support_resp.hovered() {
-                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                .clicked()
+                            {
+                                if relaunch_as_admin().is_ok() {
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                } else {
+                                    self.elevate_failed = true;
+                                    if !self.scanning && self.entries.is_empty() {
+                                        self.show_home = true;
+                                    }
+                                }
                             }
-                            if support_resp.clicked() {
-                                ctx.open_url(egui::OpenUrl::new_tab(BUY_ME_A_COFFEE_URL));
+
+                            if !self.scanning {
+                                let open_scan = if self.lang.is_tr() {
+                                    "Tarama Aç"
+                                } else {
+                                    "Open Scan"
+                                };
+                                if subtle_button(ui, open_scan).clicked() {
+                                    self.open_scan_dialog();
+                                }
+                                if subtle_button(ui, self.lang.btn_open_img()).clicked() {
+                                    self.open_image_dialog();
+                                }
+                                if self.show_home
+                                    && subtle_button(ui, self.lang.btn_refresh()).clicked()
+                                {
+                                    self.refresh_devices();
+                                }
                             }
-                        }
-                    });
+
+                            #[cfg(feature = "donate-link")]
+                            {
+                                let support_resp = ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(self.lang.btn_support())
+                                                .size(12.0)
+                                                .strong()
+                                                .color(ACCENT),
+                                        )
+                                        .fill(ACCENT_SOFT)
+                                        .stroke(Stroke::new(1.0, ACCENT_BORDER))
+                                        .corner_radius(8.0),
+                                    )
+                                    .on_hover_text(self.lang.support_tooltip());
+                                if support_resp.hovered() {
+                                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if support_resp.clicked() {
+                                    ctx.open_url(egui::OpenUrl::new_tab(BUY_ME_A_COFFEE_URL));
+                                }
+                            }
+                        });
+                    self.top_right_width = right.response.rect.width();
                 });
             });
     }
@@ -1888,7 +1893,7 @@ impl OpenRecoverApp {
                         ui.horizontal(|ui| {
                             pill_badge(
                                 ui,
-                                &short_device_title(dev),
+                                &compact_title(dev, 34),
                                 ACCENT,
                                 ACCENT_SOFT,
                                 BORDER_SUBTLE,
@@ -2718,6 +2723,44 @@ fn short_device_title(dev: &DeviceInfo) -> String {
         return drive.to_string();
     }
     dev.display_name.clone()
+}
+
+/// `short_device_title` cut to `max` characters with an ellipsis, for pills
+/// that share a row with buttons (found partitions have very long names).
+fn compact_title(dev: &DeviceInfo, max: usize) -> String {
+    let full = short_device_title(dev);
+    if full.chars().count() <= max {
+        return full;
+    }
+    let cut: String = full.chars().take(max.saturating_sub(1)).collect();
+    format!("{}…", cut.trim_end())
+}
+
+/// Short, file-name-safe stem for default save names: the volume label, the
+/// drive letter, or the display name up to its first " (".
+fn file_stem(dev: &DeviceInfo) -> String {
+    let base = if !dev.volume_label.is_empty() {
+        dev.volume_label.clone()
+    } else if let Some(mp) = &dev.mount_point {
+        mp.trim_end_matches(['\\', ':']).to_string()
+    } else {
+        dev.display_name
+            .split(" (")
+            .next()
+            .unwrap_or(&dev.display_name)
+            .to_string()
+    };
+    let stem: String = crate::core::recover::sanitize_component(&base)
+        .replace([' ', '@'], "_")
+        .chars()
+        .take(40)
+        .collect();
+    let stem = stem.trim_matches(['_', '.']).replace("__", "_");
+    if stem.is_empty() {
+        "openrecover".to_string()
+    } else {
+        stem
+    }
 }
 
 fn section_header(ui: &mut egui::Ui, title: &str) {

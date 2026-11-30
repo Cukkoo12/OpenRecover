@@ -46,6 +46,10 @@ const ANIM_FAST: f32 = 0.14;
 const ANIM_MED: f32 = 0.24;
 const ANIM_VIEW: f32 = 0.34;
 const CARD_STAGGER: f64 = 0.045;
+/// Frame interval for long-running busy indicators (spinner, shimmer, progress).
+/// Without a cap they redraw at the monitor's refresh rate (144+ Hz), which costs
+/// more CPU/GPU than the scan itself.
+const BUSY_FRAME: std::time::Duration = std::time::Duration::from_millis(33);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ViewKind {
@@ -151,6 +155,7 @@ impl OpenRecoverApp {
         let mut pending_auto_scan = false;
         let mut pending_preview_first = false;
         let mut initial_lang = Lang::Tr;
+        let mut initial_mode = ScanMode::QuickTree;
         for arg in std::env::args().skip(1) {
             if arg == "--scan" {
                 pending_auto_scan = true;
@@ -158,6 +163,10 @@ impl OpenRecoverApp {
                 pending_preview_first = true;
             } else if arg == "--en" {
                 initial_lang = Lang::En;
+            } else if arg == "--deep" {
+                initial_mode = ScanMode::DeepCarve;
+            } else if arg == "--combined" {
+                initial_mode = ScanMode::Combined;
             } else if !arg.starts_with("--") {
                 let p = PathBuf::from(&arg);
                 if p.exists() && p.is_file() {
@@ -184,7 +193,7 @@ impl OpenRecoverApp {
             devices,
             selected_device_idx: selected_idx,
             show_physical_disks: false,
-            scan_mode: ScanMode::QuickTree,
+            scan_mode: initial_mode,
 
             scanning: false,
             scan_cancel: Arc::new(AtomicBool::new(false)),
@@ -302,9 +311,10 @@ impl OpenRecoverApp {
         let ctx_clone = ctx.clone();
 
         std::thread::spawn(move || {
+            // No per-event wake-up: the scanning view repaints at BUSY_FRAME pace and
+            // drains the channel each frame. Only the final event wakes the UI.
             let final_ev = run_scan(&device, mode, &cancel, &mut |ev| {
                 let _ = tx.send(ev);
-                ctx_clone.request_repaint();
             });
             let _ = tx.send(final_ev);
             ctx_clone.request_repaint();
@@ -402,9 +412,10 @@ impl OpenRecoverApp {
         let ctx_clone = ctx.clone();
 
         std::thread::spawn(move || {
+            // Progress is picked up by the UI's own capped busy-frame loop; waking the
+            // UI per file would make it redraw far more often than the eye can see.
             let summary = recover_entries(&reader, &chosen, &dest, sep, &cancel, &mut |ev| {
                 let _ = tx.send(ev);
-                ctx_clone.request_repaint();
             });
             let _ = tx.send(RecoverEvent::Finished(summary));
             ctx_clone.request_repaint();
@@ -662,6 +673,10 @@ impl eframe::App for OpenRecoverApp {
         }
         self.poll_scan();
         self.poll_recovery();
+        if self.scanning || self.recovering {
+            // Single, capped heartbeat that drives progress polling and all busy animations.
+            ctx.request_repaint_after(BUSY_FRAME);
+        }
         if self.filters_dirty {
             self.apply_filters();
             self.filters_changed_at = ctx.input(|i| i.time);
@@ -1328,7 +1343,7 @@ impl OpenRecoverApp {
 
                     let stage_txt = self.lang.localize_stage(&self.scan_stage);
                     ui.horizontal(|ui| {
-                        ui.add(egui::Spinner::new().size(18.0).color(ACCENT));
+                        busy_spinner(ui, 18.0, ACCENT);
                         ui.add_space(4.0);
                         ui.label(
                             RichText::new(&stage_txt)
@@ -1359,14 +1374,13 @@ impl OpenRecoverApp {
                     ui.add_space(14.0);
 
                     // Counter rolls up toward the real number instead of jumping.
-                    let found_shown = ui
-                        .ctx()
-                        .animate_value_with_time(
-                            egui::Id::unique(("scan_found_counter", self.view_changed_at.to_bits())),
-                            self.scan_found as f32,
-                            0.45,
-                        )
-                        .round() as usize;
+                    let found_shown = ease_toward(
+                        ui.ctx(),
+                        egui::Id::unique(("scan_found_counter", self.view_changed_at.to_bits())),
+                        self.scan_found as f32,
+                        0.2,
+                    )
+                    .round() as usize;
                     ui.horizontal(|ui| {
                         pill_badge(
                             ui,
@@ -2152,8 +2166,46 @@ fn paint_shimmer(ui: &egui::Ui, fill_rect: egui::Rect) {
     mesh.add_triangle(1, 2, 3);
     mesh.add_triangle(2, 3, 4);
     mesh.add_triangle(3, 4, 5);
+    // No repaint request: only shown while scanning/recovering, where the
+    // BUSY_FRAME heartbeat in `ui()` already drives frames.
     painter.add(egui::Shape::mesh(mesh));
-    ui.ctx().request_repaint();
+}
+
+/// Exponentially eases a stored value toward `target` (time constant `tau` seconds).
+/// Unlike `animate_value_with_time` it never requests repaints itself, so a target
+/// that changes every few milliseconds cannot push the UI to full refresh rate.
+fn ease_toward(ctx: &egui::Context, id: egui::Id, target: f32, tau: f32) -> f32 {
+    let now = ctx.input(|i| i.time);
+    let (prev, prev_t) = ctx
+        .data(|d| d.get_temp::<(f32, f64)>(id))
+        .unwrap_or((target, now));
+    let dt = (now - prev_t).max(0.0) as f32;
+    let k = 1.0 - (-dt / tau.max(1e-3)).exp();
+    let mut v = prev + (target - prev) * k;
+    if (target - v).abs() < 1e-3 {
+        v = target;
+    }
+    ctx.data_mut(|d| d.insert_temp(id, (v, now)));
+    v
+}
+
+/// Lightweight arc spinner. egui's `Spinner` requests a repaint every frame,
+/// which would bypass the BUSY_FRAME cap.
+fn busy_spinner(ui: &mut egui::Ui, size: f32, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
+    let time = ui.input(|i| i.time) as f32;
+    let c = rect.center();
+    let r = size * 0.5 - 2.0;
+    let start = time * 6.0;
+    let sweep = std::f32::consts::PI * 1.4;
+    let n = 24;
+    let pts: Vec<egui::Pos2> = (0..=n)
+        .map(|i| {
+            let a = start + sweep * i as f32 / n as f32;
+            c + Vec2::new(a.cos(), a.sin()) * r
+        })
+        .collect();
+    ui.painter().add(egui::Shape::line(pts, Stroke::new(2.5, color)));
 }
 
 /// Rounded progress bar that eases toward `target` and shimmers while `busy`.
@@ -2165,9 +2217,7 @@ fn smooth_progress_bar(
     height: f32,
     busy: bool,
 ) -> f32 {
-    let shown = ui
-        .ctx()
-        .animate_value_with_time(id, target.clamp(0.0, 1.0), 0.35);
+    let shown = ease_toward(ui.ctx(), id, target.clamp(0.0, 1.0), 0.18);
     let resp = ui.add(
         egui::ProgressBar::new(shown)
             .desired_width(width)
@@ -2302,8 +2352,8 @@ fn render_brand_mark(ui: &mut egui::Ui, size: f32, busy: bool) {
                 c + Vec2::new(a.cos(), a.sin()) * r
             })
             .collect();
+        // Busy frames are driven by the BUSY_FRAME heartbeat in `ui()`.
         p.add(egui::Shape::line(pts, ring));
-        ui.ctx().request_repaint();
     }
     p.circle_filled(c, size * 0.10, Color32::from_rgb(255, 237, 213));
 }

@@ -11,6 +11,86 @@ pub trait BlockDevice: Send + Sync {
     fn read_at(&self, offset: u64, len: usize) -> io::Result<Vec<u8>>;
     fn total_size(&self) -> u64;
     fn sector_size(&self) -> u32;
+
+    /// Number of sectors that could not be read and were returned as zeros so far.
+    /// Wrappers forward this; only [`ResilientDevice`] ever reports a non-zero value.
+    fn unreadable_sectors(&self) -> u64 {
+        0
+    }
+}
+
+/// Keeps going over bad sectors instead of failing the whole read.
+///
+/// A failed read is split in halves and retried until a single sector is left;
+/// sectors that still fail are returned as zeros and counted. Errors that mean
+/// "you may not read this at all" (permission, missing device) are passed through
+/// unchanged so the user still sees them.
+pub struct ResilientDevice {
+    inner: Arc<dyn BlockDevice>,
+    bad_sectors: std::sync::atomic::AtomicU64,
+}
+
+impl ResilientDevice {
+    pub fn new(inner: Arc<dyn BlockDevice>) -> Self {
+        Self {
+            inner,
+            bad_sectors: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn is_fatal(e: &io::Error) -> bool {
+        matches!(
+            e.kind(),
+            io::ErrorKind::PermissionDenied | io::ErrorKind::NotFound | io::ErrorKind::InvalidInput
+        )
+    }
+
+    /// Reads `len` bytes at `offset` into `out`, splitting around failures.
+    /// Returns `false` once the device reports end-of-data (short read).
+    fn read_split(&self, offset: u64, len: usize, out: &mut Vec<u8>) -> io::Result<bool> {
+        match self.inner.read_at(offset, len) {
+            Ok(buf) => {
+                let complete = buf.len() == len;
+                out.extend_from_slice(&buf);
+                Ok(complete)
+            }
+            Err(e) if Self::is_fatal(&e) => Err(e),
+            Err(_) => {
+                let sector = self.inner.sector_size().max(512) as usize;
+                if len <= sector {
+                    out.resize(out.len() + len, 0);
+                    self.bad_sectors
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return Ok(true);
+                }
+                let half = ((len / 2) / sector).max(1) * sector;
+                if !self.read_split(offset, half, out)? {
+                    return Ok(false);
+                }
+                self.read_split(offset + half as u64, len - half, out)
+            }
+        }
+    }
+}
+
+impl BlockDevice for ResilientDevice {
+    fn read_at(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(len);
+        self.read_split(offset, len, &mut out)?;
+        Ok(out)
+    }
+
+    fn total_size(&self) -> u64 {
+        self.inner.total_size()
+    }
+
+    fn sector_size(&self) -> u32 {
+        self.inner.sector_size()
+    }
+
+    fn unreadable_sectors(&self) -> u64 {
+        self.bad_sectors.load(std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 /// Partition / byte-range view over an underlying `BlockDevice`.
@@ -47,6 +127,10 @@ impl BlockDevice for SliceBlockDevice {
 
     fn sector_size(&self) -> u32 {
         self.inner.sector_size()
+    }
+
+    fn unreadable_sectors(&self) -> u64 {
+        self.inner.unreadable_sectors()
     }
 }
 
@@ -160,7 +244,7 @@ impl BlockDevice for CachedBlockDevice {
             let align = (self.inner.sector_size().max(512)) as u64;
             let aligned_start = (offset / align) * align;
             let end = offset + target_len as u64;
-            let aligned_end = ((end + align - 1) / align) * align;
+            let aligned_end = end.div_ceil(align) * align;
             let raw_len = (aligned_end - aligned_start) as usize;
             let raw = self.inner.read_at(aligned_start, raw_len)?;
             let head = (offset - aligned_start) as usize;
@@ -215,6 +299,10 @@ impl BlockDevice for CachedBlockDevice {
 
     fn sector_size(&self) -> u32 {
         self.inner.sector_size()
+    }
+
+    fn unreadable_sectors(&self) -> u64 {
+        self.inner.unreadable_sectors()
     }
 }
 
@@ -292,8 +380,10 @@ pub fn parse_partitions(dev: &dyn BlockDevice) -> Vec<PartitionEntry> {
                         continue;
                     }
                     let name_u16: Vec<u16> = e[56..128]
-                        .chunks_exact(2)
-                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|c| u16::from_le_bytes(*c))
                         .take_while(|&v| v != 0)
                         .collect();
                     let label = String::from_utf16_lossy(&name_u16);
@@ -386,13 +476,18 @@ pub fn open_device_reader(info: &DeviceInfo) -> io::Result<Arc<dyn BlockDevice>>
     } else {
         #[cfg(windows)]
         {
-            Arc::new(WindowsRawDevice::open(&info.raw_device_path, info.sector_size)?)
+            Arc::new(WindowsRawDevice::open(
+                &info.raw_device_path,
+                info.sector_size,
+            )?)
         }
         #[cfg(not(windows))]
         {
             Arc::new(ImageFileDevice::open(Path::new(&info.raw_device_path))?)
         }
     };
+    // Bad sectors are zero-filled and counted instead of aborting the scan.
+    let raw: Arc<dyn BlockDevice> = Arc::new(ResilientDevice::new(raw));
 
     let ranged: Arc<dyn BlockDevice> = if info.base_offset > 0 || info.part_length > 0 {
         let len = if info.part_length > 0 {
@@ -489,11 +584,8 @@ pub fn inspect_image_file(path: &Path) -> io::Result<Vec<DeviceInfo>> {
     Ok(out)
 }
 
-/// Prevent overwriting deleted files by checking whether destination sits on the scanned drive.
-pub fn is_same_volume(source: &DeviceInfo, dest_dir: &Path) -> bool {
-    let Some(ref mount) = source.mount_point else {
-        return false;
-    };
+/// Drive-letter prefix comparison, used when the volume APIs are unavailable.
+fn mount_prefix_matches(mount: &str, dest_dir: &Path) -> bool {
     let src_prefix = mount.trim_end_matches(['\\', '/']).to_ascii_uppercase();
     if src_prefix.len() < 2 {
         return false;
@@ -504,6 +596,39 @@ pub fn is_same_volume(source: &DeviceInfo, dest_dir: &Path) -> bool {
         dst_str = stripped.to_string();
     }
     dst_str.starts_with(&src_prefix)
+}
+
+/// Decides whether writing into `dest_dir` could overwrite the data being recovered.
+///
+/// - Mounted volume as source: blocked when the destination is on the same volume,
+///   compared by volume GUID so folder mount points are caught too.
+/// - Whole physical disk / unmounted partition as source: blocked when the
+///   destination lives anywhere on that physical disk. These have no drive letter,
+///   so the old letter check let `C:\Restored` through while scanning the disk
+///   that holds C:.
+/// - Disk image files are plain files and can be recovered next to themselves.
+pub fn is_same_volume(source: &DeviceInfo, dest_dir: &Path) -> bool {
+    if source.bus_kind == BusKind::ImageFile {
+        return false;
+    }
+    let dest = volume_identity(dest_dir);
+
+    if let Some(mount) = source.mount_point.as_deref() {
+        if mount_prefix_matches(mount, dest_dir) {
+            return true;
+        }
+        if let (Some((dest_vol, _)), Some((src_vol, _))) =
+            (dest.as_ref(), volume_identity(Path::new(mount)))
+        {
+            return *dest_vol == src_vol;
+        }
+        return false;
+    }
+
+    match (source.physical_disk_number, dest) {
+        (Some(src_disk), Some((_, Some(dest_disk)))) => src_disk == dest_disk,
+        _ => false,
+    }
 }
 
 // ======================= WINDOWS RAW DEVICE & ENUMERATION =======================
@@ -521,8 +646,9 @@ mod win {
         BusTypeAta, BusTypeAtapi, BusTypeFileBackedVirtual, BusTypeMmc, BusTypeNvme, BusTypeSas,
         BusTypeSata, BusTypeScsi, BusTypeSd, BusTypeSpaces, BusTypeUsb, CreateFileW,
         GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDriveStringsW, GetVolumeInformationW,
-        ReadFile, SetFilePointerEx, FILE_ATTRIBUTE_NORMAL, FILE_BEGIN, FILE_SHARE_DELETE,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, ReadFile, SetFilePointerEx,
+        FILE_ATTRIBUTE_NORMAL, FILE_BEGIN, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        OPEN_EXISTING,
     };
     use windows_sys::Win32::System::Ioctl::{
         PropertyStandardQuery, StorageDeviceProperty, DISK_GEOMETRY, GET_LENGTH_INFORMATION,
@@ -613,7 +739,7 @@ mod win {
             } else {
                 len
             };
-            let aligned_end = ((offset + req_len as u64 + align - 1) / align) * align;
+            let aligned_end = (offset + req_len as u64).div_ceil(align) * align;
             let read_len = (aligned_end - aligned_start) as usize;
 
             let mut raw = vec![0u8; read_len];
@@ -625,7 +751,8 @@ mod win {
                 .map_err(|_| io::Error::other("io lock poisoned"))?;
             unsafe {
                 let mut new_pos: i64 = 0;
-                if SetFilePointerEx(self.handle, aligned_start as i64, &mut new_pos, FILE_BEGIN) == 0
+                if SetFilePointerEx(self.handle, aligned_start as i64, &mut new_pos, FILE_BEGIN)
+                    == 0
                 {
                     return Err(io::Error::from_raw_os_error(GetLastError() as i32));
                 }
@@ -727,6 +854,59 @@ mod win {
         } else {
             None
         }
+    }
+
+    /// Volume GUID path (lowercased `\\?\volume{...}\`) and physical disk number of
+    /// the volume that holds `path`. Works for paths that do not exist yet, for
+    /// folder mount points and without Administrator rights.
+    pub fn volume_identity(path: &Path) -> Option<(String, Option<u32>)> {
+        let abs = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir().ok()?.join(path)
+        };
+        let mut probe = abs.as_path();
+        while !probe.exists() {
+            probe = probe.parent()?;
+        }
+
+        let wide = to_wide(&probe.to_string_lossy());
+        let mut root = vec![0u16; 1024];
+        if unsafe { GetVolumePathNameW(wide.as_ptr(), root.as_mut_ptr(), root.len() as u32) } == 0 {
+            return None;
+        }
+        let mut guid = vec![0u16; 128];
+        if unsafe {
+            GetVolumeNameForVolumeMountPointW(root.as_ptr(), guid.as_mut_ptr(), guid.len() as u32)
+        } == 0
+        {
+            return None;
+        }
+        let end = guid.iter().position(|&c| c == 0).unwrap_or(guid.len());
+        let guid = String::from_utf16_lossy(&guid[..end]).to_ascii_lowercase();
+
+        // The volume device is the GUID path without its trailing backslash.
+        let h = unsafe {
+            CreateFileW(
+                to_wide(guid.trim_end_matches('\\')).as_ptr(),
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                null(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                null_mut(),
+            )
+        };
+        let disk = if h != INVALID_HANDLE_VALUE && !h.is_null() {
+            let d = query_device_number(h);
+            unsafe {
+                CloseHandle(h);
+            }
+            d
+        } else {
+            None
+        };
+        Some((guid, disk))
     }
 
     fn query_bus_type(handle: HANDLE) -> (BusKind, bool, String) {
@@ -860,12 +1040,7 @@ mod win {
                 let mut total: u64 = 0;
                 let mut free: u64 = 0;
                 unsafe {
-                    GetDiskFreeSpaceExW(
-                        to_wide(&root).as_ptr(),
-                        &mut avail,
-                        &mut total,
-                        &mut free,
-                    );
+                    GetDiskFreeSpaceExW(to_wide(&root).as_ptr(), &mut avail, &mut total, &mut free);
                 }
 
                 let letter = root.trim_end_matches(['\\', '/']);
@@ -917,7 +1092,12 @@ mod win {
 
                 devices.push(DeviceInfo {
                     id: format!("vol:{}", letter),
-                    display_name: format!("{} - {} ({})", title_label, fs_kind, format_bytes(total)),
+                    display_name: format!(
+                        "{} - {} ({})",
+                        title_label,
+                        fs_kind,
+                        format_bytes(total)
+                    ),
                     mount_point: Some(root),
                     volume_label: label,
                     fs_kind,
@@ -992,11 +1172,18 @@ mod win {
 }
 
 #[cfg(windows)]
-pub use win::{enumerate_devices, is_elevated, relaunch_as_admin, WindowsRawDevice};
+pub use win::{
+    enumerate_devices, is_elevated, relaunch_as_admin, volume_identity, WindowsRawDevice,
+};
+
+#[cfg(not(windows))]
+pub fn volume_identity(_path: &Path) -> Option<(String, Option<u32>)> {
+    None
+}
 
 #[cfg(not(windows))]
 pub fn is_elevated() -> bool {
-    unsafe { libc_geteuid() == 0 }
+    libc_geteuid() == 0
 }
 
 #[cfg(not(windows))]
@@ -1070,4 +1257,147 @@ pub fn enumerate_devices() -> Vec<DeviceInfo> {
         }
     }
     devices
+}
+
+#[cfg(all(test, windows))]
+mod same_volume_tests {
+    use super::*;
+
+    fn source(mount: Option<&str>, disk: Option<u32>, bus: BusKind) -> DeviceInfo {
+        DeviceInfo {
+            id: "test".into(),
+            display_name: "test".into(),
+            mount_point: mount.map(str::to_string),
+            volume_label: String::new(),
+            fs_kind: FileSystemKind::Unknown,
+            bus_kind: bus,
+            is_removable: false,
+            is_physical_partition: mount.is_none(),
+            total_bytes: 0,
+            free_bytes: 0,
+            sector_size: 512,
+            base_offset: 0,
+            part_length: 0,
+            raw_device_path: String::new(),
+            physical_disk_number: disk,
+        }
+    }
+
+    #[test]
+    fn volume_identity_resolves_missing_paths_to_their_volume() {
+        let existing = volume_identity(Path::new(r"C:\Windows")).expect("C: volume");
+        let missing =
+            volume_identity(Path::new(r"C:\Windows\no\such\folder\yet")).expect("C: volume");
+        assert_eq!(existing, missing);
+        assert!(existing.0.starts_with(r"\\?\volume{"), "{}", existing.0);
+    }
+
+    #[test]
+    fn whole_disk_source_blocks_any_destination_on_that_disk() {
+        // Regression: a PhysicalDrive source has no drive letter, so the old check
+        // allowed recovering into C:\ while scanning the disk that holds C:.
+        let (_, disk) = volume_identity(Path::new(r"C:\")).expect("C: volume");
+        let Some(disk) = disk else {
+            return; // spanned / virtual system volume: no single disk number
+        };
+        let dest = Path::new(r"C:\OpenRecover_Restored");
+        assert!(is_same_volume(
+            &source(None, Some(disk), BusKind::Nvme),
+            dest
+        ));
+        assert!(!is_same_volume(
+            &source(None, Some(disk + 100), BusKind::Nvme),
+            dest
+        ));
+    }
+
+    #[test]
+    fn mounted_volume_and_image_sources() {
+        let dest = Path::new(r"C:\OpenRecover_Restored\sub");
+        assert!(is_same_volume(
+            &source(Some(r"C:\"), None, BusKind::Sata),
+            dest
+        ));
+        assert!(!is_same_volume(
+            &source(None, None, BusKind::ImageFile),
+            dest
+        ));
+    }
+}
+
+#[cfg(test)]
+mod resilient_tests {
+    use super::*;
+
+    /// Device whose reads fail whenever they touch `bad` (byte range), like a
+    /// disk with a damaged area. `fatal` makes every read fail with that kind.
+    pub(crate) struct FlakyDev {
+        pub data: Vec<u8>,
+        pub bad: std::ops::Range<u64>,
+        pub fatal: Option<io::ErrorKind>,
+    }
+
+    impl BlockDevice for FlakyDev {
+        fn read_at(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+            if let Some(kind) = self.fatal {
+                return Err(io::Error::new(kind, "fatal"));
+            }
+            let end = (offset + len as u64).min(self.data.len() as u64);
+            if offset < self.bad.end && end > self.bad.start {
+                return Err(io::Error::other("CRC error"));
+            }
+            if offset >= end {
+                return Ok(Vec::new());
+            }
+            Ok(self.data[offset as usize..end as usize].to_vec())
+        }
+        fn total_size(&self) -> u64 {
+            self.data.len() as u64
+        }
+        fn sector_size(&self) -> u32 {
+            512
+        }
+    }
+
+    #[test]
+    fn bad_sector_is_zero_filled_and_counted() {
+        let data: Vec<u8> = (0..64 * 1024).map(|i| (i % 251 + 1) as u8).collect();
+        let dev = ResilientDevice::new(Arc::new(FlakyDev {
+            data: data.clone(),
+            bad: 10_240..10_752, // exactly sector 20
+            fatal: None,
+        }));
+
+        let got = dev.read_at(0, data.len()).unwrap();
+        assert_eq!(got.len(), data.len());
+        assert!(got[10_240..10_752].iter().all(|&b| b == 0));
+        assert_eq!(&got[..10_240], &data[..10_240]);
+        assert_eq!(&got[10_752..], &data[10_752..]);
+        assert_eq!(dev.unreadable_sectors(), 1);
+    }
+
+    #[test]
+    fn permission_errors_are_not_hidden() {
+        let dev = ResilientDevice::new(Arc::new(FlakyDev {
+            data: vec![0; 4096],
+            bad: 0..0,
+            fatal: Some(io::ErrorKind::PermissionDenied),
+        }));
+        assert_eq!(
+            dev.read_at(0, 4096).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(dev.unreadable_sectors(), 0);
+    }
+
+    #[test]
+    fn short_read_at_end_of_device_is_not_a_bad_sector() {
+        let dev = ResilientDevice::new(Arc::new(FlakyDev {
+            data: vec![7; 1000],
+            bad: 0..0,
+            fatal: None,
+        }));
+        assert_eq!(dev.read_at(512, 4096).unwrap().len(), 488);
+        assert_eq!(dev.unreadable_sectors(), 0);
+    }
 }

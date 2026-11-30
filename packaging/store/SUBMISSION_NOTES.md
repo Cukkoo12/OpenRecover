@@ -25,10 +25,10 @@ Run from the repository root (`D:\Ai\OpenRecover`) substituting your Partner Cen
     -IdentityName "<Package/Identity/Name>" `
     -Publisher "<CN=...>" `
     -PublisherDisplayName "<PublisherDisplayName>" `
-    -Version "0.1.1.0"
+    -Version "0.1.2.0"
 ```
 
-Output: `dist\OpenRecover-0.1.1.0-x64.msix` (**unsigned**, as required — Microsoft signs Store packages with Microsoft's Store certificate automatically after certification).
+Output: `dist\OpenRecover-0.1.2.0-x64.msix` (**unsigned**, as required — Microsoft signs Store packages with Microsoft's Store certificate automatically after certification).
 
 > Note: Microsoft Store requires the 4th version segment (revision) to stay `0` (e.g., `0.1.0.0`, `0.2.0.0`).
 
@@ -65,13 +65,16 @@ Fast, free, open-source file recovery for SSDs, HDDs, USB drives, SD cards, and 
 OpenRecover is a free, open-source, 100% offline data recovery application built in Pure Rust. Unlike freemium recovery tools capped at 500 MB or 4,000 files, OpenRecover restores files with full folder hierarchy and zero limits.
 
 Key capabilities:
-- NTFS ($MFT buffered scanner, deleted directory reconstruction, resident files, sparse & LZNT1 compressed streams)
-- exFAT & FAT32 (including UCS-2 Long File Names)
-- Deep Sector Carving for JPG, PNG, GIF, BMP, WEBP, MP4/MOV, WAV, AVI, PDF, ZIP/DOCX/XLSX, and SQLite
-- Live pre-recovery preview (images, UTF-8 text, hex dump)
-- Built-in same-drive write lock preventing overwriting the scanned source drive
-- Full CLI included (`openrecover-cli.exe` in install folder / GitHub Releases)
-- Bilingual interface: English & Turkish (`EN | TR`)
+- NTFS, exFAT and FAT32: deleted files with their original names, folders and dates
+- Deep scan for 30+ file types: photos (JPG, PNG, HEIC, camera RAW), videos (MP4, MOV, MKV), audio (MP3, WAV), documents (PDF, Word, Excel, PowerPoint), archives (ZIP, RAR, 7z)
+- Marks files that were overwritten after deletion, so you know what is really recoverable
+- Keeps going over bad sectors; can image a failing disk first and scan the copy
+- Finds lost partitions after a deleted or damaged partition table
+- Restores original names of files from an emptied Recycle Bin
+- Live preview before recovery, sort by date/size/name, save and reopen scans
+- CSV recovery report; never writes onto the disk being scanned
+- Command-line tool included (`openrecover-cli.exe`)
+- English & Turkish interface (`EN | TR`)
 
 #### Türkçe (`tr-TR`)
 **Kısa açıklama:**  
@@ -81,13 +84,16 @@ SSD, HDD, USB bellek, SD kart ve disk imajları için ücretsiz, kotasız ve aç
 OpenRecover; tamamen Pure Rust ile geliştirilmiş, %100 çevrimdışı çalışan ücretsiz ve açık kaynaklı bir veri kurtarma uygulamasıdır. 500 MB veya dosya sayısı sınırı olmadan klasör yapısını koruyarak kurtarma yapar.
 
 Özellikler:
-- NTFS ($MFT tamponlu hızlı tarama, silinen klasör ağacı, resident & LZNT1 sıkıştırılmış dosyalar)
-- exFAT ve FAT32 (uzun dosya adları dahil)
-- Derin Tarama: JPG, PNG, GIF, BMP, WEBP, MP4/MOV, WAV, AVI, PDF, ZIP/DOCX/XLSX, SQLite
-- Kurtarma öncesi canlı önizleme (görsel, metin, hex dökümü)
-- Taranan diskin üzerine yazmayı engelleyen koruma kilidi
+- NTFS, exFAT ve FAT32: silinen dosyalar orijinal adları, klasörleri ve tarihleriyle
+- 30'dan fazla dosya türü için derin tarama: fotoğraf (JPG, PNG, HEIC, kamera RAW), video (MP4, MOV, MKV), ses (MP3, WAV), belge (PDF, Word, Excel, PowerPoint), arşiv (ZIP, RAR, 7z)
+- Silindikten sonra üzerine yazılmış dosyaları işaretler; neyin gerçekten kurtarılabileceğini gösterir
+- Bozuk sektörlerde durmaz; arızalı diskin önce imajını alıp kopyayı taramanızı sağlar
+- Bölüm tablosu silinmiş veya bozulmuş disklerde kayıp bölümleri bulur
+- Boşaltılmış Geri Dönüşüm Kutusundaki dosyalara orijinal adlarını geri verir
+- Kurtarma öncesi canlı önizleme, tarih/boyut/ada göre sıralama, taramayı kaydetme ve açma
+- CSV kurtarma raporu; taranan diskin üzerine asla yazmaz
 - Dahili komut satırı aracı (`openrecover-cli`)
-- Çift dil desteği: Türkçe ve İngilizce (`TR | EN`)
+- Türkçe ve İngilizce arayüz (`TR | EN`)
 
 ---
 

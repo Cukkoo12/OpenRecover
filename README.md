@@ -38,7 +38,7 @@ Geliştirirken yapay zekâ desteği (Claude) kullandım ve bunu saklamıyorum. K
 </a>
 
 - **Microsoft Store:** Tek tıkla kurulum ve otomatik güncellemeler için **[Microsoft Store sayfasından](https://apps.microsoft.com/detail/9p7107gzt7rv)** yükleyebilirsiniz.
-- **Taşınabilir Sürüm (Kurulum Gerektirmez):** **[GitHub Releases (v0.1.1)](https://github.com/Cukkoo12/OpenRecover/releases/latest)** sayfasından tek başına çalışan **[openrecover.exe](https://github.com/Cukkoo12/OpenRecover/releases/latest/download/openrecover.exe)** (`~5.6 MB`) dosyasını veya `OpenRecover-v0.1.1-windows-x64.zip` paketini indirebilirsiniz.
+- **Taşınabilir Sürüm (Kurulum Gerektirmez):** **[GitHub Releases (v0.1.2)](https://github.com/Cukkoo12/OpenRecover/releases/latest)** sayfasından tek başına çalışan **[openrecover.exe](https://github.com/Cukkoo12/OpenRecover/releases/latest/download/openrecover.exe)** (`~5.9 MB`) dosyasını veya `OpenRecover-v0.1.2-windows-x64.zip` paketini indirebilirsiniz.
 
 ### Özellikler
 
@@ -47,12 +47,19 @@ Geliştirirken yapay zekâ desteği (Claude) kullandım ve bunu saklamıyorum. K
   - **NTFS:** Tamponlu hızlı `$MFT` tarayıcı, USA fixup, `$ATTRIBUTE_LIST`, yerleşik (resident) dosyalar, işaretli datarun ve sparse/LZNT1 sıkıştırılmış akışlar, silinen klasörlerde `SequenceNumber + 1` ile ağaç kurma.
   - **exFAT:** `0x05 / 0x40 / 0x41` silinmiş dizin kayıtları, UTF-16LE dosya adları ve alt klasör taraması.
   - **FAT32:** `0xE5` silinmiş kayıtlar ve UCS-2 uzun dosya adı (`LFN`) geri yükleme.
-  - **Derin Tarama (Raw Carving):** `JPG` (gömülü EXIF küçük resimlerini atlayarak), `PNG` (`IEND` blok kontrollü), `GIF`, `BMP`, `WEBP`, `MP4/MOV`, `WAV`, `AVI`, `PDF`, `ZIP/DOCX/XLSX` ve `SQLite` imzaları.
-- **SSD TRIM Tespiti:** Tamamı sıfırlanmış (TRIM yemiş) dosyaları kurtarma sırasında otomatik olarak `_TRIM_Zeroed` altına ayırır.
+  - **Derin Tarama (Raw Carving, çok çekirdekli):** Fotoğraf `JPG`, `PNG`, `GIF`, `BMP`, `WEBP`, `HEIC/AVIF`, kamera RAW `CR2/CR3/NEF/ARW/DNG`; video/ses `MP4`, `MOV`, `MKV/WebM`, `AVI`, `WAV`, `MP3`, `M4A`, `3GP`; belge `PDF`, `DOCX/XLSX/PPTX`, `DOC/XLS/PPT`, `ODT/ODS/ODP`, `EPUB`; arşiv `ZIP`, `RAR`, `7z`, `APK`; ayrıca `SQLite`. Her dosyanın boyutu kendi yapısından hesaplanır, dosyalar eksik ya da fazlalıklı çıkmaz.
+- **Dürüst Dosya Durumu:** NTFS `$Bitmap`, FAT tablosu ve exFAT ayırma haritası okunur; silindikten sonra alanı başka dosyaya verilmiş dosyalar **"Üzerine Yazılmış"** olarak işaretlenir. TRIM ile sıfırlanmış dosyalar `_TRIM_Zeroed` altına ayrılır.
+- **Bozuk Sektör Desteği:** Okunamayan sektörler atlanıp sıfırla doldurulur; tarama durmaz, etkilenen dosyalar raporda "eksik" olarak görünür.
+- **Kayıp Bölüm Arama:** Bölüm tablosu silinmiş veya bozulmuş disklerde NTFS, FAT32 ve exFAT bölümlerini önyükleme sektörlerinden (NTFS'te bölüm sonundaki yedekten de) bulur.
+- **Disk İmajı Alma:** Arızalı diskin önce birebir kopyasını (`.img`) alıp kopyayı taramanızı sağlar; okunamayan sektörler ayrı bir listeye kaydedilir.
+- **Geri Dönüşüm Kutusu:** Boşaltılmış Geri Dönüşüm Kutusundaki `$R…` dosyalarına orijinal adları ve klasörleri geri verilir.
+- **Kurtarma Raporu:** Her kurtarmada hedef klasöre dosya dosya durum, boyut ve hata nedenini içeren bir CSV rapor yazılır. Önceki kurtarmaların üzerine asla yazılmaz.
+- **Tarihler ve Sıralama:** "Değiştirilme" sütunu, tüm sütunlara göre sıralama; kurtarılan dosyalar orijinal tarihlerini korur.
+- **Taramayı Kaydet / Aç:** Uzun taramalar `.orscan` dosyasına kaydedilip sonra yeniden açılabilir.
 - **Kurtarma Öncesi Canlı Önizleme:** Fotoğraflar (`PNG`, `JPG`, `GIF`, `BMP`, `WEBP`), UTF-8 metin/JSON/kod dosyaları ve Hex dökümü uygulama içinden canlı görüntülenir.
-- **Aynı Disk Koruma Kilidi:** Taranan sürücü üzerine geri yazmayı engelleyerek silinmiş verilerin üzerine yazılmasını önler.
+- **Aynı Disk Koruması:** Taranan diskin (harf atanmamış fiziksel diskler dahil) üzerine kurtarma veya imaj yazmayı engeller.
 - **Modern Turuncu-Beyaz Arayüz & Çift Dil (`TR | EN`):** Uygulama içinden anlık Türkçe / İngilizce geçiş.
-- **Otomasyon İçin CLI (`openrecover-cli`):** Betik ve terminal kullanımı için hafif komut satırı aracı.
+- **Otomasyon İçin CLI (`openrecover-cli`):** Tarama, kurtarma, kayıp bölüm arama ve imaj alma için komut satırı aracı.
 
 ### Kaynaktan Derleme
 
@@ -78,8 +85,15 @@ openrecover-cli list
 # C: diskinde silinen AppData/Roaming dosyalarını tara ve güvenle D:\Restored içine çıkar
 openrecover-cli scan C: --mode quick --filter AppData/Roaming --out D:\Restored
 
-# Bir SD kart imajında Hızlı + Derin (birleşik) tarama yap
-openrecover-cli scan sdcard.img --mode combined --out D:\SD_Recovered
+# Bir SD kart imajında Hızlı + Derin (birleşik) tarama yap ve taramayı kaydet
+openrecover-cli scan sdcard.img --mode combined --out D:\SD_Recovered --save D:\sd.orscan
+
+# Bölüm tablosu silinmiş diskte kayıp bölümleri bul, sonra bulunan bölümü tara
+openrecover-cli find-partitions phys:1
+openrecover-cli scan phys:1 --at 1048576 --out D:\Kayip_Bolum
+
+# Arızalı diskin önce imajını al (okunamayan sektörler ayrı listeye yazılır)
+openrecover-cli image phys:1 E:\arizali_disk.img
 ```
 
 ---
@@ -108,7 +122,7 @@ I built it with AI assistance (Claude) and I don't hide that. The code is open, 
 </a>
 
 - **Microsoft Store:** Install with one click and automatic updates from the **[Microsoft Store](https://apps.microsoft.com/detail/9p7107gzt7rv)**.
-- **Portable (No Installer):** Grab the standalone **[openrecover.exe](https://github.com/Cukkoo12/OpenRecover/releases/latest/download/openrecover.exe)** (`~5.6 MB`) or the full archive from **[GitHub Releases](https://github.com/Cukkoo12/OpenRecover/releases/latest)**.
+- **Portable (No Installer):** Grab the standalone **[openrecover.exe](https://github.com/Cukkoo12/OpenRecover/releases/latest/download/openrecover.exe)** (`~5.9 MB`) or the full archive from **[GitHub Releases](https://github.com/Cukkoo12/OpenRecover/releases/latest)**.
 
 ### Features
 
@@ -117,12 +131,19 @@ I built it with AI assistance (Claude) and I don't hide that. The code is open, 
   - **NTFS:** High-speed buffered `$MFT` parser with USA fixup, `$ATTRIBUTE_LIST`, resident inline data, variable-length signed dataruns, sparse & LZNT1 compressed streams, and deleted directory `SequenceNumber + 1` folder-tree reconstruction.
   - **exFAT:** Deleted `0x05 / 0x40 / 0x41` directory entries with UTF-16LE filenames and recursive deleted-subfolder traversal.
   - **FAT32:** Deleted `0xE5` entries with Long File Name (`LFN`) UCS-2 reconstruction and FAT-chain / contiguous recovery.
-  - **Deep Scan (RAW Signatures):** Exact boundary/header carving for `JPG` (skipping embedded EXIF thumbnails), `PNG` (chunk-accurate `IEND`), `GIF`, `BMP`, `WEBP`, `MP4/MOV`, `WAV`, `AVI`, `PDF`, `ZIP/DOCX/XLSX`, and `SQLite`.
-- **SSD TRIM Detection:** Automatically checks file headers and separates all-zero TRIMmed files into `_TRIM_Zeroed` during recovery so clean folders stay reliable.
+  - **Deep Scan (signature carving, multi-core):** photos `JPG`, `PNG`, `GIF`, `BMP`, `WEBP`, `HEIC/AVIF`, camera RAW `CR2/CR3/NEF/ARW/DNG`; video/audio `MP4`, `MOV`, `MKV/WebM`, `AVI`, `WAV`, `MP3`, `M4A`, `3GP`; documents `PDF`, `DOCX/XLSX/PPTX`, `DOC/XLS/PPT`, `ODT/ODS/ODP`, `EPUB`; archives `ZIP`, `RAR`, `7z`, `APK`; plus `SQLite`. Each file's size is read from its own structure, so files come back neither cut short nor padded.
+- **Honest File Status:** Reads the NTFS `$Bitmap`, the FAT table and the exFAT allocation bitmap; deleted files whose space was handed to another file are marked **Overwritten**. TRIM-zeroed files are separated into `_TRIM_Zeroed`.
+- **Bad Sector Handling:** Unreadable sectors are skipped and zero-filled; scans keep going and affected files show up as "partial" in the report.
+- **Lost Partition Search:** Finds NTFS, FAT32 and exFAT partitions on disks with a deleted or damaged partition table, from their boot sectors (for NTFS also from the backup at the partition's end).
+- **Disk Imaging:** Make an exact copy (`.img`) of a failing disk first and scan the copy; unreadable sectors are listed in a separate file.
+- **Recycle Bin:** Files from an emptied Recycle Bin (`$R…`) get their original names and folders back.
+- **Recovery Report:** Every recovery writes a CSV to the destination with per-file status, size and error reason. Earlier recoveries are never overwritten.
+- **Dates & Sorting:** "Modified" column, sort by any column; recovered files keep their original modified time.
+- **Save / Open Scans:** Long scans can be saved as `.orscan` and reopened later.
 - **Live Preview Before Recovery:** Renders recovered photos (`PNG`, `JPG`, `GIF`, `BMP`, `WEBP`), UTF-8 text/JSON/code files, and Hex/ASCII headers inside the UI.
-- **Same-Drive Safety Guard:** Blocks recovering files onto the same source volume you are scanning so you never overwrite deleted data.
+- **Same-Disk Safety Guard:** Blocks recovering or imaging onto the disk being scanned, including physical disks without a drive letter.
 - **Bilingual UI:** Switch live between **TR** and **EN** inside the app.
-- **Bonus CLI (`openrecover-cli`):** Scriptable command-line tool for headless/automation workflows.
+- **CLI (`openrecover-cli`):** Scan, recover, find lost partitions and create images from scripts.
 
 ### Building from Source
 
@@ -144,8 +165,15 @@ openrecover-cli list
 # Scan C: for deleted AppData/Roaming files and extract safely to D:\Restored
 openrecover-cli scan C: --mode quick --filter AppData/Roaming --out D:\Restored
 
-# Combined tree + deep carving on an SD card disk image
-openrecover-cli scan sdcard.img --mode combined --out D:\SD_Recovered
+# Combined tree + deep carving on an SD card image, and save the scan
+openrecover-cli scan sdcard.img --mode combined --out D:\SD_Recovered --save D:\sd.orscan
+
+# Find partitions on a disk whose partition table was wiped, then scan one
+openrecover-cli find-partitions phys:1
+openrecover-cli scan phys:1 --at 1048576 --out D:\Lost_Partition
+
+# Image a failing disk first (unreadable sectors are listed separately)
+openrecover-cli image phys:1 E:\failing_disk.img
 ```
 
 ---

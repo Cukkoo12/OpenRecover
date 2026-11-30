@@ -12,7 +12,7 @@ or optionally self-signed for local sideload verification).
     -Version "0.1.1.0"
 
 .EXAMPLE
-# Self-signed local test build:
+# Self-signed local test build (pass -ExcludeDonateButton to compile without the Buy Me a Coffee link):
 .\packaging\msix\build_msix.ps1 -SignSelfSigned
 #>
 [CmdletBinding()]
@@ -21,7 +21,7 @@ param(
     [string]$Publisher = "CN=OpenRecoverDev",
     [string]$PublisherDisplayName = "OpenRecover Contributors",
     [string]$Version = "0.1.1.0",
-    [switch]$IncludeDonateButton,
+    [switch]$ExcludeDonateButton,
     [switch]$DynamicCrt,
     [switch]$SkipBuild,
     [switch]$SignSelfSigned
@@ -73,7 +73,7 @@ try {
                 Write-Host "Building release binaries with dynamic CRT..."
             }
             $cargoArgs = @("build", "--release", "--locked")
-            if (-not $IncludeDonateButton) {
+            if ($ExcludeDonateButton) {
                 $cargoArgs += "--no-default-features"
             }
             & cargo @cargoArgs

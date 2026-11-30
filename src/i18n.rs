@@ -329,6 +329,9 @@ impl Lang {
                     format!("FAT32 tarama notu: {}", rest)
                 } else if let Some(rest) = warning.strip_prefix("Carving note: ") {
                     format!("Derin tarama notu: {}", rest)
+                } else if let Some(rest) = warning.strip_prefix("Carved duplicates hidden: ") {
+                    let count = rest.split(' ').next().unwrap_or(rest);
+                    format!("Adıyla zaten bulunan {} dosyanın derin tarama kopyası gizlendi", count)
                 } else if let Some(rest) = warning.strip_prefix("Unreadable sectors skipped: ") {
                     let count = rest.split(' ').next().unwrap_or(rest);
                     format!("Okunamayan {} sektör atlandı (sıfır olarak okundu)", count)

@@ -161,6 +161,13 @@ pub fn run_scan(
     if matches!(mode, ScanMode::DeepCarve | ScanMode::Combined) {
         match carver::scan_carve(&dev, cancel, progress_cb) {
             Ok((mut e, mut w)) => {
+                let dropped = drop_carved_duplicates(&all_entries, &mut e);
+                if dropped > 0 {
+                    warnings.push(format!(
+                        "Carved duplicates hidden: {} (already found by name)",
+                        dropped
+                    ));
+                }
                 all_entries.append(&mut e);
                 warnings.append(&mut w);
             }
@@ -178,6 +185,43 @@ pub fn run_scan(
         elapsed_secs: started.elapsed().as_secs_f64(),
         warnings,
     }
+}
+
+/// Absolute byte offset where an entry's data starts on the scanned device.
+fn data_start(e: &RecoveredEntry) -> Option<u64> {
+    match &e.payload {
+        types::FilePayload::Extents {
+            runs, unit_bytes, ..
+        } => runs
+            .iter()
+            .find_map(|(lcn, _)| lcn.map(|l| l.saturating_mul(*unit_bytes))),
+        _ => None,
+    }
+}
+
+/// In combined mode the carver re-finds files the file-system scan already
+/// listed with their real names. Drops those carved copies (same start offset)
+/// and renumbers the rest so names stay `carved_000001`, `carved_000002`, ...
+/// Copies at the spot of an overwritten file are kept: that data is the newer file.
+fn drop_carved_duplicates(named: &[RecoveredEntry], carved: &mut Vec<RecoveredEntry>) -> usize {
+    let known: std::collections::HashSet<u64> = named
+        .iter()
+        .filter(|e| e.health != types::FileHealth::Overwritten)
+        .filter_map(data_start)
+        .collect();
+    if known.is_empty() {
+        return 0;
+    }
+    let before = carved.len();
+    carved.retain(|e| data_start(e).is_none_or(|off| !known.contains(&off)));
+
+    for (i, e) in carved.iter_mut().enumerate() {
+        let name = format!("carved_{:06}.{}", i + 1, e.ext);
+        e.rel_path = format!("{}/{}", e.folder_path, name);
+        e.rel_path_lower = e.rel_path.to_ascii_lowercase();
+        e.name = name;
+    }
+    before - carved.len()
 }
 
 fn shift_extents_by(entries: &mut [RecoveredEntry], base_offset: u64) {
@@ -216,5 +260,54 @@ fn shift_extents_by(entries: &mut [RecoveredEntry], base_offset: u64) {
                 };
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use types::{FileCategory, FileHealth, FilePayload};
+
+    fn at(name: &str, folder: &str, start: u64, unit: u64, health: FileHealth) -> RecoveredEntry {
+        let rel = format!("{}/{}", folder, name);
+        RecoveredEntry {
+            id: start,
+            name: name.into(),
+            rel_path_lower: rel.to_ascii_lowercase(),
+            rel_path: rel,
+            folder_path: folder.into(),
+            ext: name.rsplit('.').next().unwrap().into(),
+            size: 100,
+            modified_unix: 0,
+            fs_kind: FileSystemKind::Ntfs,
+            health,
+            category: FileCategory::Images,
+            source_desc: String::new(),
+            payload: FilePayload::Extents {
+                runs: vec![(Some(start / unit), 1)],
+                unit_bytes: unit,
+                file_size: 100,
+                compressed: false,
+                compression_unit_bytes: 0,
+            },
+        }
+    }
+
+    #[test]
+    fn carved_copies_of_named_files_are_dropped_and_renumbered() {
+        let named = vec![
+            at("holiday.jpg", "Photos", 40_960, 4096, FileHealth::Intact),
+            at("old.jpg", "Photos", 122_880, 4096, FileHealth::Overwritten),
+        ];
+        let mut carved = vec![
+            at("carved_000001.jpg", "_DeepCarve/JPG", 40_960, 1, FileHealth::Intact), // dup
+            at("carved_000002.jpg", "_DeepCarve/JPG", 81_920, 1, FileHealth::Intact), // new
+            at("carved_000003.jpg", "_DeepCarve/JPG", 122_880, 1, FileHealth::Intact), // newer data
+        ];
+
+        assert_eq!(drop_carved_duplicates(&named, &mut carved), 1);
+        let names: Vec<_> = carved.iter().map(|e| e.rel_path.as_str()).collect();
+        assert_eq!(names, ["_DeepCarve/JPG/carved_000001.jpg", "_DeepCarve/JPG/carved_000002.jpg"]);
+        assert_eq!(data_start(&carved[0]), Some(81_920));
     }
 }

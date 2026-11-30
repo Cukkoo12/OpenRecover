@@ -53,7 +53,9 @@ fn split_recycle_path(rel_path: &str) -> Option<(String, String, String)> {
         .iter()
         .position(|p| p.eq_ignore_ascii_case("$recycle.bin"))?;
     let item = parts.get(bin + 2)?; // parts[bin + 1] is the user's SID folder
-    let key = item.strip_prefix("$R").or_else(|| item.strip_prefix("$r"))?;
+    let key = item
+        .strip_prefix("$R")
+        .or_else(|| item.strip_prefix("$r"))?;
     let folder = parts[..=bin + 1].join("/");
     let rest = parts[bin + 3..].join("/");
     Some((folder, key.to_ascii_lowercase(), rest))
@@ -61,7 +63,10 @@ fn split_recycle_path(rel_path: &str) -> Option<(String, String, String)> {
 
 /// Renames `$R` items (and everything inside `$R` folders) to their original
 /// path and drops the `$I` metadata files. Returns how many items were renamed.
-pub fn restore_recycle_bin_names(dev: &dyn BlockDevice, entries: &mut Vec<RecoveredEntry>) -> usize {
+pub fn restore_recycle_bin_names(
+    dev: &dyn BlockDevice,
+    entries: &mut Vec<RecoveredEntry>,
+) -> usize {
     // (bin folder, lowercase "XXXXXX.ext") -> original path, from every $I file.
     let mut originals: HashMap<(String, String), String> = HashMap::new();
     for e in entries.iter() {
@@ -93,7 +98,11 @@ pub fn restore_recycle_bin_names(dev: &dyn BlockDevice, entries: &mut Vec<Recove
         if !e.rel_path_lower.contains("$recycle.bin/") {
             return true;
         }
-        if e.name.starts_with("$I") && originals.keys().any(|(_, k)| *k == e.name[2..].to_ascii_lowercase()) {
+        if e.name.starts_with("$I")
+            && originals
+                .keys()
+                .any(|(_, k)| *k == e.name[2..].to_ascii_lowercase())
+        {
             return false; // metadata only
         }
         let Some((folder, key, rest)) = split_recycle_path(&e.rel_path) else {
@@ -177,7 +186,10 @@ mod tests {
 
     #[test]
     fn index_file_versions_parse() {
-        assert_eq!(parse_index_file(&index_v2(r"C:\a\b.txt")).as_deref(), Some(r"C:\a\b.txt"));
+        assert_eq!(
+            parse_index_file(&index_v2(r"C:\a\b.txt")).as_deref(),
+            Some(r"C:\a\b.txt")
+        );
 
         let mut v1 = 1u64.to_le_bytes().to_vec();
         v1.extend_from_slice(&[0u8; 16]);
@@ -194,9 +206,15 @@ mod tests {
     fn recycle_bin_items_get_original_names() {
         let bin = "$Recycle.Bin/S-1-5-21-1";
         let mut entries = vec![
-            entry(&format!("{}/$IAB12CD.jpg", bin), FilePayload::Inline(index_v2(r"C:\Users\me\Desktop\holiday.jpg"))),
+            entry(
+                &format!("{}/$IAB12CD.jpg", bin),
+                FilePayload::Inline(index_v2(r"C:\Users\me\Desktop\holiday.jpg")),
+            ),
             entry(&format!("{}/$RAB12CD.jpg", bin), FilePayload::Empty),
-            entry(&format!("{}/$IXY9.zip", bin), FilePayload::Inline(index_v2(r"C:\Work\Project"))),
+            entry(
+                &format!("{}/$IXY9.zip", bin),
+                FilePayload::Inline(index_v2(r"C:\Work\Project")),
+            ),
             entry(&format!("{}/$RXY9/src/main.rs", bin), FilePayload::Empty),
             entry("Users/me/other.txt", FilePayload::Empty),
         ];

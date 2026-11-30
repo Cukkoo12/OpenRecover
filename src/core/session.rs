@@ -95,7 +95,11 @@ impl<R: Read> Dec<R> {
         String::from_utf8(self.bytes()?).map_err(|_| bad("invalid text"))
     }
     fn opt_u64(&mut self) -> io::Result<Option<u64>> {
-        Ok(if self.u8()? == 1 { Some(self.u64()?) } else { None })
+        Ok(if self.u8()? == 1 {
+            Some(self.u64()?)
+        } else {
+            None
+        })
     }
 }
 
@@ -361,7 +365,9 @@ pub fn load_session(path: &Path) -> io::Result<ScanSession> {
     let device = read_device(&mut d)?;
     let elapsed_secs = f64::from_bits(d.u64()?);
     let n_warn = d.u64()?.min(10_000);
-    let warnings = (0..n_warn).map(|_| d.str()).collect::<io::Result<Vec<_>>>()?;
+    let warnings = (0..n_warn)
+        .map(|_| d.str())
+        .collect::<io::Result<Vec<_>>>()?;
     let n = d.u64()?;
     if n > 100_000_000 {
         return Err(bad("too many entries"));
@@ -442,8 +448,16 @@ mod tests {
                 ),
             ],
         };
-        let path = std::env::temp_dir().join(format!("openrecover_session_{}.orscan", std::process::id()));
-        save_session(&path, &session.device, session.elapsed_secs, &session.warnings, &session.entries).unwrap();
+        let path =
+            std::env::temp_dir().join(format!("openrecover_session_{}.orscan", std::process::id()));
+        save_session(
+            &path,
+            &session.device,
+            session.elapsed_secs,
+            &session.warnings,
+            &session.entries,
+        )
+        .unwrap();
         let loaded = load_session(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
 
@@ -452,9 +466,13 @@ mod tests {
 
     #[test]
     fn foreign_files_are_rejected() {
-        let path = std::env::temp_dir().join(format!("openrecover_notsession_{}.bin", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("openrecover_notsession_{}.bin", std::process::id()));
         std::fs::write(&path, b"PK\x03\x04 definitely a zip").unwrap();
-        assert_eq!(load_session(&path).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            load_session(&path).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
         std::fs::remove_file(&path).unwrap();
     }
 }

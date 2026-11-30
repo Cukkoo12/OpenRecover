@@ -228,7 +228,13 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-fn carve_marker_end(dev: &dyn BlockDevice, start: u64, end_marker: &[u8], extra_after: usize, max_sz: u64) -> Option<u64> {
+fn carve_marker_end(
+    dev: &dyn BlockDevice,
+    start: u64,
+    end_marker: &[u8],
+    extra_after: usize,
+    max_sz: u64,
+) -> Option<u64> {
     let mut pos = 0u64;
     let chunk_sz = 256 * 1024usize;
     let overlap = end_marker.len() + 16;
@@ -331,7 +337,11 @@ fn carve_rar_size(dev: &dyn BlockDevice, start: u64) -> Option<u64> {
             if flags & 0x01 != 0 {
                 rar_vint(&h, &mut p)?; // extra area size (inside header_size)
             }
-            let data_size = if flags & 0x02 != 0 { rar_vint(&h, &mut p)? } else { 0 };
+            let data_size = if flags & 0x02 != 0 {
+                rar_vint(&h, &mut p)?
+            } else {
+                0
+            };
             if header_size == 0 || header_size > 2 * 1024 * 1024 {
                 return None;
             }
@@ -431,9 +441,16 @@ fn mpeg_frame_len(h: &[u8]) -> Option<u64> {
     if version == 1 || layer != 1 || br_idx == 0 || br_idx == 15 || sr_idx == 3 {
         return None;
     }
-    const BR_V1: [u64; 15] = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
+    const BR_V1: [u64; 15] = [
+        0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
+    ];
     const BR_V2: [u64; 15] = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
-    const SR: [[u64; 3]; 4] = [[11025, 12000, 8000], [0, 0, 0], [22050, 24000, 16000], [44100, 48000, 32000]];
+    const SR: [[u64; 3]; 4] = [
+        [11025, 12000, 8000],
+        [0, 0, 0],
+        [22050, 24000, 16000],
+        [44100, 48000, 32000],
+    ];
     let sample_rate = SR[version as usize][sr_idx];
     let (bitrate, coef) = if version == 3 {
         (BR_V1[br_idx] * 1000, 144)
@@ -450,7 +467,9 @@ fn carve_mp3_size(dev: &dyn BlockDevice, start: u64) -> Option<u64> {
     if h.len() < 10 || !h.starts_with(b"ID3") || h[3] > 4 {
         return None;
     }
-    let syncsafe = h[6..10].iter().try_fold(0u64, |acc, &b| (b < 0x80).then_some((acc << 7) | u64::from(b)))?;
+    let syncsafe = h[6..10].iter().try_fold(0u64, |acc, &b| {
+        (b < 0x80).then_some((acc << 7) | u64::from(b))
+    })?;
     let footer = if h[5] & 0x10 != 0 { 10 } else { 0 };
     let mut pos = 10 + syncsafe + footer;
     let mut frames = 0u32;
@@ -554,7 +573,11 @@ fn carve_ole(dev: &dyn BlockDevice, start: u64) -> Option<(&'static str, &'stati
 
 /// TIFF-based camera RAW (CR2 / NEF / ARW / DNG): follow every IFD (including
 /// EXIF and sub-IFDs) and take the furthest byte any tag points at.
-fn carve_tiff_raw(dev: &dyn BlockDevice, sec: &[u8], start: u64) -> Option<(&'static str, &'static str, u64)> {
+fn carve_tiff_raw(
+    dev: &dyn BlockDevice,
+    sec: &[u8],
+    start: u64,
+) -> Option<(&'static str, &'static str, u64)> {
     let le = match sec.get(0..4)? {
         b"II*\x00" => true,
         b"MM\x00*" => false,
@@ -562,11 +585,19 @@ fn carve_tiff_raw(dev: &dyn BlockDevice, sec: &[u8], start: u64) -> Option<(&'st
     };
     let u16_at = |b: &[u8], o: usize| -> Option<u64> {
         let v = b.get(o..o + 2)?;
-        Some(u64::from(if le { u16::from_le_bytes([v[0], v[1]]) } else { u16::from_be_bytes([v[0], v[1]]) }))
+        Some(u64::from(if le {
+            u16::from_le_bytes([v[0], v[1]])
+        } else {
+            u16::from_be_bytes([v[0], v[1]])
+        }))
     };
     let u32_at = |b: &[u8], o: usize| -> Option<u64> {
         let v: [u8; 4] = b.get(o..o + 4)?.try_into().ok()?;
-        Some(u64::from(if le { u32::from_le_bytes(v) } else { u32::from_be_bytes(v) }))
+        Some(u64::from(if le {
+            u32::from_le_bytes(v)
+        } else {
+            u32::from_be_bytes(v)
+        }))
     };
     let is_cr2 = sec.get(8..11) == Some(b"CR\x02");
 
@@ -586,7 +617,9 @@ fn carve_tiff_raw(dev: &dyn BlockDevice, sec: &[u8], start: u64) -> Option<(&'st
         if count == 0 || count > 512 {
             return None;
         }
-        let table = dev.read_at(start + ifd + 2, (count * 12 + 4) as usize).ok()?;
+        let table = dev
+            .read_at(start + ifd + 2, (count * 12 + 4) as usize)
+            .ok()?;
         end = end.max(ifd + 2 + count * 12 + 4);
         for i in 0..count as usize {
             let e = i * 12;
@@ -607,13 +640,20 @@ fn carve_tiff_raw(dev: &dyn BlockDevice, sec: &[u8], start: u64) -> Option<(&'st
             }
             let read_values = |dev: &dyn BlockDevice| -> Option<Vec<u64>> {
                 let raw = if bytes > 4 {
-                    dev.read_at(start + value, bytes.min(64 * 1024) as usize).ok()?
+                    dev.read_at(start + value, bytes.min(64 * 1024) as usize)
+                        .ok()?
                 } else {
                     table[e + 8..e + 12].to_vec()
                 };
                 Some(
                     raw.chunks_exact(unit as usize)
-                        .filter_map(|c| if unit == 2 { u16_at(c, 0) } else { u32_at(c, 0) })
+                        .filter_map(|c| {
+                            if unit == 2 {
+                                u16_at(c, 0)
+                            } else {
+                                u32_at(c, 0)
+                            }
+                        })
                         .collect(),
                 )
             };
@@ -680,15 +720,23 @@ fn classify_isobmff(major_brand: &[u8]) -> (&'static str, &'static str) {
 /// by peeking at entry names at the start of the archive and in its central directory.
 fn classify_zip(dev: &dyn BlockDevice, start: u64, size: u64) -> (&'static str, &'static str) {
     const PEEK: u64 = 64 * 1024;
-    let head = dev.read_at(start, PEEK.min(size) as usize).unwrap_or_default();
+    let head = dev
+        .read_at(start, PEEK.min(size) as usize)
+        .unwrap_or_default();
 
     // OpenDocument / EPUB: the first entry is an uncompressed "mimetype" file.
     if head.len() > 38 && &head[30..38] == b"mimetype" {
         let body = &head[38..head.len().min(38 + 80)];
         let kinds: [(&[u8], (&'static str, &'static str)); 4] = [
             (b"application/vnd.oasis.opendocument.text", ("odt", "ODT")),
-            (b"application/vnd.oasis.opendocument.spreadsheet", ("ods", "ODS")),
-            (b"application/vnd.oasis.opendocument.presentation", ("odp", "ODP")),
+            (
+                b"application/vnd.oasis.opendocument.spreadsheet",
+                ("ods", "ODS"),
+            ),
+            (
+                b"application/vnd.oasis.opendocument.presentation",
+                ("odp", "ODP"),
+            ),
             (b"application/epub+zip", ("epub", "EPUB")),
         ];
         for (mime, kind) in kinds {
@@ -702,9 +750,8 @@ fn classify_zip(dev: &dyn BlockDevice, start: u64, size: u64) -> (&'static str, 
     let tail = dev
         .read_at(start + size - tail_len, tail_len as usize)
         .unwrap_or_default();
-    let has = |needle: &[u8]| {
-        find_bytes(&head, needle).is_some() || find_bytes(&tail, needle).is_some()
-    };
+    let has =
+        |needle: &[u8]| find_bytes(&head, needle).is_some() || find_bytes(&tail, needle).is_some();
     if has(b"word/document.xml") {
         ("docx", "DOCX")
     } else if has(b"xl/workbook.xml") {
@@ -917,7 +964,9 @@ pub fn scan_carve(
                     loop {
                         let msg = block_rx.lock().unwrap().recv();
                         let Ok((off, buf)) = msg else { break };
-                        scan_block(dev_ref, off, &buf, step, total, cancel, &mut local, hit_count);
+                        scan_block(
+                            dev_ref, off, &buf, step, total, cancel, &mut local, hit_count,
+                        );
                         scanned.fetch_add(buf.len() as u64, Ordering::Relaxed);
                     }
                     local
@@ -999,9 +1048,13 @@ mod tests {
         let mut jpg = Vec::new();
         jpg.extend_from_slice(&[0xFF, 0xD8]);
         // APP1 segment of length 10 containing fake embedded thumbnail FF D8 FF D9
-        jpg.extend_from_slice(&[0xFF, 0xE1, 0x00, 0x0A, b'E', b'x', 0xFF, 0xD8, 0xFF, 0xD9, 0x00, 0x00]);
+        jpg.extend_from_slice(&[
+            0xFF, 0xE1, 0x00, 0x0A, b'E', b'x', 0xFF, 0xD8, 0xFF, 0xD9, 0x00, 0x00,
+        ]);
         // SOS segment length 4 + entropy payload + stuffed FF 00 + real EOI FF D9
-        jpg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x04, 0x01, 0x02, 0x11, 0xFF, 0x00, 0x22, 0xFF, 0xD9]);
+        jpg.extend_from_slice(&[
+            0xFF, 0xDA, 0x00, 0x04, 0x01, 0x02, 0x11, 0xFF, 0x00, 0x22, 0xFF, 0xD9,
+        ]);
         disk[5120..5120 + jpg.len()].copy_from_slice(&jpg);
 
         // 3) PDF at sector 20 (10240)
@@ -1014,13 +1067,22 @@ mod tests {
         assert_eq!(entries.len(), 3);
         assert_eq!(entries[0].ext, "png");
         assert_eq!(entries[0].size, png.len() as u64);
-        assert_eq!(crate::core::recover::read_entry_bytes(dev.as_ref(), &entries[0], 1024).unwrap(), png);
+        assert_eq!(
+            crate::core::recover::read_entry_bytes(dev.as_ref(), &entries[0], 1024).unwrap(),
+            png
+        );
         assert_eq!(entries[1].ext, "jpg");
         assert_eq!(entries[1].size, jpg.len() as u64);
-        assert_eq!(crate::core::recover::read_entry_bytes(dev.as_ref(), &entries[1], 1024).unwrap(), jpg);
+        assert_eq!(
+            crate::core::recover::read_entry_bytes(dev.as_ref(), &entries[1], 1024).unwrap(),
+            jpg
+        );
         assert_eq!(entries[2].ext, "pdf");
         assert_eq!(entries[2].size, pdf.len() as u64);
-        assert_eq!(crate::core::recover::read_entry_bytes(dev.as_ref(), &entries[2], 1024).unwrap(), pdf);
+        assert_eq!(
+            crate::core::recover::read_entry_bytes(dev.as_ref(), &entries[2], 1024).unwrap(),
+            pdf
+        );
     }
 
     /// Minimal valid PNG whose total length is controlled by one IDAT chunk.
@@ -1204,9 +1266,9 @@ mod tests {
         f[..8].copy_from_slice(b"II*\x00\x08\x00\x00\x00");
         f[8..10].copy_from_slice(&3u16.to_le_bytes());
         let entries: [(u16, u16, u32, u32); 3] = [
-            (271, 2, 6, 50),     // Make -> "NIKON\0" at 50
-            (273, 4, 1, 2000),   // StripOffsets
-            (279, 4, 1, 1000),   // StripByteCounts
+            (271, 2, 6, 50),   // Make -> "NIKON\0" at 50
+            (273, 4, 1, 2000), // StripOffsets
+            (279, 4, 1, 1000), // StripByteCounts
         ];
         for (i, (tag, kind, n, v)) in entries.iter().enumerate() {
             let e = 10 + i * 12;
@@ -1256,7 +1318,10 @@ mod tests {
             (make_isobmff(b"isom"), "mp4"),
             (make_zip(b"word/document.xml", b"<w/>"), "docx"),
             (make_zip(b"xl/workbook.xml", b"<x/>"), "xlsx"),
-            (make_zip(b"mimetype", b"application/vnd.oasis.opendocument.text"), "odt"),
+            (
+                make_zip(b"mimetype", b"application/vnd.oasis.opendocument.text"),
+                "odt",
+            ),
             (make_zip(b"notes.txt", b"hello"), "zip"),
         ];
         let mut disk = vec![0u8; 64 * 1024];
@@ -1280,7 +1345,10 @@ mod tests {
         pdf[1024..1024 + inner.len()].copy_from_slice(&inner);
         disk[4096..4096 + pdf.len()].copy_from_slice(&pdf);
 
-        assert_eq!(scan(disk), vec![(4096, "pdf".to_string(), pdf.len() as u64)]);
+        assert_eq!(
+            scan(disk),
+            vec![(4096, "pdf".to_string(), pdf.len() as u64)]
+        );
     }
 
     #[test]

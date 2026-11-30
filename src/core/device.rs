@@ -476,7 +476,10 @@ pub fn open_device_reader(info: &DeviceInfo) -> io::Result<Arc<dyn BlockDevice>>
     } else {
         #[cfg(windows)]
         {
-            Arc::new(WindowsRawDevice::open(&info.raw_device_path, info.sector_size)?)
+            Arc::new(WindowsRawDevice::open(
+                &info.raw_device_path,
+                info.sector_size,
+            )?)
         }
         #[cfg(not(windows))]
         {
@@ -643,8 +646,9 @@ mod win {
         BusTypeAta, BusTypeAtapi, BusTypeFileBackedVirtual, BusTypeMmc, BusTypeNvme, BusTypeSas,
         BusTypeSata, BusTypeScsi, BusTypeSd, BusTypeSpaces, BusTypeUsb, CreateFileW,
         GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDriveStringsW, GetVolumeInformationW,
-        GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, ReadFile, SetFilePointerEx, FILE_ATTRIBUTE_NORMAL, FILE_BEGIN, FILE_SHARE_DELETE,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, ReadFile, SetFilePointerEx,
+        FILE_ATTRIBUTE_NORMAL, FILE_BEGIN, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        OPEN_EXISTING,
     };
     use windows_sys::Win32::System::Ioctl::{
         PropertyStandardQuery, StorageDeviceProperty, DISK_GEOMETRY, GET_LENGTH_INFORMATION,
@@ -747,7 +751,8 @@ mod win {
                 .map_err(|_| io::Error::other("io lock poisoned"))?;
             unsafe {
                 let mut new_pos: i64 = 0;
-                if SetFilePointerEx(self.handle, aligned_start as i64, &mut new_pos, FILE_BEGIN) == 0
+                if SetFilePointerEx(self.handle, aligned_start as i64, &mut new_pos, FILE_BEGIN)
+                    == 0
                 {
                     return Err(io::Error::from_raw_os_error(GetLastError() as i32));
                 }
@@ -1035,12 +1040,7 @@ mod win {
                 let mut total: u64 = 0;
                 let mut free: u64 = 0;
                 unsafe {
-                    GetDiskFreeSpaceExW(
-                        to_wide(&root).as_ptr(),
-                        &mut avail,
-                        &mut total,
-                        &mut free,
-                    );
+                    GetDiskFreeSpaceExW(to_wide(&root).as_ptr(), &mut avail, &mut total, &mut free);
                 }
 
                 let letter = root.trim_end_matches(['\\', '/']);
@@ -1092,7 +1092,12 @@ mod win {
 
                 devices.push(DeviceInfo {
                     id: format!("vol:{}", letter),
-                    display_name: format!("{} - {} ({})", title_label, fs_kind, format_bytes(total)),
+                    display_name: format!(
+                        "{} - {} ({})",
+                        title_label,
+                        fs_kind,
+                        format_bytes(total)
+                    ),
                     mount_point: Some(root),
                     volume_label: label,
                     fs_kind,
@@ -1281,7 +1286,8 @@ mod same_volume_tests {
     #[test]
     fn volume_identity_resolves_missing_paths_to_their_volume() {
         let existing = volume_identity(Path::new(r"C:\Windows")).expect("C: volume");
-        let missing = volume_identity(Path::new(r"C:\Windows\no\such\folder\yet")).expect("C: volume");
+        let missing =
+            volume_identity(Path::new(r"C:\Windows\no\such\folder\yet")).expect("C: volume");
         assert_eq!(existing, missing);
         assert!(existing.0.starts_with(r"\\?\volume{"), "{}", existing.0);
     }
@@ -1295,15 +1301,27 @@ mod same_volume_tests {
             return; // spanned / virtual system volume: no single disk number
         };
         let dest = Path::new(r"C:\OpenRecover_Restored");
-        assert!(is_same_volume(&source(None, Some(disk), BusKind::Nvme), dest));
-        assert!(!is_same_volume(&source(None, Some(disk + 100), BusKind::Nvme), dest));
+        assert!(is_same_volume(
+            &source(None, Some(disk), BusKind::Nvme),
+            dest
+        ));
+        assert!(!is_same_volume(
+            &source(None, Some(disk + 100), BusKind::Nvme),
+            dest
+        ));
     }
 
     #[test]
     fn mounted_volume_and_image_sources() {
         let dest = Path::new(r"C:\OpenRecover_Restored\sub");
-        assert!(is_same_volume(&source(Some(r"C:\"), None, BusKind::Sata), dest));
-        assert!(!is_same_volume(&source(None, None, BusKind::ImageFile), dest));
+        assert!(is_same_volume(
+            &source(Some(r"C:\"), None, BusKind::Sata),
+            dest
+        ));
+        assert!(!is_same_volume(
+            &source(None, None, BusKind::ImageFile),
+            dest
+        ));
     }
 }
 

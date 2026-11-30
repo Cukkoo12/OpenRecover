@@ -119,8 +119,11 @@ fn read_exfat_bitmap(
         if c < 2 || (c as u64) >= cluster_count + 2 {
             return None;
         }
-        dev.read_at(heap_offset + (c as u64 - 2) * cluster_size, cluster_size as usize)
-            .ok()
+        dev.read_at(
+            heap_offset + (c as u64 - 2) * cluster_size,
+            cluster_size as usize,
+        )
+        .ok()
     };
 
     let root_chain = follow_fat32_chain(dev, fat_offset, root_cluster, cluster_count, 64);
@@ -217,7 +220,8 @@ pub fn scan_exfat(
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        if dir_clus < 2 || (dir_clus as u64) >= cluster_count + 2 || !visited_dirs.insert(dir_clus) {
+        if dir_clus < 2 || (dir_clus as u64) >= cluster_count + 2 || !visited_dirs.insert(dir_clus)
+        {
             continue;
         }
 
@@ -258,7 +262,8 @@ pub fn scan_exfat(
                 let file_attrs = u16::from_le_bytes([e[4], e[5]]);
                 let is_dir = (file_attrs & 0x0010) != 0;
                 let mod_ts = u32::from_le_bytes(e[12..16].try_into().unwrap());
-                let modified_unix = dos_time_to_unix((mod_ts >> 16) as u16, (mod_ts & 0xFFFF) as u16);
+                let modified_unix =
+                    dos_time_to_unix((mod_ts >> 16) as u16, (mod_ts & 0xFFFF) as u16);
 
                 if sec_count >= 2 && idx + sec_count < num_entries {
                     let s_ext = &dir_bytes[(idx + 1) * 32..(idx + 2) * 32];
@@ -392,7 +397,10 @@ pub fn scan_fat32(
 ) -> io::Result<(Vec<RecoveredEntry>, Vec<String>)> {
     let boot = dev.read_at(0, 512)?;
     if boot.len() < 512 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "FAT32 boot too short"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "FAT32 boot too short",
+        ));
     }
     let bytes_per_sec = u16::from_le_bytes([boot[11], boot[12]]) as u64;
     let spc = (boot[13] as u64).max(1);
@@ -409,7 +417,10 @@ pub fn scan_fat32(
         }
     };
     if !bytes_per_sec.is_power_of_two() || bytes_per_sec < 512 || fat_sz32 == 0 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "Invalid FAT32 BPB"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Invalid FAT32 BPB",
+        ));
     }
 
     let cluster_size = bytes_per_sec * spc;
@@ -428,7 +439,8 @@ pub fn scan_fat32(
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        if dir_clus < 2 || (dir_clus as u64) >= cluster_count + 2 || !visited_dirs.insert(dir_clus) {
+        if dir_clus < 2 || (dir_clus as u64) >= cluster_count + 2 || !visited_dirs.insert(dir_clus)
+        {
             continue;
         }
         let chain = follow_fat32_chain(dev.as_ref(), fat_offset, dir_clus, cluster_count, 512);
@@ -717,7 +729,8 @@ mod tests {
         assert_eq!(entries[0].rel_path, "photo.jpg");
         assert_eq!(entries[0].health, FileHealth::Intact);
         assert_eq!(entries[0].size, EXFAT_PAYLOAD.len() as u64);
-        let recovered = crate::core::recover::read_entry_bytes(dev.as_ref(), &entries[0], 1024).unwrap();
+        let recovered =
+            crate::core::recover::read_entry_bytes(dev.as_ref(), &entries[0], 1024).unwrap();
         assert_eq!(recovered, EXFAT_PAYLOAD);
     }
 
@@ -790,7 +803,8 @@ mod tests {
 
         if reused {
             let fat_off = 2 * sector; // reserved sectors
-            img[fat_off + 4 * 4..fat_off + 4 * 4 + 4].copy_from_slice(&0x0FFF_FFFFu32.to_le_bytes());
+            img[fat_off + 4 * 4..fat_off + 4 * 4 + 4]
+                .copy_from_slice(&0x0FFF_FFFFu32.to_le_bytes());
         }
         img
     }
@@ -808,7 +822,8 @@ mod tests {
         assert_eq!(entries[0].rel_path, "TatildeCekim.txt");
         assert_eq!(entries[0].size, FAT32_MSG.len() as u64);
         assert_eq!(entries[0].health, FileHealth::Intact);
-        let recovered = crate::core::recover::read_entry_bytes(dev.as_ref(), &entries[0], 1024).unwrap();
+        let recovered =
+            crate::core::recover::read_entry_bytes(dev.as_ref(), &entries[0], 1024).unwrap();
         assert_eq!(recovered, FAT32_MSG);
     }
 

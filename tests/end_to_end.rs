@@ -20,7 +20,8 @@ const MIB: usize = 1024 * 1024;
 struct TempDir(PathBuf);
 impl TempDir {
     fn new(tag: &str) -> Self {
-        let p = std::env::temp_dir().join(format!("openrecover_e2e_{}_{}", tag, std::process::id()));
+        let p =
+            std::env::temp_dir().join(format!("openrecover_e2e_{}_{}", tag, std::process::id()));
         let _ = fs::remove_dir_all(&p);
         fs::create_dir_all(&p).unwrap();
         TempDir(p)
@@ -34,7 +35,9 @@ impl Drop for TempDir {
 
 /// Deterministic, non-repeating test content.
 fn content(seed: u8, len: usize) -> Vec<u8> {
-    (0..len).map(|i| (i as u32).wrapping_mul(31).wrapping_add(seed as u32) as u8 | 1).collect()
+    (0..len)
+        .map(|i| (i as u32).wrapping_mul(31).wrapping_add(seed as u32) as u8 | 1)
+        .collect()
 }
 
 /// A FAT32 volume (1 sector per cluster) with two deleted files:
@@ -74,7 +77,10 @@ fn fat32_volume() -> (Vec<u8>, Vec<(String, Vec<u8>)>) {
     v[root..root + 32].copy_from_slice(&sfn(b"\xE5EPORT  DOC", 10, doc.len() as u32, date));
 
     // LFN "photo-from-holiday.jpg" = 22 chars -> 2 LFN entries (13 chars each).
-    let name: Vec<u16> = "photo-from-holiday.jpg".encode_utf16().chain([0, 0xFFFF, 0xFFFF, 0xFFFF]).collect();
+    let name: Vec<u16> = "photo-from-holiday.jpg"
+        .encode_utf16()
+        .chain([0, 0xFFFF, 0xFFFF, 0xFFFF])
+        .collect();
     let slots = [1usize, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30];
     for (k, part) in [(1usize, &name[13..26]), (0usize, &name[0..13])] {
         let mut e = [0u8; 32];
@@ -88,7 +94,13 @@ fn fat32_volume() -> (Vec<u8>, Vec<(String, Vec<u8>)>) {
     }
     v[root + 96..root + 128].copy_from_slice(&sfn(b"\xE5HOTO-~1JPG", 20, jpg.len() as u32, date));
 
-    (v, vec![("EPORT.DOC".to_string(), doc), ("photo-from-holiday.jpg".to_string(), jpg)])
+    (
+        v,
+        vec![
+            ("EPORT.DOC".to_string(), doc),
+            ("photo-from-holiday.jpg".to_string(), jpg),
+        ],
+    )
 }
 
 fn scan(device: &DeviceInfo, mode: ScanMode) -> Vec<RecoveredEntry> {
@@ -101,7 +113,14 @@ fn scan(device: &DeviceInfo, mode: ScanMode) -> Vec<RecoveredEntry> {
 
 fn recover_all(device: &DeviceInfo, entries: &[RecoveredEntry], dest: &Path) {
     let dev = open_device_reader(device).unwrap();
-    let sum = recover_entries(&dev, entries, dest, true, &AtomicBool::new(false), &mut |_| {});
+    let sum = recover_entries(
+        &dev,
+        entries,
+        dest,
+        true,
+        &AtomicBool::new(false),
+        &mut |_| {},
+    );
     assert_eq!(sum.recovered_intact, entries.len(), "{:?}", sum);
     assert!(sum.report_path.is_some());
 }
@@ -114,7 +133,10 @@ fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
             if let Some(f) = find_file(&p, name) {
                 return Some(f);
             }
-        } else if p.file_name().is_some_and(|n| n.to_string_lossy().ends_with(name)) {
+        } else if p
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().ends_with(name))
+        {
             return Some(p);
         }
     }
@@ -131,7 +153,12 @@ fn fat32_image_deleted_files_recover_byte_identical() {
     let device = inspect_image_file(&img).unwrap().remove(0);
     assert_eq!(device.fs_kind, FileSystemKind::Fat32);
     let entries = scan(&device, ScanMode::QuickTree);
-    assert_eq!(entries.len(), 2, "{:?}", entries.iter().map(|e| &e.rel_path).collect::<Vec<_>>());
+    assert_eq!(
+        entries.len(),
+        2,
+        "{:?}",
+        entries.iter().map(|e| &e.rel_path).collect::<Vec<_>>()
+    );
     assert!(entries.iter().all(|e| e.health == FileHealth::Intact));
 
     let out = tmp.0.join("out");
@@ -141,7 +168,10 @@ fn fat32_image_deleted_files_recover_byte_identical() {
         assert_eq!(&fs::read(&path).unwrap(), bytes, "{}", name);
         // 2020-06-15 12:00 (FAT local time stored as-is)
         let mtime = fs::metadata(&path).unwrap().modified().unwrap();
-        let secs = mtime.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let secs = mtime
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
         assert_eq!(secs, 1_592_222_400, "{}", name);
     }
 }
@@ -175,7 +205,8 @@ fn lost_partition_is_found_and_its_files_recovered() {
     assert!(scan(&whole, ScanMode::QuickTree).is_empty());
 
     let reader = open_device_reader(&whole).unwrap();
-    let found = find_lost_partitions(reader.as_ref(), &AtomicBool::new(false), &mut |_, _| {}).unwrap();
+    let found =
+        find_lost_partitions(reader.as_ref(), &AtomicBool::new(false), &mut |_, _| {}).unwrap();
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].offset, MIB as u64);
 
@@ -222,6 +253,12 @@ fn deep_scan_carves_files_from_raw_image_and_session_round_trips() {
 
     let out = tmp.0.join("out");
     recover_all(&session.device, &session.entries, &out);
-    assert_eq!(fs::read(find_file(&out, "carved_000001.png").unwrap()).unwrap(), png);
-    assert_eq!(fs::read(find_file(&out, "carved_000002.pdf").unwrap()).unwrap(), pdf);
+    assert_eq!(
+        fs::read(find_file(&out, "carved_000001.png").unwrap()).unwrap(),
+        png
+    );
+    assert_eq!(
+        fs::read(find_file(&out, "carved_000002.pdf").unwrap()).unwrap(),
+        pdf
+    );
 }

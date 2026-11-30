@@ -144,9 +144,15 @@ pub fn run_scan(
                                     part.size_bytes,
                                 ));
                             let res = match part.fs_kind {
-                                FileSystemKind::Ntfs => ntfs::scan_ntfs(&slice, cancel, progress_cb),
-                                FileSystemKind::ExFat => fat::scan_exfat(&slice, cancel, progress_cb),
-                                FileSystemKind::Fat32 => fat::scan_fat32(&slice, cancel, progress_cb),
+                                FileSystemKind::Ntfs => {
+                                    ntfs::scan_ntfs(&slice, cancel, progress_cb)
+                                }
+                                FileSystemKind::ExFat => {
+                                    fat::scan_exfat(&slice, cancel, progress_cb)
+                                }
+                                FileSystemKind::Fat32 => {
+                                    fat::scan_fat32(&slice, cancel, progress_cb)
+                                }
                                 _ => continue,
                             };
                             if let Ok((mut e, mut w)) = res {
@@ -184,7 +190,10 @@ pub fn run_scan(
 
     let unreadable = dev.unreadable_sectors();
     if unreadable > 0 {
-        warnings.push(format!("Unreadable sectors skipped: {} (read as zeros)", unreadable));
+        warnings.push(format!(
+            "Unreadable sectors skipped: {} (read as zeros)",
+            unreadable
+        ));
     }
 
     ScanEvent::Finished {
@@ -307,14 +316,38 @@ mod tests {
             at("old.jpg", "Photos", 122_880, 4096, FileHealth::Overwritten),
         ];
         let mut carved = vec![
-            at("carved_000001.jpg", "_DeepCarve/JPG", 40_960, 1, FileHealth::Intact), // dup
-            at("carved_000002.jpg", "_DeepCarve/JPG", 81_920, 1, FileHealth::Intact), // new
-            at("carved_000003.jpg", "_DeepCarve/JPG", 122_880, 1, FileHealth::Intact), // newer data
+            at(
+                "carved_000001.jpg",
+                "_DeepCarve/JPG",
+                40_960,
+                1,
+                FileHealth::Intact,
+            ), // dup
+            at(
+                "carved_000002.jpg",
+                "_DeepCarve/JPG",
+                81_920,
+                1,
+                FileHealth::Intact,
+            ), // new
+            at(
+                "carved_000003.jpg",
+                "_DeepCarve/JPG",
+                122_880,
+                1,
+                FileHealth::Intact,
+            ), // newer data
         ];
 
         assert_eq!(drop_carved_duplicates(&named, &mut carved), 1);
         let names: Vec<_> = carved.iter().map(|e| e.rel_path.as_str()).collect();
-        assert_eq!(names, ["_DeepCarve/JPG/carved_000001.jpg", "_DeepCarve/JPG/carved_000002.jpg"]);
+        assert_eq!(
+            names,
+            [
+                "_DeepCarve/JPG/carved_000001.jpg",
+                "_DeepCarve/JPG/carved_000002.jpg"
+            ]
+        );
         assert_eq!(data_start(&carved[0]), Some(81_920));
     }
 }

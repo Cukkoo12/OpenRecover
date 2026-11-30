@@ -106,7 +106,11 @@ pub fn as_devices(parent: &DeviceInfo, found: &[FoundPartition], tr: bool) -> Ve
         .iter()
         .map(|p| {
             let base = parent.base_offset + p.offset;
-            let label = if tr { "Bulunan bölüm" } else { "Found partition" };
+            let label = if tr {
+                "Bulunan bölüm"
+            } else {
+                "Found partition"
+            };
             let backup = match (p.from_backup, tr) {
                 (true, true) => ", yedekten",
                 (true, false) => ", from backup",
@@ -163,7 +167,9 @@ pub fn find_lost_partitions(
             break;
         }
         for (i, sec) in buf.as_chunks::<512>().0.iter().enumerate() {
-            let Some(boot) = parse_boot(sec) else { continue };
+            let Some(boot) = parse_boot(sec) else {
+                continue;
+            };
             let at = offset + i as u64 * SECTOR;
             if let Some(p) = resolve(dev, at, &boot, &found) {
                 found.push(p);
@@ -183,8 +189,17 @@ pub fn find_lost_partitions(
 
 /// Turns a boot sector hit at `at` into a partition start, or `None` when it is
 /// a backup copy of a partition already found.
-fn resolve(dev: &dyn BlockDevice, at: u64, boot: &Boot, found: &[FoundPartition]) -> Option<FoundPartition> {
-    let seen = |start: u64| found.iter().any(|p| p.offset == start && p.fs_kind == boot.kind);
+fn resolve(
+    dev: &dyn BlockDevice,
+    at: u64,
+    boot: &Boot,
+    found: &[FoundPartition],
+) -> Option<FoundPartition> {
+    let seen = |start: u64| {
+        found
+            .iter()
+            .any(|p| p.offset == start && p.fs_kind == boot.kind)
+    };
     match boot.kind {
         FileSystemKind::Ntfs => {
             let mft_rel = boot.mft_rel?;
@@ -197,7 +212,12 @@ fn resolve(dev: &dyn BlockDevice, at: u64, boot: &Boot, found: &[FoundPartition]
             // Primary if the MFT is where this boot sector says; otherwise try
             // reading it as the backup at the partition's end.
             if has_mft_at(dev, at + mft_rel) {
-                return Some(FoundPartition { offset: at, size: boot.size, fs_kind: boot.kind, from_backup: false });
+                return Some(FoundPartition {
+                    offset: at,
+                    size: boot.size,
+                    fs_kind: boot.kind,
+                    from_backup: false,
+                });
             }
             let start = backup_start?;
             has_mft_at(dev, start + mft_rel).then_some(FoundPartition {
@@ -210,7 +230,12 @@ fn resolve(dev: &dyn BlockDevice, at: u64, boot: &Boot, found: &[FoundPartition]
         // FAT32 keeps a backup boot sector at sector 6, exFAT at sector 12.
         FileSystemKind::Fat32 if at >= 6 * SECTOR && seen(at - 6 * SECTOR) => None,
         FileSystemKind::ExFat if at >= 12 * SECTOR && seen(at - 12 * SECTOR) => None,
-        _ => Some(FoundPartition { offset: at, size: boot.size, fs_kind: boot.kind, from_backup: false }),
+        _ => Some(FoundPartition {
+            offset: at,
+            size: boot.size,
+            fs_kind: boot.kind,
+            from_backup: false,
+        }),
     }
 }
 
@@ -297,13 +322,21 @@ mod tests {
         put_exfat(&mut img, 11 * MIB, 2 * 2048);
 
         let found = search(img);
-        let summary: Vec<_> = found.iter().map(|p| (p.offset, p.fs_kind, p.size, p.from_backup)).collect();
+        let summary: Vec<_> = found
+            .iter()
+            .map(|p| (p.offset, p.fs_kind, p.size, p.from_backup))
+            .collect();
         assert_eq!(
             summary,
             [
                 (MIB as u64, FileSystemKind::Ntfs, 4 * MIB as u64, false),
                 (6 * MIB as u64, FileSystemKind::Fat32, 4 * MIB as u64, false),
-                (11 * MIB as u64, FileSystemKind::ExFat, 2 * MIB as u64, false),
+                (
+                    11 * MIB as u64,
+                    FileSystemKind::ExFat,
+                    2 * MIB as u64,
+                    false
+                ),
             ]
         );
     }

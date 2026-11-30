@@ -10,16 +10,28 @@ impl Lang {
     }
 
     pub fn title_admin_ok(self) -> &'static str {
-        if self.is_tr() { "Yönetici" } else { "Admin" }
+        if self.is_tr() {
+            "Yönetici"
+        } else {
+            "Admin"
+        }
     }
 
     pub fn btn_elevate(self) -> &'static str {
-        if self.is_tr() { "Yönetici Olarak Aç" } else { "Run as Admin" }
+        if self.is_tr() {
+            "Yönetici Olarak Aç"
+        } else {
+            "Run as Admin"
+        }
     }
 
     #[cfg(feature = "donate-link")]
     pub fn btn_support(self) -> &'static str {
-        if self.is_tr() { "♥ Destek Ol" } else { "♥ Support" }
+        if self.is_tr() {
+            "♥ Destek Ol"
+        } else {
+            "♥ Support"
+        }
     }
 
     #[cfg(feature = "donate-link")]
@@ -32,11 +44,19 @@ impl Lang {
     }
 
     pub fn btn_refresh(self) -> &'static str {
-        if self.is_tr() { "Yenile" } else { "Refresh" }
+        if self.is_tr() {
+            "Yenile"
+        } else {
+            "Refresh"
+        }
     }
 
     pub fn btn_open_img(self) -> &'static str {
-        if self.is_tr() { "İmaj Aç (.img)" } else { "Open Image" }
+        if self.is_tr() {
+            "İmaj Aç (.img)"
+        } else {
+            "Open Image"
+        }
     }
 
     pub fn open_img_card(self) -> &'static str {
@@ -64,11 +84,19 @@ impl Lang {
     }
 
     pub fn sec_removable(self) -> &'static str {
-        if self.is_tr() { "USB, SD Kart ve İmajlar" } else { "USB, SD Card & Images" }
+        if self.is_tr() {
+            "USB, SD Kart ve İmajlar"
+        } else {
+            "USB, SD Card & Images"
+        }
     }
 
     pub fn sec_fixed(self) -> &'static str {
-        if self.is_tr() { "Dahili Diskler" } else { "Internal Drives" }
+        if self.is_tr() {
+            "Dahili Diskler"
+        } else {
+            "Internal Drives"
+        }
     }
 
     pub fn sec_physical(self) -> &'static str {
@@ -80,11 +108,19 @@ impl Lang {
     }
 
     pub fn sec_scan_mode(self) -> &'static str {
-        if self.is_tr() { "Tarama Modu" } else { "Scan Method" }
+        if self.is_tr() {
+            "Tarama Modu"
+        } else {
+            "Scan Method"
+        }
     }
 
     pub fn mode_quick(self) -> &'static str {
-        if self.is_tr() { "Hızlı Tarama" } else { "Quick Scan" }
+        if self.is_tr() {
+            "Hızlı Tarama"
+        } else {
+            "Quick Scan"
+        }
     }
 
     pub fn mode_quick_hint(self) -> &'static str {
@@ -96,7 +132,11 @@ impl Lang {
     }
 
     pub fn mode_carve(self) -> &'static str {
-        if self.is_tr() { "Derin Tarama" } else { "Deep Scan" }
+        if self.is_tr() {
+            "Derin Tarama"
+        } else {
+            "Deep Scan"
+        }
     }
 
     pub fn mode_carve_hint(self) -> &'static str {
@@ -108,7 +148,11 @@ impl Lang {
     }
 
     pub fn mode_combined(self) -> &'static str {
-        if self.is_tr() { "Hızlı + Derin" } else { "Quick + Deep" }
+        if self.is_tr() {
+            "Hızlı + Derin"
+        } else {
+            "Quick + Deep"
+        }
     }
 
     pub fn mode_combined_hint(self) -> &'static str {
@@ -120,7 +164,11 @@ impl Lang {
     }
 
     pub fn btn_find_partitions(self) -> &'static str {
-        if self.is_tr() { "Kayıp Bölüm Ara" } else { "Find Lost Partitions" }
+        if self.is_tr() {
+            "Kayıp Bölüm Ara"
+        } else {
+            "Find Lost Partitions"
+        }
     }
 
     pub fn find_partitions_hint(self) -> &'static str {
@@ -132,7 +180,11 @@ impl Lang {
     }
 
     pub fn btn_create_image(self) -> &'static str {
-        if self.is_tr() { "Disk İmajı Al" } else { "Create Disk Image" }
+        if self.is_tr() {
+            "Disk İmajı Al"
+        } else {
+            "Create Disk Image"
+        }
     }
 
     pub fn create_image_hint(self) -> &'static str {
@@ -144,27 +196,51 @@ impl Lang {
     }
 
     pub fn btn_start_scan(self) -> &'static str {
-        if self.is_tr() { "Taramayı Başlat  →" } else { "Start Scan  →" }
+        if self.is_tr() {
+            "Taramayı Başlat  →"
+        } else {
+            "Start Scan  →"
+        }
     }
 
     pub fn btn_stop_scan(self) -> &'static str {
-        if self.is_tr() { "Durdur" } else { "Stop" }
+        if self.is_tr() {
+            "Durdur"
+        } else {
+            "Stop"
+        }
     }
 
     pub fn btn_back_sources(self) -> &'static str {
-        if self.is_tr() { "← Sürücüler" } else { "← Sources" }
+        if self.is_tr() {
+            "← Sürücüler"
+        } else {
+            "← Sources"
+        }
     }
 
     pub fn btn_back_results(self) -> &'static str {
-        if self.is_tr() { "Sonuçlara Dön →" } else { "Back to Results →" }
+        if self.is_tr() {
+            "Sonuçlara Dön →"
+        } else {
+            "Back to Results →"
+        }
     }
 
     pub fn btn_folders(self) -> &'static str {
-        if self.is_tr() { "Klasörler" } else { "Folders" }
+        if self.is_tr() {
+            "Klasörler"
+        } else {
+            "Folders"
+        }
     }
 
     pub fn root_folder_name(self) -> &'static str {
-        if self.is_tr() { "Tüm Klasörler" } else { "All Folders" }
+        if self.is_tr() {
+            "Tüm Klasörler"
+        } else {
+            "All Folders"
+        }
     }
 
     pub fn search_hint(self) -> &'static str {
@@ -177,59 +253,115 @@ impl Lang {
 
     pub fn hide_trimmed(self) -> &'static str {
         // Hides TRIM-zeroed and overwritten files: neither has usable content.
-        if self.is_tr() { "Bozukları Gizle" } else { "Hide Unusable" }
+        if self.is_tr() {
+            "Bozukları Gizle"
+        } else {
+            "Hide Unusable"
+        }
     }
 
     pub fn btn_select_visible(self) -> &'static str {
-        if self.is_tr() { "Görünenleri Seç" } else { "Select Shown" }
+        if self.is_tr() {
+            "Görünenleri Seç"
+        } else {
+            "Select Shown"
+        }
     }
 
     pub fn btn_clear_sel(self) -> &'static str {
-        if self.is_tr() { "Temizle" } else { "Clear" }
+        if self.is_tr() {
+            "Temizle"
+        } else {
+            "Clear"
+        }
     }
 
     pub fn folders_title(self) -> &'static str {
-        if self.is_tr() { "Klasör Ağacı" } else { "Folders" }
+        if self.is_tr() {
+            "Klasör Ağacı"
+        } else {
+            "Folders"
+        }
     }
 
     pub fn col_name(self) -> &'static str {
-        if self.is_tr() { "Dosya Adı" } else { "Name" }
+        if self.is_tr() {
+            "Dosya Adı"
+        } else {
+            "Name"
+        }
     }
 
     pub fn col_size(self) -> &'static str {
-        if self.is_tr() { "Boyut" } else { "Size" }
+        if self.is_tr() {
+            "Boyut"
+        } else {
+            "Size"
+        }
     }
 
     pub fn col_health(self) -> &'static str {
-        if self.is_tr() { "Durum" } else { "Health" }
+        if self.is_tr() {
+            "Durum"
+        } else {
+            "Health"
+        }
     }
 
     pub fn col_source(self) -> &'static str {
-        if self.is_tr() { "Kaynak" } else { "Source" }
+        if self.is_tr() {
+            "Kaynak"
+        } else {
+            "Source"
+        }
     }
 
     pub fn col_path(self) -> &'static str {
-        if self.is_tr() { "Klasör Yolu" } else { "Path" }
+        if self.is_tr() {
+            "Klasör Yolu"
+        } else {
+            "Path"
+        }
     }
 
     pub fn preview_title(self) -> &'static str {
-        if self.is_tr() { "Önizleme" } else { "Preview" }
+        if self.is_tr() {
+            "Önizleme"
+        } else {
+            "Preview"
+        }
     }
 
     pub fn dest_label(self) -> &'static str {
-        if self.is_tr() { "Hedef:" } else { "Save to:" }
+        if self.is_tr() {
+            "Hedef:"
+        } else {
+            "Save to:"
+        }
     }
 
     pub fn btn_browse(self) -> &'static str {
-        if self.is_tr() { "Klasör Seç" } else { "Browse..." }
+        if self.is_tr() {
+            "Klasör Seç"
+        } else {
+            "Browse..."
+        }
     }
 
     pub fn separate_trim_opt(self) -> &'static str {
-        if self.is_tr() { "Boş (TRIM) dosyaları ayır" } else { "Separate TRIM" }
+        if self.is_tr() {
+            "Boş (TRIM) dosyaları ayır"
+        } else {
+            "Separate TRIM"
+        }
     }
 
     pub fn btn_recover(self) -> &'static str {
-        if self.is_tr() { "Kurtar" } else { "Recover" }
+        if self.is_tr() {
+            "Kurtar"
+        } else {
+            "Recover"
+        }
     }
 
     pub fn same_drive_warning(self) -> &'static str {
@@ -257,7 +389,11 @@ impl Lang {
     }
 
     pub fn btn_open_dest(self) -> &'static str {
-        if self.is_tr() { "Klasörü Aç" } else { "Open Folder" }
+        if self.is_tr() {
+            "Klasörü Aç"
+        } else {
+            "Open Folder"
+        }
     }
 
     pub fn empty_title(self) -> &'static str {
@@ -277,7 +413,11 @@ impl Lang {
     }
 
     pub fn starting_stage(self) -> &'static str {
-        if self.is_tr() { "Tarama başlatılıyor..." } else { "Starting scan..." }
+        if self.is_tr() {
+            "Tarama başlatılıyor..."
+        } else {
+            "Starting scan..."
+        }
     }
 
     pub fn err_open_reader(self) -> &'static str {

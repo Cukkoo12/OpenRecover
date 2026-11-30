@@ -40,7 +40,10 @@ fn whole_image(path: &Path) -> DeviceInfo {
     let size = std::fs::metadata(path)
         .map(|m| m.len())
         .unwrap_or_else(|e| fail(&format!("Cannot open {}: {}", path.display(), e), 1));
-    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
     DeviceInfo {
         id: format!("img:{}", path.display()),
         display_name: format!("{} ({})", name, format_bytes(size)),
@@ -112,7 +115,11 @@ fn find_partitions_cmd(src: &str) {
             p.offset,
             p.fs_kind,
             format_bytes(p.size),
-            if p.from_backup { "from backup boot sector" } else { "" }
+            if p.from_backup {
+                "from backup boot sector"
+            } else {
+                ""
+            }
         );
     }
     println!("Scan one with: openrecover-cli scan {} --at <offset>", src);
@@ -124,7 +131,10 @@ fn image_cmd(src: &str, out: &str) {
     let out_dir = out.parent().map(PathBuf::from).unwrap_or_default();
     if is_same_volume(&source, &out_dir) {
         fail(
-            &format!("Refusing to write the image onto the source disk: {}", out.display()),
+            &format!(
+                "Refusing to write the image onto the source disk: {}",
+                out.display()
+            ),
             3,
         );
     }
@@ -243,7 +253,10 @@ fn scan_cmd(args: &[String]) {
     }
     if let Some(path) = &save_to {
         match save_session(path, &device, elapsed_secs, &warnings, &entries) {
-            Ok(()) => println!("Scan saved: {} (open it in the GUI with \"Open Scan\")", path.display()),
+            Ok(()) => println!(
+                "Scan saved: {} (open it in the GUI with \"Open Scan\")",
+                path.display()
+            ),
             Err(e) => eprintln!("Could not save the scan: {}", e),
         }
     }
@@ -280,7 +293,10 @@ fn scan_cmd(args: &[String]) {
 
     if is_same_volume(&device, &dest) {
         fail(
-            &format!("Refusing to recover onto the scanned disk: {}", dest.display()),
+            &format!(
+                "Refusing to recover onto the scanned disk: {}",
+                dest.display()
+            ),
             3,
         );
     }

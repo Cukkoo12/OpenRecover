@@ -287,10 +287,18 @@ fn parse_compact_record(buf: &[u8]) -> Option<(u64, CompactRecord)> {
                         let rank = if ns == FILE_NAME_DOS { 2 } else { ns };
                         let replace = match &best_name {
                             None => true,
-                            Some((cur_rank, _, _, _)) => rank < *cur_rank && *cur_rank == 2 || (*cur_rank == 2 && ns != FILE_NAME_DOS),
+                            Some((cur_rank, _, _, _)) => {
+                                rank < *cur_rank && *cur_rank == 2
+                                    || (*cur_rank == 2 && ns != FILE_NAME_DOS)
+                            }
                         };
                         if replace {
-                            best_name = Some((if ns == FILE_NAME_DOS { 2 } else { 0 }, fname, parent_seg, parent_seq));
+                            best_name = Some((
+                                if ns == FILE_NAME_DOS { 2 } else { 0 },
+                                fname,
+                                parent_seg,
+                                parent_seq,
+                            ));
                         }
                     }
                 }
@@ -372,12 +380,19 @@ fn parse_unnamed_data_spec(
                 if mp_off < rec_len {
                     let runs = parse_dataruns(&buf[off + mp_off..off + rec_len]);
                     let valid = runs.iter().all(|&(lcn_opt, cnt)| {
-                        cnt > 0 && lcn_opt.is_none_or(|lcn| lcn.saturating_add(cnt) <= total_clusters)
+                        cnt > 0
+                            && lcn_opt.is_none_or(|lcn| lcn.saturating_add(cnt) <= total_clusters)
                     });
                     if valid {
                         let compressed = (attr_flags & ATTR_FLAG_COMPRESSED) != 0 && comp_unit > 0;
                         let cu_clusters = if compressed { 1u64 << comp_unit } else { 0 };
-                        non_res_segments.push((lowest_vcn, runs, data_size, compressed, cu_clusters));
+                        non_res_segments.push((
+                            lowest_vcn,
+                            runs,
+                            data_size,
+                            compressed,
+                            cu_clusters,
+                        ));
                     }
                 }
             }
@@ -627,8 +642,9 @@ pub fn scan_ntfs(
         ));
     }
 
-    let mft_spec = parse_unnamed_data_spec(&mft0, info.total_clusters, None)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Cannot locate $MFT $DATA runs"))?;
+    let mft_spec = parse_unnamed_data_spec(&mft0, info.total_clusters, None).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "Cannot locate $MFT $DATA runs")
+    })?;
     let mut mft_runs = mft_spec.runs;
     let mft_size = mft_spec.size;
 
@@ -670,12 +686,15 @@ pub fn scan_ntfs(
     }
     for s in extra_mft_segs {
         let byte_off = s * info.record_size as u64;
-        if let Ok(mut ext_buf) =
-            read_runs_bytes(dev.as_ref(), &mft_runs, info.cluster_size, byte_off, info.record_size)
-        {
+        if let Ok(mut ext_buf) = read_runs_bytes(
+            dev.as_ref(),
+            &mft_runs,
+            info.cluster_size,
+            byte_off,
+            info.record_size,
+        ) {
             if apply_usa_fixup(&mut ext_buf, info.sector_size as usize) {
-                if let Some(ext_spec) =
-                    parse_unnamed_data_spec(&ext_buf, info.total_clusters, None)
+                if let Some(ext_spec) = parse_unnamed_data_spec(&ext_buf, info.total_clusters, None)
                 {
                     mft_runs.extend(ext_spec.runs);
                 }
@@ -684,7 +703,8 @@ pub fn scan_ntfs(
     }
 
     let total_segments = mft_size / info.record_size as u64;
-    let mut records: HashMap<u64, CompactRecord> = HashMap::with_capacity((total_segments as usize).min(2_000_000));
+    let mut records: HashMap<u64, CompactRecord> =
+        HashMap::with_capacity((total_segments as usize).min(2_000_000));
     let mut candidate_segs: Vec<u64> = Vec::new();
 
     // Sequential 2 MB buffered MFT pass
@@ -698,7 +718,13 @@ pub fn scan_ntfs(
         }
         let byte_off = seg * info.record_size as u64;
         let to_read = batch_bytes.min((mft_size - byte_off) as usize);
-        let chunk = read_runs_bytes(dev.as_ref(), &mft_runs, info.cluster_size, byte_off, to_read)?;
+        let chunk = read_runs_bytes(
+            dev.as_ref(),
+            &mft_runs,
+            info.cluster_size,
+            byte_off,
+            to_read,
+        )?;
         if chunk.is_empty() {
             break;
         }
@@ -742,8 +768,14 @@ pub fn scan_ntfs(
 
     let read_mft_seg = |s: u64| -> Option<Vec<u8>> {
         let off = s * info.record_size as u64;
-        let mut buf =
-            read_runs_bytes(dev.as_ref(), &mft_runs, info.cluster_size, off, info.record_size).ok()?;
+        let mut buf = read_runs_bytes(
+            dev.as_ref(),
+            &mft_runs,
+            info.cluster_size,
+            off,
+            info.record_size,
+        )
+        .ok()?;
         if apply_usa_fixup(&mut buf, info.sector_size as usize) {
             Some(buf)
         } else {
@@ -752,7 +784,9 @@ pub fn scan_ntfs(
     };
 
     let mut entries = Vec::with_capacity(candidate_segs.len());
-    let max_sane_size = dev.total_size().max(info.total_clusters * info.cluster_size);
+    let max_sane_size = dev
+        .total_size()
+        .max(info.total_clusters * info.cluster_size);
     let total_cands = candidate_segs.len().max(1);
 
     for (idx, &s_id) in candidate_segs.iter().enumerate() {
@@ -1008,7 +1042,8 @@ mod tests {
         assert_eq!(entries[0].rel_path, "Telegram/notes.txt");
         assert_eq!(entries[0].health, FileHealth::Intact);
         assert_eq!(entries[0].size, payload.len() as u64);
-        let recovered = crate::core::recover::read_entry_bytes(dev.as_ref(), &entries[0], 1024).unwrap();
+        let recovered =
+            crate::core::recover::read_entry_bytes(dev.as_ref(), &entries[0], 1024).unwrap();
         assert_eq!(recovered, payload);
     }
 
@@ -1031,8 +1066,16 @@ mod tests {
         let put = |img: &mut Vec<u8>, n: usize, rec: Vec<u8>| {
             img[mft_base + n * 1024..mft_base + (n + 1) * 1024].copy_from_slice(&rec);
         };
-        put(&mut img, 0, make_mft_record(1, FLAG_IN_USE, &make_nonres_data(&[0x11, 3, 2], 12 * 1024)));
-        put(&mut img, 5, make_mft_record(5, FLAG_IN_USE | FLAG_IS_DIR, &make_fn_attr(".", 5, 5)));
+        put(
+            &mut img,
+            0,
+            make_mft_record(1, FLAG_IN_USE, &make_nonres_data(&[0x11, 3, 2], 12 * 1024)),
+        );
+        put(
+            &mut img,
+            5,
+            make_mft_record(5, FLAG_IN_USE | FLAG_IS_DIR, &make_fn_attr(".", 5, 5)),
+        );
 
         // Clusters 0-4 hold boot + MFT; optionally cluster 10 too.
         let mut bitmap = [0u8; 8];
@@ -1063,8 +1106,13 @@ mod tests {
     fn test_bitmap_marks_reused_clusters_as_overwritten() {
         for (in_use, expected) in [(false, FileHealth::Intact), (true, FileHealth::Overwritten)] {
             let dev: Arc<dyn BlockDevice> = Arc::new(MemDevice(ntfs_with_bitmap(in_use)));
-            let (entries, warnings) = scan_ntfs(&dev, &AtomicBool::new(false), &mut |_| {}).unwrap();
-            assert!(warnings.iter().all(|w| !w.contains("$Bitmap")), "{:?}", warnings);
+            let (entries, warnings) =
+                scan_ntfs(&dev, &AtomicBool::new(false), &mut |_| {}).unwrap();
+            assert!(
+                warnings.iter().all(|w| !w.contains("$Bitmap")),
+                "{:?}",
+                warnings
+            );
             assert_eq!(entries.len(), 1);
             assert_eq!(entries[0].rel_path, "photo.jpg");
             assert_eq!(entries[0].health, expected, "cluster 10 in use: {}", in_use);

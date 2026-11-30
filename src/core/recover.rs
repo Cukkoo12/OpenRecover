@@ -125,43 +125,44 @@ fn stream_extents(
         let mut cur_cu_rem = cu_clusters;
         let mut written = 0usize;
 
-        let mut flush_cu = |cu_runs: &[(Option<u64>, u64)], written_so_far: &mut usize| -> io::Result<bool> {
-            let need = (want_total - *written_so_far).min(compression_unit_bytes as usize);
-            let all_sparse = cu_runs.iter().all(|(o, _)| o.is_none());
-            let has_sparse = cu_runs.iter().any(|(o, _)| o.is_none());
-            if all_sparse {
-                sink(&vec![0u8; need])?;
-                *written_so_far += need;
-            } else if has_sparse {
-                let mut raw = Vec::new();
-                for &(off_opt, cnt) in cu_runs {
-                    if let Some(unit_idx) = off_opt {
-                        let byte_len = (cnt * unit_bytes) as usize;
-                        let part = dev.read_at(unit_idx * unit_bytes, byte_len)?;
-                        raw.extend_from_slice(&part);
+        let mut flush_cu =
+            |cu_runs: &[(Option<u64>, u64)], written_so_far: &mut usize| -> io::Result<bool> {
+                let need = (want_total - *written_so_far).min(compression_unit_bytes as usize);
+                let all_sparse = cu_runs.iter().all(|(o, _)| o.is_none());
+                let has_sparse = cu_runs.iter().any(|(o, _)| o.is_none());
+                if all_sparse {
+                    sink(&vec![0u8; need])?;
+                    *written_so_far += need;
+                } else if has_sparse {
+                    let mut raw = Vec::new();
+                    for &(off_opt, cnt) in cu_runs {
+                        if let Some(unit_idx) = off_opt {
+                            let byte_len = (cnt * unit_bytes) as usize;
+                            let part = dev.read_at(unit_idx * unit_bytes, byte_len)?;
+                            raw.extend_from_slice(&part);
+                        }
+                    }
+                    let decompressed = lznt1_decompress(&raw, compression_unit_bytes as usize)
+                        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "LZNT1 error"))?;
+                    let take = need.min(decompressed.len());
+                    sink(&decompressed[..take])?;
+                    *written_so_far += take;
+                } else {
+                    for &(off_opt, cnt) in cu_runs {
+                        if *written_so_far >= want_total {
+                            break;
+                        }
+                        if let Some(unit_idx) = off_opt {
+                            let avail = (cnt * unit_bytes) as usize;
+                            let take = avail.min(want_total - *written_so_far);
+                            let part = dev.read_at(unit_idx * unit_bytes, take)?;
+                            sink(&part)?;
+                            *written_so_far += part.len();
+                        }
                     }
                 }
-                let decompressed = lznt1_decompress(&raw, compression_unit_bytes as usize)
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "LZNT1 error"))?;
-                let take = need.min(decompressed.len());
-                sink(&decompressed[..take])?;
-                *written_so_far += take;
-            } else {
-                for &(off_opt, cnt) in cu_runs {
-                    if *written_so_far >= want_total {
-                        break;
-                    }
-                    if let Some(unit_idx) = off_opt {
-                        let avail = (cnt * unit_bytes) as usize;
-                        let take = avail.min(want_total - *written_so_far);
-                        let part = dev.read_at(unit_idx * unit_bytes, take)?;
-                        sink(&part)?;
-                        *written_so_far += part.len();
-                    }
-                }
-            }
-            Ok(*written_so_far < want_total)
-        };
+                Ok(*written_so_far < want_total)
+            };
 
         for &(off_opt, mut cnt) in runs {
             while cnt > 0 && written < want_total {
@@ -323,7 +324,9 @@ fn utc_stamp() -> String {
 /// Turkish characters) and returns its path.
 fn write_report(dest_dir: &Path, rows: &[ReportRow]) -> io::Result<PathBuf> {
     let path = dest_dir.join(format!("OpenRecover_Report_{}.csv", utc_stamp()));
-    let mut out = String::from("\u{FEFF}status,expected_bytes,written_bytes,source,original_path,saved_to,error\r\n");
+    let mut out = String::from(
+        "\u{FEFF}status,expected_bytes,written_bytes,source,original_path,saved_to,error\r\n",
+    );
     for r in rows {
         out.push_str(&format!(
             "{},{},{},{},{},{},{}\r\n",
@@ -488,15 +491,14 @@ pub fn recover_entries(
                         summary.recovered_partial += 1;
                         summary.bytes_written += wrote_bytes;
                         row.status = "partial";
-                        row.error = format!("{} unreadable sector(s) filled with zeros", bad_in_file);
+                        row.error =
+                            format!("{} unreadable sector(s) filled with zeros", bad_in_file);
                     } else if wrote_bytes < entry.size {
                         summary.recovered_partial += 1;
                         summary.bytes_written += wrote_bytes;
                         row.status = "partial";
-                        row.error = format!(
-                            "device returned {} of {} bytes",
-                            wrote_bytes, entry.size
-                        );
+                        row.error =
+                            format!("device returned {} of {} bytes", wrote_bytes, entry.size);
                     } else {
                         summary.recovered_intact += 1;
                         summary.bytes_written += wrote_bytes;
@@ -594,13 +596,26 @@ mod tests {
 
     fn run(dev: MemDev, entries: &[RecoveredEntry], dest: &Path) -> RecoverSummary {
         let dev: Arc<dyn BlockDevice> = Arc::new(dev);
-        recover_entries(&dev, entries, dest, true, &AtomicBool::new(false), &mut |_| {})
+        recover_entries(
+            &dev,
+            entries,
+            dest,
+            true,
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
     }
 
     fn report_lines(sum: &RecoverSummary) -> Vec<String> {
         let text = fs::read_to_string(sum.report_path.as_ref().expect("report written")).unwrap();
-        assert!(text.starts_with('\u{FEFF}'), "report must start with a UTF-8 BOM");
-        text.trim_start_matches('\u{FEFF}').lines().map(str::to_string).collect()
+        assert!(
+            text.starts_with('\u{FEFF}'),
+            "report must start with a UTF-8 BOM"
+        );
+        text.trim_start_matches('\u{FEFF}')
+            .lines()
+            .map(str::to_string)
+            .collect()
     }
 
     #[test]
@@ -609,8 +624,14 @@ mod tests {
         let dest = temp_dir("partial");
         // The device can only deliver the first 3000 bytes of a 4096-byte file.
         let sum = run(
-            MemDev { data, readable: 3000 },
-            &[entry(1, "docs/a.bin", 0, 4096), entry(2, "docs/b.bin", 0, 1024)],
+            MemDev {
+                data,
+                readable: 3000,
+            },
+            &[
+                entry(1, "docs/a.bin", 0, 4096),
+                entry(2, "docs/b.bin", 0, 1024),
+            ],
             &dest,
         );
 
@@ -630,8 +651,22 @@ mod tests {
         data[2048..2052].copy_from_slice(b"TWO!");
         let dest = temp_dir("overwrite");
 
-        let first = run(MemDev { data: data.clone(), readable: usize::MAX }, &[entry(7, "x/photo.jpg", 0, 4)], &dest);
-        let second = run(MemDev { data, readable: usize::MAX }, &[entry(7, "x/photo.jpg", 2048, 4)], &dest);
+        let first = run(
+            MemDev {
+                data: data.clone(),
+                readable: usize::MAX,
+            },
+            &[entry(7, "x/photo.jpg", 0, 4)],
+            &dest,
+        );
+        let second = run(
+            MemDev {
+                data,
+                readable: usize::MAX,
+            },
+            &[entry(7, "x/photo.jpg", 2048, 4)],
+            &dest,
+        );
 
         assert_eq!(first.recovered_intact, 1);
         assert_eq!(second.recovered_intact, 1);
@@ -696,11 +731,24 @@ mod tests {
         let dest = temp_dir("mtime");
         let mut e = entry(1, "old.txt", 0, 4);
         e.modified_unix = 1_600_000_000;
-        let sum = run(MemDev { data: b"data".to_vec(), readable: usize::MAX }, &[e], &dest);
+        let sum = run(
+            MemDev {
+                data: b"data".to_vec(),
+                readable: usize::MAX,
+            },
+            &[e],
+            &dest,
+        );
         assert_eq!(sum.recovered_intact, 1);
 
-        let modified = fs::metadata(dest.join("old.txt")).unwrap().modified().unwrap();
-        let secs = modified.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let modified = fs::metadata(dest.join("old.txt"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        let secs = modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
         assert_eq!(secs, 1_600_000_000);
         fs::remove_dir_all(&dest).unwrap();
     }

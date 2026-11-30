@@ -85,7 +85,10 @@ fn bad_sector_log_path(image: &Path) -> PathBuf {
 
 fn write_bad_sector_log(path: &Path, blocks: &[(u64, u64, u64)]) -> io::Result<()> {
     let mut f = File::create(path)?;
-    writeln!(f, "# Areas with unreadable sectors (filled with zeros in the image)")?;
+    writeln!(
+        f,
+        "# Areas with unreadable sectors (filled with zeros in the image)"
+    )?;
     writeln!(f, "# start_byte\tend_byte\tunreadable_sectors")?;
     for (start, end, n) in blocks {
         writeln!(f, "{}\t{}\t{}", start, end, n)?;
@@ -120,12 +123,18 @@ mod tests {
     }
 
     fn temp_path(tag: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("openrecover_img_{}_{}.img", tag, std::process::id()))
+        std::env::temp_dir().join(format!(
+            "openrecover_img_{}_{}.img",
+            tag,
+            std::process::id()
+        ))
     }
 
     #[test]
     fn image_is_byte_identical_and_bad_sectors_are_logged() {
-        let data: Vec<u8> = (0..6 * 1024 * 1024u32).map(|i| (i % 253) as u8 + 1).collect();
+        let data: Vec<u8> = (0..6 * 1024 * 1024u32)
+            .map(|i| (i % 253) as u8 + 1)
+            .collect();
         let bad = 5 * 1024 * 1024..5 * 1024 * 1024 + 1024; // two sectors in block 2
         let dev = ResilientDevice::new(Arc::new(BadAreaDev {
             data: data.clone(),
@@ -135,7 +144,10 @@ mod tests {
         let _ = std::fs::remove_file(&out);
 
         let mut calls = 0;
-        let sum = create_image(&dev, &out, &AtomicBool::new(false), &mut |_, _, _| calls += 1).unwrap();
+        let sum = create_image(&dev, &out, &AtomicBool::new(false), &mut |_, _, _| {
+            calls += 1
+        })
+        .unwrap();
         assert_eq!(calls, 2);
         assert_eq!(sum.bytes_written, data.len() as u64);
         assert_eq!(sum.unreadable_sectors, 2);
@@ -154,7 +166,10 @@ mod tests {
     fn existing_file_is_never_overwritten() {
         let out = temp_path("exists");
         std::fs::write(&out, b"keep me").unwrap();
-        let dev = BadAreaDev { data: vec![1; 4096], bad: 0..0 };
+        let dev = BadAreaDev {
+            data: vec![1; 4096],
+            bad: 0..0,
+        };
         let err = create_image(&dev, &out, &AtomicBool::new(false), &mut |_, _, _| {}).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read(&out).unwrap(), b"keep me");

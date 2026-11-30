@@ -9,14 +9,14 @@ use crate::core::device::{
     enumerate_devices, inspect_image_file, is_elevated, is_same_volume, open_device_reader,
     relaunch_as_admin, BlockDevice,
 };
-use crate::core::recover::{read_entry_bytes, recover_entries};
-use crate::core::types::{
-    format_bytes, format_date, local_utc_offset_secs, BusKind, DeviceInfo, FileCategory, FileHealth, RecoverEvent, RecoverSummary,
-    RecoveredEntry, ScanEvent, ScanMode,
-};
 use crate::core::imaging::{create_image, ImageSummary};
-use crate::core::session::{load_session, save_session};
 use crate::core::lost_partitions::{as_devices, find_lost_partitions, FoundPartition};
+use crate::core::recover::{read_entry_bytes, recover_entries};
+use crate::core::session::{load_session, save_session};
+use crate::core::types::{
+    format_bytes, format_date, local_utc_offset_secs, BusKind, DeviceInfo, FileCategory,
+    FileHealth, RecoverEvent, RecoverSummary, RecoveredEntry, ScanEvent, ScanMode,
+};
 use crate::core::{run_scan, FolderNode};
 use crate::i18n::Lang;
 
@@ -316,7 +316,10 @@ impl OpenRecoverApp {
             .collect();
         self.devices = enumerate_devices();
         self.devices.extend(images);
-        if self.selected_device_idx.is_none_or(|i| i >= self.devices.len()) {
+        if self
+            .selected_device_idx
+            .is_none_or(|i| i >= self.devices.len())
+        {
             self.selected_device_idx = (!self.devices.is_empty()).then_some(0);
         }
     }
@@ -485,7 +488,8 @@ impl OpenRecoverApp {
         let tr = self.lang.is_tr();
         let default_name = format!(
             "{}.img",
-            crate::core::recover::sanitize_component(&short_device_title(&device)).replace(' ', "_")
+            crate::core::recover::sanitize_component(&short_device_title(&device))
+                .replace(' ', "_")
         );
         let Some(out) = rfd::FileDialog::new()
             .add_filter("Disk image", &["img"])
@@ -501,9 +505,15 @@ impl OpenRecoverApp {
         }
         if out.exists() {
             self.scan_error = Some(if tr {
-                format!("{} zaten var; üzerine yazılmaz. Başka bir ad seçin.", out.display())
+                format!(
+                    "{} zaten var; üzerine yazılmaz. Başka bir ad seçin.",
+                    out.display()
+                )
             } else {
-                format!("{} already exists and will not be overwritten. Pick another name.", out.display())
+                format!(
+                    "{} already exists and will not be overwritten. Pick another name.",
+                    out.display()
+                )
             });
             return;
         }
@@ -568,8 +578,16 @@ impl OpenRecoverApp {
                         }
                     }
                     let bad_note = match (&sum.bad_sector_log, tr) {
-                        (Some(log), true) => format!(" Okunamayan {} sektör sıfırla dolduruldu (liste: {}).", sum.unreadable_sectors, log.display()),
-                        (Some(log), false) => format!(" {} unreadable sector(s) were zero-filled (list: {}).", sum.unreadable_sectors, log.display()),
+                        (Some(log), true) => format!(
+                            " Okunamayan {} sektör sıfırla dolduruldu (liste: {}).",
+                            sum.unreadable_sectors,
+                            log.display()
+                        ),
+                        (Some(log), false) => format!(
+                            " {} unreadable sector(s) were zero-filled (list: {}).",
+                            sum.unreadable_sectors,
+                            log.display()
+                        ),
                         (None, _) => String::new(),
                     };
                     self.home_notice = Some(match (sum.cancelled, tr) {
@@ -851,13 +869,20 @@ impl OpenRecoverApp {
 
     fn apply_filters(&mut self) {
         self.filters_dirty = false;
-        let q = self.search_query.trim().to_ascii_lowercase().replace('\\', "/");
+        let q = self
+            .search_query
+            .trim()
+            .to_ascii_lowercase()
+            .replace('\\', "/");
         let folder = self.active_folder_filter.as_deref();
 
         self.filtered_indices.clear();
         for (i, e) in self.entries.iter().enumerate() {
             if self.hide_trimmed
-                && matches!(e.health, FileHealth::LikelyTrimmedZero | FileHealth::Overwritten)
+                && matches!(
+                    e.health,
+                    FileHealth::LikelyTrimmedZero | FileHealth::Overwritten
+                )
             {
                 continue;
             }
@@ -906,7 +931,11 @@ impl OpenRecoverApp {
                     SortKey::Source => x.source_desc.cmp(&y.source_desc),
                     SortKey::Path => x.rel_path_lower.cmp(&y.rel_path_lower),
                 };
-                if desc { ord.reverse() } else { ord }
+                if desc {
+                    ord.reverse()
+                } else {
+                    ord
+                }
             });
         }
     }
@@ -1153,7 +1182,11 @@ impl eframe::App for OpenRecoverApp {
 
         // 4. MAIN CANVAS: HOME / SCANNING / RESULTS (fades + rises in on every view switch)
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(BG_CANVAS).inner_margin(egui::Margin::symmetric(18, 14)))
+            .frame(
+                egui::Frame::NONE
+                    .fill(BG_CANVAS)
+                    .inner_margin(egui::Margin::symmetric(18, 14)),
+            )
             .show(ui, |ui| {
                 let enter = time_progress(ctx, self.view_changed_at, ANIM_VIEW);
                 if enter < 1.0 {
@@ -1196,7 +1229,8 @@ impl OpenRecoverApp {
                         if subtle_button(ui, self.lang.btn_back_sources()).clicked() {
                             self.show_home = true;
                         }
-                        if let Some(dev) = self.selected_device_idx.and_then(|i| self.devices.get(i))
+                        if let Some(dev) =
+                            self.selected_device_idx.and_then(|i| self.devices.get(i))
                         {
                             ui.add_space(6.0);
                             pill_badge(
@@ -1252,7 +1286,10 @@ impl OpenRecoverApp {
                                         .color(AMBER),
                                 )
                                 .fill(AMBER_SOFT)
-                                .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(245, 158, 11, 100)))
+                                .stroke(Stroke::new(
+                                    1.0,
+                                    Color32::from_rgba_unmultiplied(245, 158, 11, 100),
+                                ))
                                 .corner_radius(8.0),
                             )
                             .clicked()
@@ -1268,14 +1305,19 @@ impl OpenRecoverApp {
                         }
 
                         if !self.scanning {
-                            let open_scan = if self.lang.is_tr() { "Tarama Aç" } else { "Open Scan" };
+                            let open_scan = if self.lang.is_tr() {
+                                "Tarama Aç"
+                            } else {
+                                "Open Scan"
+                            };
                             if subtle_button(ui, open_scan).clicked() {
                                 self.open_scan_dialog();
                             }
                             if subtle_button(ui, self.lang.btn_open_img()).clicked() {
                                 self.open_image_dialog();
                             }
-                            if self.show_home && subtle_button(ui, self.lang.btn_refresh()).clicked()
+                            if self.show_home
+                                && subtle_button(ui, self.lang.btn_refresh()).clicked()
                             {
                                 self.refresh_devices();
                             }
@@ -1317,242 +1359,264 @@ impl OpenRecoverApp {
 
     fn render_home_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         self.card_slot = 0;
-        egui::ScrollArea::vertical().id_salt("home_scroll").show(ui, |ui| {
-            let max_w = 860.0f32.min(ui.available_width() - 16.0).max(320.0);
-            ui.vertical_centered(|ui| {
-                ui.allocate_ui(Vec2::new(max_w, 0.0), |ui| {
-                    ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                        ui.add_space(12.0);
-
-                        // Centered hero title & calm subtitle
-                        ui.vertical_centered(|ui| {
-                            ui.label(
-                                RichText::new(self.lang.home_title())
-                                    .size(23.0)
-                                    .strong()
-                                    .color(TEXT_PRI),
-                            );
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new(self.lang.home_subtitle())
-                                    .size(13.0)
-                                    .color(TEXT_SEC),
-                            );
-                        });
-
-                        if !self.is_admin {
-                            ui.add_space(14.0);
-                            let banner_outer = max_w;
-                            egui::Frame::NONE
-                                .fill(AMBER_SOFT)
-                                .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(245, 158, 11, 90)))
-                                .corner_radius(10.0)
-                                .inner_margin(egui::Margin::symmetric(14, 9))
-                                .show(ui, |ui| {
-                                    ui.set_width((banner_outer - 28.0).max(120.0));
-                                    let hint_text = if self.elevate_failed {
-                                        self.lang.admin_elevate_hint()
-                                    } else {
-                                        self.lang.admin_hint()
-                                    };
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.label(
-                                            RichText::new(hint_text)
-                                                .size(12.0)
-                                                .color(AMBER),
-                                        );
-                                    });
-                                });
-                        }
-
-                        ui.add_space(18.0);
-
-                        // Group 1: Removable / USB / SD / Images
-                        let removable_indices: Vec<usize> = self
-                            .devices
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, d)| d.is_removable && !d.is_physical_partition)
-                            .map(|(i, _)| i)
-                            .collect();
-                        if !removable_indices.is_empty() {
-                            section_header(ui, self.lang.sec_removable());
-                            self.render_device_grid(ui, &removable_indices);
+        egui::ScrollArea::vertical()
+            .id_salt("home_scroll")
+            .show(ui, |ui| {
+                let max_w = 860.0f32.min(ui.available_width() - 16.0).max(320.0);
+                ui.vertical_centered(|ui| {
+                    ui.allocate_ui(Vec2::new(max_w, 0.0), |ui| {
+                        ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
                             ui.add_space(12.0);
-                        }
 
-                        // Group 2: Internal Fixed Drives
-                        let fixed_indices: Vec<usize> = self
-                            .devices
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, d)| !d.is_removable && !d.is_physical_partition)
-                            .map(|(i, _)| i)
-                            .collect();
-                        section_header_with_right(ui, self.lang.sec_fixed(), |ui| {
-                            ui.checkbox(
-                                &mut self.show_physical_disks,
-                                RichText::new(self.lang.sec_physical()).size(12.0).color(TEXT_SEC),
-                            );
-                        });
-                        self.render_device_grid_with_image_card(ui, &fixed_indices, max_w);
+                            // Centered hero title & calm subtitle
+                            ui.vertical_centered(|ui| {
+                                ui.label(
+                                    RichText::new(self.lang.home_title())
+                                        .size(23.0)
+                                        .strong()
+                                        .color(TEXT_PRI),
+                                );
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(self.lang.home_subtitle())
+                                        .size(13.0)
+                                        .color(TEXT_SEC),
+                                );
+                            });
 
-                        if self.show_physical_disks {
-                            let phys_indices: Vec<usize> = self
+                            if !self.is_admin {
+                                ui.add_space(14.0);
+                                let banner_outer = max_w;
+                                egui::Frame::NONE
+                                    .fill(AMBER_SOFT)
+                                    .stroke(Stroke::new(
+                                        1.0,
+                                        Color32::from_rgba_unmultiplied(245, 158, 11, 90),
+                                    ))
+                                    .corner_radius(10.0)
+                                    .inner_margin(egui::Margin::symmetric(14, 9))
+                                    .show(ui, |ui| {
+                                        ui.set_width((banner_outer - 28.0).max(120.0));
+                                        let hint_text = if self.elevate_failed {
+                                            self.lang.admin_elevate_hint()
+                                        } else {
+                                            self.lang.admin_hint()
+                                        };
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(
+                                                RichText::new(hint_text).size(12.0).color(AMBER),
+                                            );
+                                        });
+                                    });
+                            }
+
+                            ui.add_space(18.0);
+
+                            // Group 1: Removable / USB / SD / Images
+                            let removable_indices: Vec<usize> = self
                                 .devices
                                 .iter()
                                 .enumerate()
-                                .filter(|(_, d)| d.is_physical_partition)
+                                .filter(|(_, d)| d.is_removable && !d.is_physical_partition)
                                 .map(|(i, _)| i)
                                 .collect();
-                            if !phys_indices.is_empty() {
+                            if !removable_indices.is_empty() {
+                                section_header(ui, self.lang.sec_removable());
+                                self.render_device_grid(ui, &removable_indices);
                                 ui.add_space(12.0);
-                                section_header(
-                                    ui,
-                                    if self.lang.is_tr() {
-                                        "Ham Fiziksel Bölümler"
-                                    } else {
-                                        "Raw Physical Partitions"
-                                    },
-                                );
-                                self.render_device_grid(ui, &phys_indices);
                             }
-                        }
 
-                        ui.add_space(14.0);
-
-                        // Scan Mode + Primary Action Card
-                        egui::Frame::NONE
-                            .fill(BG_SURFACE)
-                            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                            .corner_radius(12.0)
-                            .inner_margin(egui::Margin::symmetric(16, 14))
-                            .show(ui, |ui| {
-                                ui.set_width((max_w - 32.0).max(200.0));
-                                ui.horizontal(|ui| {
-                                    ui.vertical(|ui| {
-                                        ui.label(
-                                            RichText::new(self.lang.sec_scan_mode())
-                                                .size(12.0)
-                                                .strong()
-                                                .color(TEXT_SEC),
-                                        );
-                                        ui.add_space(6.0);
-                                        egui::Frame::NONE
-                                            .fill(BG_SUBTLE)
-                                            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                                            .corner_radius(9.0)
-                                            .inner_margin(egui::Margin::same(3))
-                                            .show(ui, |ui| {
-                                                ui.horizontal(|ui| {
-                                                    ui.spacing_mut().item_spacing.x = 4.0;
-                                                    if pill_button(
-                                                        ui,
-                                                        self.scan_mode == ScanMode::QuickTree,
-                                                        self.lang.mode_quick(),
-                                                    )
-                                                    .clicked()
-                                                    {
-                                                        self.scan_mode = ScanMode::QuickTree;
-                                                    }
-                                                    if pill_button(
-                                                        ui,
-                                                        self.scan_mode == ScanMode::DeepCarve,
-                                                        self.lang.mode_carve(),
-                                                    )
-                                                    .clicked()
-                                                    {
-                                                        self.scan_mode = ScanMode::DeepCarve;
-                                                    }
-                                                    if pill_button(
-                                                        ui,
-                                                        self.scan_mode == ScanMode::Combined,
-                                                        self.lang.mode_combined(),
-                                                    )
-                                                    .clicked()
-                                                    {
-                                                        self.scan_mode = ScanMode::Combined;
-                                                    }
-                                                });
-                                            });
-                                        ui.add_space(6.0);
-                                        let hint = match self.scan_mode {
-                                            ScanMode::QuickTree => self.lang.mode_quick_hint(),
-                                            ScanMode::DeepCarve => self.lang.mode_carve_hint(),
-                                            ScanMode::Combined => self.lang.mode_combined_hint(),
-                                        };
-                                        ui.label(RichText::new(hint).size(11.5).color(TEXT_MUTED));
-                                    });
-
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        let can_start = self.selected_device_idx.is_some() && !self.recovering;
-                                        if primary_cta_button(
-                                            ui,
-                                            can_start,
-                                            self.lang.btn_start_scan(),
-                                            ACCENT,
-                                            Vec2::new(178.0, 42.0),
-                                        )
-                                        .clicked()
-                                        {
-                                            self.start_scan(ctx);
-                                        }
-                                        ui.add_space(6.0);
-                                        let search = ui.add_enabled_ui(can_start, |ui| {
-                                            subtle_button(ui, self.lang.btn_find_partitions())
-                                        });
-                                        if search
-                                            .inner
-                                            .on_hover_text(self.lang.find_partitions_hint())
-                                            .clicked()
-                                        {
-                                            self.start_partition_search(ctx);
-                                        }
-                                        let image = ui.add_enabled_ui(can_start, |ui| {
-                                            subtle_button(ui, self.lang.btn_create_image())
-                                        });
-                                        if image
-                                            .inner
-                                            .on_hover_text(self.lang.create_image_hint())
-                                            .clicked()
-                                        {
-                                            self.start_imaging(ctx);
-                                        }
-                                    });
-                                });
+                            // Group 2: Internal Fixed Drives
+                            let fixed_indices: Vec<usize> = self
+                                .devices
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, d)| !d.is_removable && !d.is_physical_partition)
+                                .map(|(i, _)| i)
+                                .collect();
+                            section_header_with_right(ui, self.lang.sec_fixed(), |ui| {
+                                ui.checkbox(
+                                    &mut self.show_physical_disks,
+                                    RichText::new(self.lang.sec_physical())
+                                        .size(12.0)
+                                        .color(TEXT_SEC),
+                                );
                             });
+                            self.render_device_grid_with_image_card(ui, &fixed_indices, max_w);
 
-                        if let Some(ref note) = self.home_notice {
-                            ui.add_space(10.0);
+                            if self.show_physical_disks {
+                                let phys_indices: Vec<usize> = self
+                                    .devices
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, d)| d.is_physical_partition)
+                                    .map(|(i, _)| i)
+                                    .collect();
+                                if !phys_indices.is_empty() {
+                                    ui.add_space(12.0);
+                                    section_header(
+                                        ui,
+                                        if self.lang.is_tr() {
+                                            "Ham Fiziksel Bölümler"
+                                        } else {
+                                            "Raw Physical Partitions"
+                                        },
+                                    );
+                                    self.render_device_grid(ui, &phys_indices);
+                                }
+                            }
+
+                            ui.add_space(14.0);
+
+                            // Scan Mode + Primary Action Card
                             egui::Frame::NONE
-                                .fill(EMERALD_SOFT)
-                                .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(16, 185, 129, 90)))
-                                .corner_radius(10.0)
-                                .inner_margin(egui::Margin::symmetric(14, 10))
+                                .fill(BG_SURFACE)
+                                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                                .corner_radius(12.0)
+                                .inner_margin(egui::Margin::symmetric(16, 14))
                                 .show(ui, |ui| {
-                                    ui.set_width((max_w - 28.0).max(120.0));
-                                    ui.colored_label(EMERALD, note);
-                                });
-                        }
+                                    ui.set_width((max_w - 32.0).max(200.0));
+                                    ui.horizontal(|ui| {
+                                        ui.vertical(|ui| {
+                                            ui.label(
+                                                RichText::new(self.lang.sec_scan_mode())
+                                                    .size(12.0)
+                                                    .strong()
+                                                    .color(TEXT_SEC),
+                                            );
+                                            ui.add_space(6.0);
+                                            egui::Frame::NONE
+                                                .fill(BG_SUBTLE)
+                                                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                                                .corner_radius(9.0)
+                                                .inner_margin(egui::Margin::same(3))
+                                                .show(ui, |ui| {
+                                                    ui.horizontal(|ui| {
+                                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                                        if pill_button(
+                                                            ui,
+                                                            self.scan_mode == ScanMode::QuickTree,
+                                                            self.lang.mode_quick(),
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            self.scan_mode = ScanMode::QuickTree;
+                                                        }
+                                                        if pill_button(
+                                                            ui,
+                                                            self.scan_mode == ScanMode::DeepCarve,
+                                                            self.lang.mode_carve(),
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            self.scan_mode = ScanMode::DeepCarve;
+                                                        }
+                                                        if pill_button(
+                                                            ui,
+                                                            self.scan_mode == ScanMode::Combined,
+                                                            self.lang.mode_combined(),
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            self.scan_mode = ScanMode::Combined;
+                                                        }
+                                                    });
+                                                });
+                                            ui.add_space(6.0);
+                                            let hint = match self.scan_mode {
+                                                ScanMode::QuickTree => self.lang.mode_quick_hint(),
+                                                ScanMode::DeepCarve => self.lang.mode_carve_hint(),
+                                                ScanMode::Combined => {
+                                                    self.lang.mode_combined_hint()
+                                                }
+                                            };
+                                            ui.label(
+                                                RichText::new(hint).size(11.5).color(TEXT_MUTED),
+                                            );
+                                        });
 
-                        if let Some(ref err) = self.scan_error {
-                            ui.add_space(10.0);
-                            egui::Frame::NONE
-                                .fill(RED_SOFT)
-                                .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(239, 68, 68, 90)))
-                                .corner_radius(10.0)
-                                .inner_margin(egui::Margin::symmetric(14, 10))
-                                .show(ui, |ui| {
-                                    ui.set_width((max_w - 28.0).max(120.0));
-                                    ui.colored_label(RED, err);
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                let can_start = self.selected_device_idx.is_some()
+                                                    && !self.recovering;
+                                                if primary_cta_button(
+                                                    ui,
+                                                    can_start,
+                                                    self.lang.btn_start_scan(),
+                                                    ACCENT,
+                                                    Vec2::new(178.0, 42.0),
+                                                )
+                                                .clicked()
+                                                {
+                                                    self.start_scan(ctx);
+                                                }
+                                                ui.add_space(6.0);
+                                                let search = ui.add_enabled_ui(can_start, |ui| {
+                                                    subtle_button(
+                                                        ui,
+                                                        self.lang.btn_find_partitions(),
+                                                    )
+                                                });
+                                                if search
+                                                    .inner
+                                                    .on_hover_text(self.lang.find_partitions_hint())
+                                                    .clicked()
+                                                {
+                                                    self.start_partition_search(ctx);
+                                                }
+                                                let image = ui.add_enabled_ui(can_start, |ui| {
+                                                    subtle_button(ui, self.lang.btn_create_image())
+                                                });
+                                                if image
+                                                    .inner
+                                                    .on_hover_text(self.lang.create_image_hint())
+                                                    .clicked()
+                                                {
+                                                    self.start_imaging(ctx);
+                                                }
+                                            },
+                                        );
+                                    });
                                 });
-                        }
 
-                        ui.add_space(18.0);
+                            if let Some(ref note) = self.home_notice {
+                                ui.add_space(10.0);
+                                egui::Frame::NONE
+                                    .fill(EMERALD_SOFT)
+                                    .stroke(Stroke::new(
+                                        1.0,
+                                        Color32::from_rgba_unmultiplied(16, 185, 129, 90),
+                                    ))
+                                    .corner_radius(10.0)
+                                    .inner_margin(egui::Margin::symmetric(14, 10))
+                                    .show(ui, |ui| {
+                                        ui.set_width((max_w - 28.0).max(120.0));
+                                        ui.colored_label(EMERALD, note);
+                                    });
+                            }
+
+                            if let Some(ref err) = self.scan_error {
+                                ui.add_space(10.0);
+                                egui::Frame::NONE
+                                    .fill(RED_SOFT)
+                                    .stroke(Stroke::new(
+                                        1.0,
+                                        Color32::from_rgba_unmultiplied(239, 68, 68, 90),
+                                    ))
+                                    .corner_radius(10.0)
+                                    .inner_margin(egui::Margin::symmetric(14, 10))
+                                    .show(ui, |ui| {
+                                        ui.set_width((max_w - 28.0).max(120.0));
+                                        ui.colored_label(RED, err);
+                                    });
+                            }
+
+                            ui.add_space(18.0);
+                        });
                     });
                 });
             });
-        });
     }
 
     fn render_device_grid(&mut self, ui: &mut egui::Ui, indices: &[usize]) {
@@ -1627,18 +1691,31 @@ impl OpenRecoverApp {
                                 ui,
                                 dev.bus_kind.label(lang.is_tr()),
                                 bus_color,
-                                Color32::from_rgba_unmultiplied(bus_color.r(), bus_color.g(), bus_color.b(), 24),
-                                Color32::from_rgba_unmultiplied(bus_color.r(), bus_color.g(), bus_color.b(), 70),
+                                Color32::from_rgba_unmultiplied(
+                                    bus_color.r(),
+                                    bus_color.g(),
+                                    bus_color.b(),
+                                    24,
+                                ),
+                                Color32::from_rgba_unmultiplied(
+                                    bus_color.r(),
+                                    bus_color.g(),
+                                    bus_color.b(),
+                                    70,
+                                ),
                             );
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                pill_badge(
-                                    ui,
-                                    dev.fs_kind.label(lang.is_tr()),
-                                    TEXT_SEC,
-                                    BG_SUBTLE,
-                                    BORDER_SUBTLE,
-                                );
-                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    pill_badge(
+                                        ui,
+                                        dev.fs_kind.label(lang.is_tr()),
+                                        TEXT_SEC,
+                                        BG_SUBTLE,
+                                        BORDER_SUBTLE,
+                                    );
+                                },
+                            );
                         });
 
                         ui.add_space(8.0);
@@ -1650,7 +1727,10 @@ impl OpenRecoverApp {
                         );
                         ui.add_space(6.0);
 
-                        if dev.total_bytes > 0 && dev.free_bytes > 0 && dev.total_bytes >= dev.free_bytes {
+                        if dev.total_bytes > 0
+                            && dev.free_bytes > 0
+                            && dev.total_bytes >= dev.free_bytes
+                        {
                             let used = dev.total_bytes - dev.free_bytes;
                             let frac = (used as f64 / dev.total_bytes as f64) as f32;
                             // Usage bar fills up as the card appears.
@@ -1658,7 +1738,10 @@ impl OpenRecoverApp {
                                 egui::ProgressBar::new(frac * appear)
                                     .desired_height(5.0)
                                     .corner_radius(3.0)
-                                    .fill(Color32::from_rgb(161, 161, 170).lerp_to_gamma(ACCENT, sel_t)),
+                                    .fill(
+                                        Color32::from_rgb(161, 161, 170)
+                                            .lerp_to_gamma(ACCENT, sel_t),
+                                    ),
                             );
                             ui.add_space(3.0);
                             ui.label(
@@ -1677,7 +1760,11 @@ impl OpenRecoverApp {
                                     .color(TEXT_MUTED),
                             );
                         } else {
-                            ui.label(RichText::new(&dev.raw_device_path).size(11.0).color(TEXT_MUTED));
+                            ui.label(
+                                RichText::new(&dev.raw_device_path)
+                                    .size(11.0)
+                                    .color(TEXT_MUTED),
+                            );
                         }
                     },
                 )
@@ -1759,17 +1846,20 @@ impl OpenRecoverApp {
                                     .strong()
                                     .color(ACCENT),
                             );
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.label(
-                                    RichText::new(if lang.is_tr() {
-                                        "Yönetici izni olmadan doğrudan açılır"
-                                    } else {
-                                        "Opens directly without Admin rights"
-                                    })
-                                    .size(11.5)
-                                    .color(TEXT_MUTED),
-                                );
-                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        RichText::new(if lang.is_tr() {
+                                            "Yönetici izni olmadan doğrudan açılır"
+                                        } else {
+                                            "Opens directly without Admin rights"
+                                        })
+                                        .size(11.5)
+                                        .color(TEXT_MUTED),
+                                    );
+                                },
+                            );
                         });
                     },
                 )
@@ -1796,7 +1886,13 @@ impl OpenRecoverApp {
 
                     if let Some(dev) = self.selected_device_idx.and_then(|i| self.devices.get(i)) {
                         ui.horizontal(|ui| {
-                            pill_badge(ui, &short_device_title(dev), ACCENT, ACCENT_SOFT, BORDER_SUBTLE);
+                            pill_badge(
+                                ui,
+                                &short_device_title(dev),
+                                ACCENT,
+                                ACCENT_SOFT,
+                                BORDER_SUBTLE,
+                            );
                             pill_badge(
                                 ui,
                                 dev.fs_kind.label(self.lang.is_tr()),
@@ -1854,10 +1950,18 @@ impl OpenRecoverApp {
                             &match (self.lang.is_tr(), self.busy_task) {
                                 (true, BusyTask::Scan) => format!("Bulunan: {} dosya", found_shown),
                                 (false, BusyTask::Scan) => format!("Found: {} files", found_shown),
-                                (true, BusyTask::PartitionSearch) => format!("Bulunan: {} bölüm", found_shown),
-                                (false, BusyTask::PartitionSearch) => format!("Found: {} partitions", found_shown),
-                                (true, BusyTask::Imaging) => format!("Okunamayan: {} sektör", found_shown),
-                                (false, BusyTask::Imaging) => format!("Unreadable: {} sectors", found_shown),
+                                (true, BusyTask::PartitionSearch) => {
+                                    format!("Bulunan: {} bölüm", found_shown)
+                                }
+                                (false, BusyTask::PartitionSearch) => {
+                                    format!("Found: {} partitions", found_shown)
+                                }
+                                (true, BusyTask::Imaging) => {
+                                    format!("Okunamayan: {} sektör", found_shown)
+                                }
+                                (false, BusyTask::Imaging) => {
+                                    format!("Unreadable: {} sectors", found_shown)
+                                }
                             },
                             EMERALD,
                             EMERALD_SOFT,
@@ -1880,7 +1984,10 @@ impl OpenRecoverApp {
                                     .color(RED),
                             )
                             .fill(RED_SOFT)
-                            .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(239, 68, 68, 90)))
+                            .stroke(Stroke::new(
+                                1.0,
+                                Color32::from_rgba_unmultiplied(239, 68, 68, 90),
+                            ))
                             .corner_radius(8.0)
                             .min_size(Vec2::new(120.0, 34.0)),
                         )
@@ -1972,7 +2079,11 @@ impl OpenRecoverApp {
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let save_label = if self.lang.is_tr() { "Taramayı Kaydet" } else { "Save Scan" };
+                let save_label = if self.lang.is_tr() {
+                    "Taramayı Kaydet"
+                } else {
+                    "Save Scan"
+                };
                 if subtle_button(ui, save_label).clicked() {
                     self.save_scan_dialog();
                 }
@@ -2012,8 +2123,12 @@ impl OpenRecoverApp {
                 FileCategory::CodeConfig,
                 FileCategory::Other,
             ] {
-                if pill_button(ui, self.category_filter == cat, cat.label(self.lang.is_tr()))
-                    .clicked()
+                if pill_button(
+                    ui,
+                    self.category_filter == cat,
+                    cat.label(self.lang.is_tr()),
+                )
+                .clicked()
                 {
                     self.category_filter = cat;
                     self.filters_dirty = true;
@@ -2091,10 +2206,12 @@ impl OpenRecoverApp {
                             ui.add_space(4.0);
                             ui.separator();
                             ui.add_space(4.0);
-                            egui::ScrollArea::both().id_salt("tree_scroll").show(ui, |ui| {
-                                let root_clone = self.folder_tree.clone();
-                                self.render_folder_node(ui, &root_clone);
-                            });
+                            egui::ScrollArea::both()
+                                .id_salt("tree_scroll")
+                                .show(ui, |ui| {
+                                    let root_clone = self.folder_tree.clone();
+                                    self.render_folder_node(ui, &root_clone);
+                                });
                         });
                     });
 
@@ -2123,7 +2240,11 @@ impl OpenRecoverApp {
                         let mut clicked_row: Option<usize> = None;
                         let mut toggled_selection = false;
                         let mut sort_clicked: Option<SortKey> = None;
-                        let date_label = if self.lang.is_tr() { "Değiştirilme" } else { "Modified" };
+                        let date_label = if self.lang.is_tr() {
+                            "Değiştirilme"
+                        } else {
+                            "Modified"
+                        };
                         let headers: [(SortKey, &str); 6] = [
                             (SortKey::Name, self.lang.col_name()),
                             (SortKey::Size, self.lang.col_size()),
@@ -2153,7 +2274,11 @@ impl OpenRecoverApp {
                                         // Click to sort, click again to flip the direction.
                                         let arrow = match self.sort {
                                             Some((k, desc)) if k == key => {
-                                                if desc { " ▼" } else { " ▲" }
+                                                if desc {
+                                                    " ▼"
+                                                } else {
+                                                    " ▲"
+                                                }
                                             }
                                             _ => "",
                                         };
@@ -2162,13 +2287,18 @@ impl OpenRecoverApp {
                                                 RichText::new(format!("{}{}", label, arrow))
                                                     .size(12.0)
                                                     .strong()
-                                                    .color(if arrow.is_empty() { TEXT_SEC } else { ACCENT }),
+                                                    .color(if arrow.is_empty() {
+                                                        TEXT_SEC
+                                                    } else {
+                                                        ACCENT
+                                                    }),
                                             )
                                             .selectable(false)
                                             .sense(egui::Sense::click()),
                                         );
                                         if resp.hovered() {
-                                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                            ui.ctx()
+                                                .set_cursor_icon(egui::CursorIcon::PointingHand);
                                         }
                                         if resp.clicked() {
                                             sort_clicked = Some(key);
@@ -2185,7 +2315,8 @@ impl OpenRecoverApp {
                                     row.set_selected(is_focused);
 
                                     row.col(|ui| {
-                                        let mut chk = self.selected.get(entry_idx).copied().unwrap_or(false);
+                                        let mut chk =
+                                            self.selected.get(entry_idx).copied().unwrap_or(false);
                                         if ui.checkbox(&mut chk, "").changed() {
                                             if let Some(slot) = self.selected.get_mut(entry_idx) {
                                                 *slot = chk;
@@ -2197,27 +2328,45 @@ impl OpenRecoverApp {
                                         ui.label(RichText::new(&e.name).size(12.5).color(TEXT_PRI));
                                     });
                                     row.col(|ui| {
-                                        ui.label(RichText::new(format_bytes(e.size)).size(12.0).color(TEXT_SEC));
+                                        ui.label(
+                                            RichText::new(format_bytes(e.size))
+                                                .size(12.0)
+                                                .color(TEXT_SEC),
+                                        );
                                     });
                                     row.col(|ui| {
                                         ui.label(
-                                            RichText::new(format_date(e.modified_unix, self.utc_offset))
-                                                .size(11.5)
-                                                .color(TEXT_SEC),
+                                            RichText::new(format_date(
+                                                e.modified_unix,
+                                                self.utc_offset,
+                                            ))
+                                            .size(11.5)
+                                            .color(TEXT_SEC),
                                         );
                                     });
                                     row.col(|ui| {
                                         ui.colored_label(
                                             health_color(e.health),
-                                            RichText::new(format!("● {}", e.health.label(self.lang.is_tr()))).size(11.5),
+                                            RichText::new(format!(
+                                                "● {}",
+                                                e.health.label(self.lang.is_tr())
+                                            ))
+                                            .size(11.5),
                                         );
                                     });
                                     row.col(|ui| {
-                                        let src_txt = self.lang.localize_source_desc(&e.source_desc);
-                                        ui.label(RichText::new(&src_txt).size(11.5).color(TEXT_SEC));
+                                        let src_txt =
+                                            self.lang.localize_source_desc(&e.source_desc);
+                                        ui.label(
+                                            RichText::new(&src_txt).size(11.5).color(TEXT_SEC),
+                                        );
                                     });
                                     row.col(|ui| {
-                                        ui.label(RichText::new(&e.folder_path).size(11.5).color(TEXT_MUTED));
+                                        ui.label(
+                                            RichText::new(&e.folder_path)
+                                                .size(11.5)
+                                                .color(TEXT_MUTED),
+                                        );
                                     });
 
                                     if row.response().clicked() {
@@ -2300,9 +2449,7 @@ impl OpenRecoverApp {
                                 );
                                 ui.add_space(4.0);
                                 ui.label(
-                                    RichText::new(&entry.rel_path)
-                                        .size(11.0)
-                                        .color(TEXT_MUTED),
+                                    RichText::new(&entry.rel_path).size(11.0).color(TEXT_MUTED),
                                 );
                                 ui.add_space(8.0);
                                 ui.horizontal_wrapped(|ui| {
@@ -2318,17 +2465,22 @@ impl OpenRecoverApp {
                                         ui,
                                         entry.health.label(self.lang.is_tr()),
                                         hcol,
-                                        Color32::from_rgba_unmultiplied(hcol.r(), hcol.g(), hcol.b(), 24),
-                                        Color32::from_rgba_unmultiplied(hcol.r(), hcol.g(), hcol.b(), 70),
+                                        Color32::from_rgba_unmultiplied(
+                                            hcol.r(),
+                                            hcol.g(),
+                                            hcol.b(),
+                                            24,
+                                        ),
+                                        Color32::from_rgba_unmultiplied(
+                                            hcol.r(),
+                                            hcol.g(),
+                                            hcol.b(),
+                                            70,
+                                        ),
                                     );
-                                    let src_txt = self.lang.localize_source_desc(&entry.source_desc);
-                                    pill_badge(
-                                        ui,
-                                        &src_txt,
-                                        TEXT_SEC,
-                                        BG_SURFACE,
-                                        BORDER_SUBTLE,
-                                    );
+                                    let src_txt =
+                                        self.lang.localize_source_desc(&entry.source_desc);
+                                    pill_badge(ui, &src_txt, TEXT_SEC, BG_SURFACE, BORDER_SUBTLE);
                                 });
                             });
                         ui.add_space(10.0);
@@ -2343,8 +2495,9 @@ impl OpenRecoverApp {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.set_min_height(ui.available_height().max(120.0));
-                        egui::ScrollArea::vertical().id_salt("prev_scroll").show(ui, |ui| {
-                            match &self.preview {
+                        egui::ScrollArea::vertical()
+                            .id_salt("prev_scroll")
+                            .show(ui, |ui| match &self.preview {
                                 PreviewData::None => {}
                                 PreviewData::Image { texture, dims } => {
                                     let avail_w = ui.available_width().max(120.0);
@@ -2363,10 +2516,7 @@ impl OpenRecoverApp {
                                 }
                                 PreviewData::Text { text } => {
                                     ui.label(
-                                        RichText::new(text)
-                                            .monospace()
-                                            .size(11.5)
-                                            .color(TEXT_PRI),
+                                        RichText::new(text).monospace().size(11.5).color(TEXT_PRI),
                                     );
                                 }
                                 PreviewData::Hex { hex } => {
@@ -2380,8 +2530,7 @@ impl OpenRecoverApp {
                                 PreviewData::Error(err) => {
                                     ui.colored_label(RED, err);
                                 }
-                            }
-                        });
+                            });
                     });
             });
     }
@@ -2576,11 +2725,7 @@ fn section_header(ui: &mut egui::Ui, title: &str) {
     ui.add_space(6.0);
 }
 
-fn section_header_with_right(
-    ui: &mut egui::Ui,
-    title: &str,
-    right_ui: impl FnOnce(&mut egui::Ui),
-) {
+fn section_header_with_right(ui: &mut egui::Ui, title: &str, right_ui: impl FnOnce(&mut egui::Ui)) {
     ui.horizontal(|ui| {
         ui.label(RichText::new(title).size(12.0).strong().color(TEXT_SEC));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), right_ui);
@@ -2682,7 +2827,11 @@ fn paint_shimmer(ui: &egui::Ui, fill_rect: egui::Rect) {
     let bright = Color32::from_white_alpha(90);
     let mut mesh = egui::Mesh::default();
     let (top, bot) = (fill_rect.top(), fill_rect.bottom());
-    for (x, c) in [(x0, clear), (x0 + band_w * 0.5, bright), (x0 + band_w, clear)] {
+    for (x, c) in [
+        (x0, clear),
+        (x0 + band_w * 0.5, bright),
+        (x0 + band_w, clear),
+    ] {
         mesh.colored_vertex(egui::pos2(x, top), c);
         mesh.colored_vertex(egui::pos2(x, bot), c);
     }
@@ -2729,7 +2878,8 @@ fn busy_spinner(ui: &mut egui::Ui, size: f32, color: Color32) {
             c + Vec2::new(a.cos(), a.sin()) * r
         })
         .collect();
-    ui.painter().add(egui::Shape::line(pts, Stroke::new(2.5, color)));
+    ui.painter()
+        .add(egui::Shape::line(pts, Stroke::new(2.5, color)));
 }
 
 /// Rounded progress bar that eases toward `target` and shimmers while `busy`.
@@ -2774,7 +2924,10 @@ fn success_check(ui: &mut egui::Ui, t: f32) {
         c + Vec2::new(-0.12, 0.32) * r,
         c + Vec2::new(0.45, -0.30) * r,
     ];
-    p.add(egui::Shape::line(pts, Stroke::new(2.0 * scale.min(1.0), Color32::WHITE)));
+    p.add(egui::Shape::line(
+        pts,
+        Stroke::new(2.0 * scale.min(1.0), Color32::WHITE),
+    ));
 }
 
 /// Segmented-control pill whose highlight fades in/out when it becomes active.
@@ -2789,7 +2942,10 @@ fn pill_button(ui: &mut egui::Ui, active: bool, label: &str) -> egui::Response {
                 .color(TEXT_SEC.lerp_to_gamma(ACCENT, t)),
         )
         .fill(Color32::TRANSPARENT.lerp_to_gamma(ACCENT_SOFT, t))
-        .stroke(Stroke::new(1.0, Color32::TRANSPARENT.lerp_to_gamma(ACCENT_BORDER, t)))
+        .stroke(Stroke::new(
+            1.0,
+            Color32::TRANSPARENT.lerp_to_gamma(ACCENT_BORDER, t),
+        ))
         .corner_radius(7.0),
     )
 }
@@ -2816,7 +2972,10 @@ fn primary_cta_button(
     let en_t = ctx.animate_bool_with_time(id.with("enabled"), enabled, ANIM_MED);
     let hover_t = ctx.animate_bool_with_time(
         id.with("hover"),
-        enabled && ctx.read_response(ui.next_auto_id()).is_some_and(|r| r.hovered()),
+        enabled
+            && ctx
+                .read_response(ui.next_auto_id())
+                .is_some_and(|r| r.hovered()),
         ANIM_FAST,
     );
 

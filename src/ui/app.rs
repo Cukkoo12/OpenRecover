@@ -14,6 +14,7 @@ use crate::core::types::{
     format_bytes, format_date, local_utc_offset_secs, BusKind, DeviceInfo, FileCategory, FileHealth, RecoverEvent, RecoverSummary,
     RecoveredEntry, ScanEvent, ScanMode,
 };
+use crate::core::lost_partitions::{as_devices, find_lost_partitions, FoundPartition};
 use crate::core::{run_scan, FolderNode};
 use crate::i18n::Lang;
 
@@ -50,6 +51,13 @@ const CARD_STAGGER: f64 = 0.045;
 /// Without a cap they redraw at the monitor's refresh rate (144+ Hz), which costs
 /// more CPU/GPU than the scan itself.
 const BUSY_FRAME: std::time::Duration = std::time::Duration::from_millis(33);
+
+/// Messages from the lost-partition search thread.
+enum PartEvent {
+    Progress(f32, usize),
+    Done(Vec<FoundPartition>),
+    Failed(String),
+}
 
 /// Results table column used for sorting.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -153,6 +161,11 @@ pub struct OpenRecoverApp {
 
     // (source index, destination) -> "would overwrite the source" verdict
     same_vol_cache: Option<(Option<usize>, String, bool)>,
+
+    // Lost partition search: progress channel and the disk being searched
+    part_rx: Option<mpsc::Receiver<PartEvent>>,
+    part_parent: Option<DeviceInfo>,
+    home_notice: Option<String>,
 
     // Results table sort: (column, descending)
     sort: Option<(SortKey, bool)>,
@@ -262,6 +275,9 @@ impl OpenRecoverApp {
             drawer_last_idx: None,
             same_vol_cache: None,
             sort: None,
+            part_rx: None,
+            part_parent: None,
+            home_notice: None,
             utc_offset: local_utc_offset_secs(),
         }
     }
@@ -306,6 +322,7 @@ impl OpenRecoverApp {
         self.show_home = false;
         self.scanning = true;
         self.scan_error = None;
+        self.home_notice = None;
         self.scan_warnings.clear();
         self.scan_elapsed = None;
         self.recover_summary = None;
@@ -341,6 +358,94 @@ impl OpenRecoverApp {
             let _ = tx.send(final_ev);
             ctx_clone.request_repaint();
         });
+    }
+
+    /// Searches the selected disk / image for partitions missing from its
+    /// partition table. Reuses the scanning view; results become new sources.
+    fn start_partition_search(&mut self, ctx: &egui::Context) {
+        let Some(dev_idx) = self.selected_device_idx else {
+            return;
+        };
+        let device = self.devices[dev_idx].clone();
+        self.part_parent = Some(device.clone());
+        self.scanning = true;
+        self.scan_error = None;
+        self.home_notice = None;
+        self.scan_stage = "Lost Partition Search".to_string();
+        self.scan_fraction = 0.0;
+        self.scan_found = 0;
+        self.scan_detail.clear();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.scan_cancel = Arc::clone(&cancel);
+        let (tx, rx) = mpsc::channel();
+        self.part_rx = Some(rx);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let ev = match open_device_reader(&device) {
+                Ok(dev) => {
+                    let progress_tx = tx.clone();
+                    match find_lost_partitions(dev.as_ref(), &cancel, &mut |frac, n| {
+                        let _ = progress_tx.send(PartEvent::Progress(frac, n));
+                    }) {
+                        Ok(found) => PartEvent::Done(found),
+                        Err(e) => PartEvent::Failed(e.to_string()),
+                    }
+                }
+                Err(e) => PartEvent::Failed(e.to_string()),
+            };
+            let _ = tx.send(ev);
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_partition_search(&mut self) {
+        let Some(rx) = self.part_rx.take() else {
+            return;
+        };
+        let mut finished = false;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                PartEvent::Progress(frac, n) => {
+                    self.scan_fraction = frac;
+                    self.scan_found = n;
+                }
+                PartEvent::Failed(err) => {
+                    self.scan_error = Some(err);
+                    finished = true;
+                }
+                PartEvent::Done(found) => {
+                    let tr = self.lang.is_tr();
+                    if found.is_empty() {
+                        self.scan_error = Some(
+                            if tr {
+                                "Kayıp NTFS / FAT32 / exFAT bölümü bulunamadı."
+                            } else {
+                                "No lost NTFS / FAT32 / exFAT partitions were found."
+                            }
+                            .to_string(),
+                        );
+                    } else if let Some(parent) = &self.part_parent {
+                        let first_new = self.devices.len();
+                        self.devices.extend(as_devices(parent, &found, tr));
+                        self.selected_device_idx = Some(first_new);
+                        self.show_physical_disks = true;
+                        self.home_notice = Some(if tr {
+                            format!("{} bölüm bulundu ve kaynak listesine eklendi. İlki seçildi; şimdi taratabilirsiniz.", found.len())
+                        } else {
+                            format!("Found {} partition(s) and added them to the sources. The first one is selected; scan it now.", found.len())
+                        });
+                    }
+                    finished = true;
+                }
+            }
+        }
+        if finished {
+            self.scanning = false;
+            self.show_home = true;
+        } else {
+            self.part_rx = Some(rx);
+        }
     }
 
     fn poll_scan(&mut self) {
@@ -750,6 +855,7 @@ impl eframe::App for OpenRecoverApp {
         }
         self.poll_scan();
         self.poll_recovery();
+        self.poll_partition_search();
         if self.scanning || self.recovering {
             // Single, capped heartbeat that drives progress polling and all busy animations.
             ctx.request_repaint_after(BUSY_FRAME);
@@ -1141,9 +1247,33 @@ impl OpenRecoverApp {
                                         {
                                             self.start_scan(ctx);
                                         }
+                                        ui.add_space(6.0);
+                                        let search = ui.add_enabled_ui(can_start, |ui| {
+                                            subtle_button(ui, self.lang.btn_find_partitions())
+                                        });
+                                        if search
+                                            .inner
+                                            .on_hover_text(self.lang.find_partitions_hint())
+                                            .clicked()
+                                        {
+                                            self.start_partition_search(ctx);
+                                        }
                                     });
                                 });
                             });
+
+                        if let Some(ref note) = self.home_notice {
+                            ui.add_space(10.0);
+                            egui::Frame::NONE
+                                .fill(EMERALD_SOFT)
+                                .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(16, 185, 129, 90)))
+                                .corner_radius(10.0)
+                                .inner_margin(egui::Margin::symmetric(14, 10))
+                                .show(ui, |ui| {
+                                    ui.set_width((max_w - 28.0).max(120.0));
+                                    ui.colored_label(EMERALD, note);
+                                });
+                        }
 
                         if let Some(ref err) = self.scan_error {
                             ui.add_space(10.0);
@@ -1461,10 +1591,11 @@ impl OpenRecoverApp {
                     ui.horizontal(|ui| {
                         pill_badge(
                             ui,
-                            &if self.lang.is_tr() {
-                                format!("Bulunan: {} dosya", found_shown)
-                            } else {
-                                format!("Found: {} files", found_shown)
+                            &match (self.lang.is_tr(), self.part_rx.is_some()) {
+                                (true, false) => format!("Bulunan: {} dosya", found_shown),
+                                (false, false) => format!("Found: {} files", found_shown),
+                                (true, true) => format!("Bulunan: {} bölüm", found_shown),
+                                (false, true) => format!("Found: {} partitions", found_shown),
                             },
                             EMERALD,
                             EMERALD_SOFT,

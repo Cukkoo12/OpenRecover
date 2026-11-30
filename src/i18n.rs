@@ -119,6 +119,18 @@ impl Lang {
         }
     }
 
+    pub fn btn_find_partitions(self) -> &'static str {
+        if self.is_tr() { "Kayıp Bölüm Ara" } else { "Find Lost Partitions" }
+    }
+
+    pub fn find_partitions_hint(self) -> &'static str {
+        if self.is_tr() {
+            "Bölüm tablosu silinmiş veya bozulmuş disklerde NTFS, FAT32 ve exFAT bölümlerini bulur. Fiziksel diski veya disk imajını seçin."
+        } else {
+            "Finds NTFS, FAT32 and exFAT partitions on disks whose partition table was deleted or damaged. Select the physical disk or a disk image."
+        }
+    }
+
     pub fn btn_start_scan(self) -> &'static str {
         if self.is_tr() { "Taramayı Başlat  →" } else { "Start Scan  →" }
     }
@@ -280,6 +292,7 @@ impl Lang {
                 "Deep Carving" => "Deep Scan".to_string(),
                 "exFAT" => "Scanning exFAT".to_string(),
                 "FAT32" => "Scanning FAT32".to_string(),
+                "Lost Partition Search" => "Searching for Lost Partitions".to_string(),
                 _ => stage.to_string(),
             };
         }
@@ -289,6 +302,7 @@ impl Lang {
             "Deep Carving" => "Derin Tarama Yapılıyor".to_string(),
             "exFAT" => "exFAT Dizinleri Taranıyor".to_string(),
             "FAT32" => "FAT32 Dizinleri Taranıyor".to_string(),
+            "Lost Partition Search" => "Kayıp Bölümler Aranıyor".to_string(),
             _ => stage.to_string(),
         }
     }

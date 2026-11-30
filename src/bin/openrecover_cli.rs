@@ -1,36 +1,275 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use openrecover::core::device::{
     enumerate_devices, inspect_image_file, is_same_volume, open_device_reader,
 };
+use openrecover::core::lost_partitions::{as_devices, find_lost_partitions, probe_at};
 use openrecover::core::recover::recover_entries;
 use openrecover::core::run_scan;
-use openrecover::core::types::{format_bytes, RecoverEvent, ScanEvent, ScanMode};
+use openrecover::core::types::{
+    format_bytes, BusKind, DeviceInfo, FileSystemKind, RecoverEvent, ScanEvent, ScanMode,
+};
 
 fn print_usage() {
     println!("OpenRecover CLI v{}", env!("CARGO_PKG_VERSION"));
     println!("Usage:");
     println!("  openrecover-cli list");
-    println!("  openrecover-cli scan <source> [--mode quick|carve|combined] [--filter <substr>] [--out <dest_dir>]");
+    println!("  openrecover-cli scan <source> [--mode quick|carve|combined] [--at <offset>] [--filter <substr>] [--out <dest_dir>]");
+    println!("  openrecover-cli find-partitions <source>");
     println!("Examples:");
     println!("  openrecover-cli list");
     println!("  openrecover-cli scan C: --mode quick --filter AppData/Roaming --out D:\\Restored");
     println!("  openrecover-cli scan sdcard.img --mode combined --out D:\\SD_Out");
+    println!("  openrecover-cli find-partitions phys:1");
+    println!("  openrecover-cli scan phys:1 --at 1048576 --out D:\\Lost_Partition");
+}
+
+fn fail(msg: &str, code: i32) -> ! {
+    eprintln!("Error: {}", msg);
+    std::process::exit(code);
+}
+
+/// The whole image file as one raw device (no partition parsing).
+fn whole_image(path: &Path) -> DeviceInfo {
+    let size = std::fs::metadata(path)
+        .map(|m| m.len())
+        .unwrap_or_else(|e| fail(&format!("Cannot open {}: {}", path.display(), e), 1));
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    DeviceInfo {
+        id: format!("img:{}", path.display()),
+        display_name: format!("{} ({})", name, format_bytes(size)),
+        mount_point: None,
+        volume_label: name,
+        fs_kind: FileSystemKind::Unknown,
+        bus_kind: BusKind::ImageFile,
+        is_removable: true,
+        is_physical_partition: false,
+        total_bytes: size,
+        free_bytes: 0,
+        sector_size: 512,
+        base_offset: 0,
+        part_length: 0,
+        raw_device_path: path.to_string_lossy().to_string(),
+        physical_disk_number: None,
+    }
+}
+
+/// Resolves `src` to a device: an image file, or an id / mount point / raw path
+/// from `list`. With `whole`, an image file is opened as one raw device instead
+/// of its first partition.
+fn resolve_source(src: &str, whole: bool) -> DeviceInfo {
+    let p = PathBuf::from(src);
+    if p.is_file() {
+        if whole {
+            return whole_image(&p);
+        }
+        let imgs = inspect_image_file(&p)
+            .unwrap_or_else(|e| fail(&format!("Failed to open disk image: {}", e), 1));
+        return imgs
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| fail("No partitions or volume in image", 1));
+    }
+    let norm = src.trim_end_matches(['\\', '/']).to_ascii_lowercase();
+    enumerate_devices()
+        .into_iter()
+        .find(|d| {
+            d.id.to_ascii_lowercase() == norm
+                || d.raw_device_path.to_ascii_lowercase() == norm
+                || d.mount_point
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim_end_matches(['\\', '/'])
+                    .to_ascii_lowercase()
+                    == norm
+        })
+        .unwrap_or_else(|| fail(&format!("Device not found: {}", src), 1))
+}
+
+fn find_partitions_cmd(src: &str) {
+    let parent = resolve_source(src, true);
+    let dev = open_device_reader(&parent).unwrap_or_else(|e| fail(&e.to_string(), 2));
+    println!("Searching {} for lost partitions...", parent.display_name);
+    let cancel = AtomicBool::new(false);
+    let found = find_lost_partitions(dev.as_ref(), &cancel, &mut |frac, n| {
+        eprint!("\r  {:>5.1}% | found={}   ", frac * 100.0, n);
+    })
+    .unwrap_or_else(|e| fail(&e.to_string(), 2));
+    eprintln!();
+    if found.is_empty() {
+        println!("No NTFS / FAT32 / exFAT boot sectors found.");
+        return;
+    }
+    for p in &found {
+        println!(
+            "  offset {:>14} | {:<6} | {:>10} | {}",
+            p.offset,
+            p.fs_kind,
+            format_bytes(p.size),
+            if p.from_backup { "from backup boot sector" } else { "" }
+        );
+    }
+    println!("Scan one with: openrecover-cli scan {} --at <offset>", src);
+}
+
+fn scan_cmd(args: &[String]) {
+    let src = &args[2];
+    let mut mode = ScanMode::QuickTree;
+    let mut filter: Option<String> = None;
+    let mut out_dir: Option<PathBuf> = None;
+    let mut at: Option<u64> = None;
+
+    let mut i = 3;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--mode" if i + 1 < args.len() => {
+                mode = match args[i + 1].as_str() {
+                    "carve" => ScanMode::DeepCarve,
+                    "combined" => ScanMode::Combined,
+                    _ => ScanMode::QuickTree,
+                };
+                i += 2;
+            }
+            "--filter" if i + 1 < args.len() => {
+                filter = Some(args[i + 1].to_ascii_lowercase().replace('\\', "/"));
+                i += 2;
+            }
+            "--out" if i + 1 < args.len() => {
+                out_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--at" if i + 1 < args.len() => {
+                at = Some(
+                    args[i + 1]
+                        .parse()
+                        .unwrap_or_else(|_| fail("--at expects a byte offset", 1)),
+                );
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+
+    let device = match at {
+        None => resolve_source(src, false),
+        Some(offset) => {
+            // A partition found by `find-partitions`: read the parent at that offset.
+            let parent = resolve_source(src, true);
+            let dev = open_device_reader(&parent).unwrap_or_else(|e| fail(&e.to_string(), 2));
+            let part = probe_at(dev.as_ref(), offset)
+                .unwrap_or_else(|| fail(&format!("No boot sector at offset {}", offset), 2));
+            as_devices(&parent, &[part], false).remove(0)
+        }
+    };
+
+    println!("Scanning {} ({:?})...", device.display_name, mode);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let res = run_scan(&device, mode, &cancel, &mut |ev| {
+        if let ScanEvent::Progress {
+            stage,
+            fraction,
+            found_count,
+            detail,
+        } = ev
+        {
+            eprintln!(
+                "[{:>12}] {:>5.1}% | found={} | {}",
+                stage,
+                fraction * 100.0,
+                found_count,
+                detail
+            );
+        }
+    });
+
+    let (entries, elapsed_secs, warnings) = match res {
+        ScanEvent::Failed(err) => fail(&err, 2),
+        ScanEvent::Finished {
+            entries,
+            elapsed_secs,
+            warnings,
+        } => (entries, elapsed_secs, warnings),
+        ScanEvent::Progress { .. } => return,
+    };
+    for w in &warnings {
+        eprintln!("Note: {}", w);
+    }
+    let matched: Vec<_> = entries
+        .into_iter()
+        .filter(|e| match &filter {
+            None => true,
+            Some(f) => e.rel_path_lower.contains(f),
+        })
+        .collect();
+    let total_bytes: u64 = matched.iter().map(|e| e.size).sum();
+    println!(
+        "Done in {:.2}s: {} matched files ({})",
+        elapsed_secs,
+        matched.len(),
+        format_bytes(total_bytes)
+    );
+
+    let Some(dest) = out_dir else {
+        for e in matched.iter().take(30) {
+            println!(
+                "  [{}] {:>10} | {} | {}",
+                e.health.label(false),
+                format_bytes(e.size),
+                e.source_desc,
+                e.rel_path
+            );
+        }
+        if matched.len() > 30 {
+            println!("  ... and {} more", matched.len() - 30);
+        }
+        return;
+    };
+
+    if is_same_volume(&device, &dest) {
+        fail(
+            &format!("Refusing to recover onto the scanned disk: {}", dest.display()),
+            3,
+        );
+    }
+    let dev = open_device_reader(&device).unwrap_or_else(|e| fail(&e.to_string(), 2));
+    let sum = recover_entries(&dev, &matched, &dest, true, &cancel, &mut |ev| {
+        if let RecoverEvent::Progress {
+            done_files,
+            total_files,
+            bytes_written,
+            ..
+        } = ev
+        {
+            eprintln!(
+                "Recovering {}/{} ({})",
+                done_files,
+                total_files,
+                format_bytes(bytes_written)
+            );
+        }
+    });
+    println!(
+        "Recovered: intact={}, partial={}, zero={}, trimmed_sep={}, err={}, bytes={}, dest={}",
+        sum.recovered_intact,
+        sum.recovered_partial,
+        sum.recovered_zero_size,
+        sum.separated_trimmed,
+        sum.skipped_errors,
+        format_bytes(sum.bytes_written),
+        sum.dest_dir
+    );
+    if let Some(report) = &sum.report_path {
+        println!("Report: {}", report);
+    }
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if args.len() < 2 {
-        print_usage();
-        return;
-    }
-
-    match args[1].as_str() {
-        "list" => {
-            let devs = enumerate_devices();
-            for d in devs {
+    match args.get(1).map(String::as_str) {
+        Some("list") => {
+            for d in enumerate_devices() {
                 println!(
                     "{:<18} | {:<18} | {:<7} | {}",
                     d.id,
@@ -40,166 +279,8 @@ fn main() {
                 );
             }
         }
-        "scan" => {
-            if args.len() < 3 {
-                print_usage();
-                std::process::exit(1);
-            }
-            let src = &args[2];
-            let mut mode = ScanMode::QuickTree;
-            let mut filter: Option<String> = None;
-            let mut out_dir: Option<PathBuf> = None;
-
-            let mut i = 3;
-            while i < args.len() {
-                match args[i].as_str() {
-                    "--mode" if i + 1 < args.len() => {
-                        mode = match args[i + 1].as_str() {
-                            "carve" => ScanMode::DeepCarve,
-                            "combined" => ScanMode::Combined,
-                            _ => ScanMode::QuickTree,
-                        };
-                        i += 2;
-                    }
-                    "--filter" if i + 1 < args.len() => {
-                        filter = Some(args[i + 1].to_ascii_lowercase().replace('\\', "/"));
-                        i += 2;
-                    }
-                    "--out" if i + 1 < args.len() => {
-                        out_dir = Some(PathBuf::from(&args[i + 1]));
-                        i += 2;
-                    }
-                    _ => i += 1,
-                }
-            }
-
-            let device = {
-                let p = PathBuf::from(src);
-                if p.exists() && p.is_file() {
-                    let imgs = inspect_image_file(&p).expect("Failed to open disk image");
-                    imgs.into_iter().next().expect("No partitions or volume in image")
-                } else {
-                    let devs = enumerate_devices();
-                    let norm = src.trim_end_matches(['\\', '/']).to_ascii_lowercase();
-                    devs.into_iter()
-                        .find(|d| {
-                            d.id.to_ascii_lowercase() == norm
-                                || d.raw_device_path.to_ascii_lowercase() == norm
-                                || d.mount_point
-                                    .as_deref()
-                                    .unwrap_or("")
-                                    .trim_end_matches(['\\', '/'])
-                                    .to_ascii_lowercase()
-                                    == norm
-                        })
-                        .unwrap_or_else(|| panic!("Device not found: {}", src))
-                }
-            };
-
-            println!("Scanning {} ({:?})...", device.display_name, mode);
-            let cancel = Arc::new(AtomicBool::new(false));
-            let res = run_scan(&device, mode, &cancel, &mut |ev| {
-                if let ScanEvent::Progress {
-                    stage,
-                    fraction,
-                    found_count,
-                    detail,
-                } = ev
-                {
-                    eprintln!(
-                        "[{:>12}] {:>5.1}% | found={} | {}",
-                        stage,
-                        fraction * 100.0,
-                        found_count,
-                        detail
-                    );
-                }
-            });
-
-            match res {
-                ScanEvent::Failed(err) => {
-                    eprintln!("Error: {}", err);
-                    std::process::exit(2);
-                }
-                ScanEvent::Finished {
-                    entries,
-                    elapsed_secs,
-                    warnings,
-                } => {
-                    for w in &warnings {
-                        eprintln!("Note: {}", w);
-                    }
-                    let matched: Vec<_> = entries
-                        .into_iter()
-                        .filter(|e| match &filter {
-                            None => true,
-                            Some(f) => e.rel_path_lower.contains(f),
-                        })
-                        .collect();
-                    let total_bytes: u64 = matched.iter().map(|e| e.size).sum();
-                    println!(
-                        "Done in {:.2}s: {} matched files ({})",
-                        elapsed_secs,
-                        matched.len(),
-                        format_bytes(total_bytes)
-                    );
-
-                    if let Some(dest) = out_dir {
-                        if is_same_volume(&device, &dest) {
-                            eprintln!(
-                                "Refusing to recover onto the same source volume: {}",
-                                dest.display()
-                            );
-                            std::process::exit(3);
-                        }
-                        let dev = open_device_reader(&device).expect("Cannot open reader");
-                        let sum = recover_entries(&dev, &matched, &dest, true, &cancel, &mut |ev| {
-                            if let RecoverEvent::Progress {
-                                done_files,
-                                total_files,
-                                bytes_written,
-                                ..
-                            } = ev
-                            {
-                                eprintln!(
-                                    "Recovering {}/{} ({})",
-                                    done_files,
-                                    total_files,
-                                    format_bytes(bytes_written)
-                                );
-                            }
-                        });
-                        println!(
-                            "Recovered: intact={}, partial={}, zero={}, trimmed_sep={}, err={}, bytes={}, dest={}",
-                            sum.recovered_intact,
-                            sum.recovered_partial,
-                            sum.recovered_zero_size,
-                            sum.separated_trimmed,
-                            sum.skipped_errors,
-                            format_bytes(sum.bytes_written),
-                            sum.dest_dir
-                        );
-                        if let Some(report) = &sum.report_path {
-                            println!("Report: {}", report);
-                        }
-                    } else {
-                        for e in matched.iter().take(30) {
-                            println!(
-                                "  [{}] {:>10} | {} | {}",
-                                e.health.label(false),
-                                format_bytes(e.size),
-                                e.source_desc,
-                                e.rel_path
-                            );
-                        }
-                        if matched.len() > 30 {
-                            println!("  ... and {} more", matched.len() - 30);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
+        Some("scan") if args.len() >= 3 => scan_cmd(&args),
+        Some("find-partitions") if args.len() >= 3 => find_partitions_cmd(&args[2]),
         _ => print_usage(),
     }
 }

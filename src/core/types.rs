@@ -181,7 +181,7 @@ impl FileCategory {
             "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "ico" | "svg" | "tif" | "tiff"
             | "raw" | "cr2" | "cr3" | "nef" | "arw" | "dng" | "heic" | "heif" | "avif" => Self::Images,
             "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "txt" | "rtf" | "md"
-            | "csv" | "odt" | "ods" | "odp" | "epub" => Self::Documents,
+            | "csv" | "odt" | "ods" | "odp" | "epub" | "msg" => Self::Documents,
             "mp4" | "mov" | "mkv" | "avi" | "wmv" | "webm" | "flv" | "mp3" | "wav" | "flac"
             | "ogg" | "m4a" | "aac" | "3gp" => Self::VideosAudio,
             "zip" | "rar" | "7z" | "tar" | "gz" | "bz2" | "xz" | "iso" | "apk" => Self::Archives,

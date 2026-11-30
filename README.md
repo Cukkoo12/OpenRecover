@@ -2,11 +2,12 @@
 
 [![Build & Release](https://github.com/Cukkoo12/OpenRecover/actions/workflows/release.yml/badge.svg)](https://github.com/Cukkoo12/OpenRecover/actions/workflows/release.yml)
 [![Latest Release](https://img.shields.io/github/v/release/Cukkoo12/OpenRecover?label=Release&color=ea580c)](https://github.com/Cukkoo12/OpenRecover/releases/latest)
+[![Microsoft Store](https://img.shields.io/badge/Microsoft%20Store-Install-ea580c?logo=microsoft&logoColor=white)](https://apps.microsoft.com/detail/9p7107gzt7rv)
 [![License: MIT](https://img.shields.io/badge/License-MIT-ea580c.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Built%20with-Pure%20Rust-18181b.svg)](Cargo.toml)
 [![Buy Me A Coffee](https://img.shields.io/badge/Buy%20Me%20A%20Coffee-Cukkoo-ea580c?logo=buy-me-a-coffee&logoColor=white)](https://buymeacoffee.com/Cukkoo)
 
-**[Türkçe](#türkçe) · [English](#english) · [Download Windows x64 (`openrecover.exe`)](https://github.com/Cukkoo12/OpenRecover/releases/latest/download/openrecover.exe)**
+**[Türkçe](#türkçe) · [English](#english) · [Microsoft Store](https://apps.microsoft.com/detail/9p7107gzt7rv) · [Download Windows x64 (`openrecover.exe`)](https://github.com/Cukkoo12/OpenRecover/releases/latest/download/openrecover.exe)**
 
 Free, fast, open-source data recovery for **SSDs, HDDs, USB flash drives, SD/microSD cards, and disk images** — a lightweight, zero-paywall open-source alternative to paid recovery software (built in Pure Rust with `eframe` / `egui`).  
 **SSD, HDD, USB bellek, SD/microSD kart ve disk imajları** için ücretsiz, kotasız ve açık kaynak veri/dosya kurtarma uygulaması.
@@ -20,12 +21,18 @@ Free, fast, open-source data recovery for **SSDs, HDDs, USB flash drives, SD/mic
 
 ### Ekran Görüntüleri (Türkçe Arayüz)
 
-| Kaynak Seçimi | Sonuçlar & Canlı Önizleme |
-| :---: | :---: |
+| Kaynak Seçimi                                                 | Sonuçlar & Canlı Önizleme                                                   |
+|:-------------------------------------------------------------:|:---------------------------------------------------------------------------:|
 | ![OpenRecover Türkçe Ana Ekran](docs/screenshots/home_tr.png) | ![OpenRecover Türkçe Sonuçlar ve Önizleme](docs/screenshots/results_tr.png) |
 
-### İndirme (Kurulum Gerektirmez)
-- **[GitHub Releases (v0.1.1)](https://github.com/Cukkoo12/OpenRecover/releases/latest)** sayfasından tek başına çalışan **[openrecover.exe](https://github.com/Cukkoo12/OpenRecover/releases/latest/download/openrecover.exe)** (`~15.0 MB`) dosyasını veya `OpenRecover-v0.1.1-windows-x64.zip` paketini indirebilirsiniz.
+### İndirme
+
+<a href="https://apps.microsoft.com/detail/9p7107gzt7rv?launch=true&mode=full">
+  <img src="https://get.microsoft.com/images/en-us%20dark.svg" width="200" alt="Microsoft Store'dan İndir" />
+</a>
+
+- **Microsoft Store:** Tek tıkla kurulum ve otomatik güncellemeler için **[Microsoft Store sayfasından](https://apps.microsoft.com/detail/9p7107gzt7rv)** yükleyebilirsiniz.
+- **Taşınabilir Sürüm (Kurulum Gerektirmez):** **[GitHub Releases (v0.1.1)](https://github.com/Cukkoo12/OpenRecover/releases/latest)** sayfasından tek başına çalışan **[openrecover.exe](https://github.com/Cukkoo12/OpenRecover/releases/latest/download/openrecover.exe)** (`~15.0 MB`) dosyasını veya `OpenRecover-v0.1.1-windows-x64.zip` paketini indirebilirsiniz.
 
 ### Özellikler
 
@@ -51,6 +58,7 @@ cargo build --release --locked
 Çıktılar `target/release/openrecover.exe` (GUI) ve `target/release/openrecover-cli.exe` (CLI) konumunda oluşur.
 
 > **Windows Notu:** Canlı `C:`, `D:`, USB bellek veya SD kart blok cihazlarını okumak için Yönetici yetkisi gerekir (üst çubuktan **"Yönetici Olarak Aç"** butonuna tıklayın). `.img` / `.dd` / `.raw` disk imajları yönetici izni olmadan açılır; isterseniz doğrudan şu şekilde başlatabilirsiniz:
+> 
 > ```powershell
 > openrecover.exe disk_imaji.img --scan
 > ```
@@ -77,12 +85,18 @@ Full folder-tree reconstruction + sector-level signature carving + live preview 
 
 ### Screenshots (English UI)
 
-| Drive Selection | Results & Live Preview |
-| :---: | :---: |
+| Drive Selection                                                  | Results & Live Preview                                                    |
+|:----------------------------------------------------------------:|:-------------------------------------------------------------------------:|
 | ![OpenRecover English Home Screen](docs/screenshots/home_en.png) | ![OpenRecover English Results & Preview](docs/screenshots/results_en.png) |
 
-### Download (Portable, No Installer)
-- Grab the standalone **[openrecover.exe](https://github.com/Cukkoo12/OpenRecover/releases/latest/download/openrecover.exe)** (`~15.0 MB`) or the full archive from **[GitHub Releases](https://github.com/Cukkoo12/OpenRecover/releases/latest)**.
+### Download
+
+<a href="https://apps.microsoft.com/detail/9p7107gzt7rv?launch=true&mode=full">
+  <img src="https://get.microsoft.com/images/en-us%20dark.svg" width="200" alt="Get it from Microsoft" />
+</a>
+
+- **Microsoft Store:** Install with one click and automatic updates from the **[Microsoft Store](https://apps.microsoft.com/detail/9p7107gzt7rv)**.
+- **Portable (No Installer):** Grab the standalone **[openrecover.exe](https://github.com/Cukkoo12/OpenRecover/releases/latest/download/openrecover.exe)** (`~15.0 MB`) or the full archive from **[GitHub Releases](https://github.com/Cukkoo12/OpenRecover/releases/latest)**.
 
 ### Features
 

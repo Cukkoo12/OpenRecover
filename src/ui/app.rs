@@ -40,6 +40,20 @@ const TEXT_MUTED: Color32 = Color32::from_rgb(132, 132, 143);
 #[cfg(feature = "donate-link")]
 const BUY_ME_A_COFFEE_URL: &str = "https://buymeacoffee.com/Cukkoo";
 
+// Motion system (seconds). egui only repaints while an animation is in flight,
+// so an idle window stays at zero CPU.
+const ANIM_FAST: f32 = 0.14;
+const ANIM_MED: f32 = 0.24;
+const ANIM_VIEW: f32 = 0.34;
+const CARD_STAGGER: f64 = 0.045;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ViewKind {
+    Home,
+    Scanning,
+    Results,
+}
+
 enum PreviewData {
     None,
     Image {
@@ -113,6 +127,14 @@ pub struct OpenRecoverApp {
     recover_current: String,
     recover_summary: Option<RecoverSummary>,
     recover_error: Option<String>,
+
+    // Motion state
+    view_kind: ViewKind,
+    view_changed_at: f64,
+    card_slot: usize,
+    preview_changed_at: f64,
+    filters_changed_at: f64,
+    drawer_last_idx: Option<usize>,
 }
 
 impl OpenRecoverApp {
@@ -203,6 +225,13 @@ impl OpenRecoverApp {
             recover_current: String::new(),
             recover_summary: None,
             recover_error: None,
+
+            view_kind: ViewKind::Home,
+            view_changed_at: 0.0,
+            card_slot: 0,
+            preview_changed_at: 0.0,
+            filters_changed_at: f64::NEG_INFINITY,
+            drawer_last_idx: None,
         }
     }
 
@@ -260,6 +289,7 @@ impl OpenRecoverApp {
         self.selected_count = 0;
         self.selected_bytes = 0;
         self.focused_entry_idx = None;
+        self.drawer_last_idx = None;
         self.preview = PreviewData::None;
         self.active_folder_filter = None;
 
@@ -458,6 +488,8 @@ impl OpenRecoverApp {
 
     fn load_preview(&mut self, ctx: &egui::Context, idx: usize) {
         self.focused_entry_idx = Some(idx);
+        self.drawer_last_idx = Some(idx);
+        self.preview_changed_at = ctx.input(|i| i.time);
         let Some(entry) = self.entries.get(idx).cloned() else {
             self.preview = PreviewData::None;
             return;
@@ -632,6 +664,7 @@ impl eframe::App for OpenRecoverApp {
         self.poll_recovery();
         if self.filters_dirty {
             self.apply_filters();
+            self.filters_changed_at = ctx.input(|i| i.time);
         }
         if self.pending_preview_first && !self.scanning && !self.entries.is_empty() {
             self.pending_preview_first = false;
@@ -650,20 +683,39 @@ impl eframe::App for OpenRecoverApp {
         // 1. MINIMALIST TOP APP BAR
         self.render_top_bar(ui, ctx);
 
-        // 2. BOTTOM ACTION BAR (only shown in Results Explorer when files exist)
-        if !self.show_home && !self.scanning && !self.entries.is_empty() {
-            self.render_bottom_bar(ui, ctx);
+        let view = if self.scanning {
+            ViewKind::Scanning
+        } else if self.show_home {
+            ViewKind::Home
+        } else {
+            ViewKind::Results
+        };
+        if view != self.view_kind {
+            self.view_kind = view;
+            self.view_changed_at = ctx.input(|i| i.time);
         }
 
-        // 3. CONTEXTUAL RIGHT PREVIEW DRAWER (only opens when user selects a file row)
-        if !self.show_home && !self.scanning && self.focused_entry_idx.is_some() {
-            self.render_preview_drawer(ui);
+        // 2. BOTTOM ACTION BAR (slides up in Results Explorer when files exist)
+        let mut bottom_open = view == ViewKind::Results && !self.entries.is_empty();
+        self.render_bottom_bar(ui, ctx, &mut bottom_open);
+
+        // 3. CONTEXTUAL RIGHT PREVIEW DRAWER (slides in when user selects a file row)
+        let mut drawer_open = view == ViewKind::Results && self.focused_entry_idx.is_some();
+        self.render_preview_drawer(ui, &mut drawer_open);
+        if !drawer_open && self.focused_entry_idx.is_some() && view == ViewKind::Results {
+            // Dragged shut by the user.
+            self.focused_entry_idx = None;
         }
 
-        // 4. MAIN CANVAS: HOME / SCANNING / RESULTS
+        // 4. MAIN CANVAS: HOME / SCANNING / RESULTS (fades + rises in on every view switch)
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(BG_CANVAS).inner_margin(egui::Margin::symmetric(18, 14)))
             .show(ui, |ui| {
+                let enter = time_progress(ctx, self.view_changed_at, ANIM_VIEW);
+                if enter < 1.0 {
+                    ui.multiply_opacity(enter);
+                    ui.add_space((1.0 - enter) * 16.0);
+                }
                 if self.scanning {
                     self.render_scanning_view(ui);
                 } else if self.show_home {
@@ -686,7 +738,7 @@ impl OpenRecoverApp {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    render_brand_mark(ui, 24.0);
+                    render_brand_mark(ui, 24.0, self.scanning || self.recovering);
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new("OpenRecover")
@@ -808,7 +860,15 @@ impl OpenRecoverApp {
             });
     }
 
+    /// Staggered entrance for home cards: each one fades in a beat after the previous.
+    fn next_card_appear(&mut self, ctx: &egui::Context) -> f32 {
+        let slot = self.card_slot.min(12);
+        self.card_slot += 1;
+        time_progress(ctx, self.view_changed_at + CARD_STAGGER * slot as f64, 0.32)
+    }
+
     fn render_home_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        self.card_slot = 0;
         egui::ScrollArea::vertical().id_salt("home_scroll").show(ui, |ui| {
             let max_w = 860.0f32.min(ui.available_width() - 16.0).max(320.0);
             ui.vertical_centered(|ui| {
@@ -1056,169 +1116,185 @@ impl OpenRecoverApp {
     fn render_device_card(&mut self, ui: &mut egui::Ui, idx: usize) {
         let dev = self.devices[idx].clone();
         let is_sel = self.selected_device_idx == Some(idx);
-        let fill = if is_sel { ACCENT_SOFT } else { BG_CARD };
-        let stroke = if is_sel {
-            Stroke::new(1.5, ACCENT)
-        } else {
-            Stroke::new(1.0, BORDER_SUBTLE)
-        };
         let card_outer_w = ui.available_width();
+        let ctx = ui.ctx().clone();
+        let appear = self.next_card_appear(&ctx);
+        let lang = self.lang;
+        let id = egui::Id::unique(("device_card", &dev.raw_device_path, idx));
 
-        let frame_resp = egui::Frame::NONE
-            .fill(fill)
-            .stroke(stroke)
-            .corner_radius(11.0)
-            .inner_margin(egui::Margin::symmetric(14, 12))
-            .show(ui, |ui| {
-                ui.set_width((card_outer_w - 28.0).max(120.0));
-                ui.set_min_height(74.0);
+        let resp = ui
+            .scope(|ui| {
+                ui.multiply_opacity(appear);
+                animated_card(
+                    ui,
+                    id,
+                    is_sel,
+                    BG_CARD,
+                    egui::Margin::symmetric(14, 12),
+                    |ui, sel_t| {
+                        ui.set_width((card_outer_w - 28.0).max(120.0));
+                        ui.set_min_height(74.0);
 
-                ui.horizontal(|ui| {
-                    let bus_color = match dev.bus_kind {
-                        BusKind::Usb | BusKind::SdMmc => EMERALD,
-                        BusKind::ImageFile => AMBER,
-                        _ => ACCENT,
-                    };
-                    pill_badge(
-                        ui,
-                        dev.bus_kind.label(self.lang.is_tr()),
-                        bus_color,
-                        Color32::from_rgba_unmultiplied(bus_color.r(), bus_color.g(), bus_color.b(), 24),
-                        Color32::from_rgba_unmultiplied(bus_color.r(), bus_color.g(), bus_color.b(), 70),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        pill_badge(
-                            ui,
-                            dev.fs_kind.label(self.lang.is_tr()),
-                            TEXT_SEC,
-                            BG_SUBTLE,
-                            BORDER_SUBTLE,
+                        ui.horizontal(|ui| {
+                            let bus_color = match dev.bus_kind {
+                                BusKind::Usb | BusKind::SdMmc => EMERALD,
+                                BusKind::ImageFile => AMBER,
+                                _ => ACCENT,
+                            };
+                            pill_badge(
+                                ui,
+                                dev.bus_kind.label(lang.is_tr()),
+                                bus_color,
+                                Color32::from_rgba_unmultiplied(bus_color.r(), bus_color.g(), bus_color.b(), 24),
+                                Color32::from_rgba_unmultiplied(bus_color.r(), bus_color.g(), bus_color.b(), 70),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                pill_badge(
+                                    ui,
+                                    dev.fs_kind.label(lang.is_tr()),
+                                    TEXT_SEC,
+                                    BG_SUBTLE,
+                                    BORDER_SUBTLE,
+                                );
+                            });
+                        });
+
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(short_device_title(&dev))
+                                .size(14.5)
+                                .strong()
+                                .color(TEXT_PRI),
                         );
-                    });
-                });
+                        ui.add_space(6.0);
 
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new(short_device_title(&dev))
-                        .size(14.5)
-                        .strong()
-                        .color(TEXT_PRI),
-                );
-                ui.add_space(6.0);
+                        if dev.total_bytes > 0 && dev.free_bytes > 0 && dev.total_bytes >= dev.free_bytes {
+                            let used = dev.total_bytes - dev.free_bytes;
+                            let frac = (used as f64 / dev.total_bytes as f64) as f32;
+                            // Usage bar fills up as the card appears.
+                            ui.add(
+                                egui::ProgressBar::new(frac * appear)
+                                    .desired_height(5.0)
+                                    .corner_radius(3.0)
+                                    .fill(Color32::from_rgb(161, 161, 170).lerp_to_gamma(ACCENT, sel_t)),
+                            );
+                            ui.add_space(3.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} / {}",
+                                    format_bytes(used),
+                                    format_bytes(dev.total_bytes)
+                                ))
+                                .size(11.0)
+                                .color(TEXT_MUTED),
+                            );
+                        } else if dev.total_bytes > 0 {
+                            ui.label(
+                                RichText::new(format_bytes(dev.total_bytes))
+                                    .size(11.5)
+                                    .color(TEXT_MUTED),
+                            );
+                        } else {
+                            ui.label(RichText::new(&dev.raw_device_path).size(11.0).color(TEXT_MUTED));
+                        }
+                    },
+                )
+            })
+            .inner;
 
-                if dev.total_bytes > 0 && dev.free_bytes > 0 && dev.total_bytes >= dev.free_bytes {
-                    let used = dev.total_bytes - dev.free_bytes;
-                    let frac = (used as f64 / dev.total_bytes as f64) as f32;
-                    ui.add(
-                        egui::ProgressBar::new(frac)
-                            .desired_height(5.0)
-                            .corner_radius(3.0)
-                            .fill(if is_sel { ACCENT } else { Color32::from_rgb(161, 161, 170) }),
-                    );
-                    ui.add_space(3.0);
-                    ui.label(
-                        RichText::new(format!(
-                            "{} / {}",
-                            format_bytes(used),
-                            format_bytes(dev.total_bytes)
-                        ))
-                        .size(11.0)
-                        .color(TEXT_MUTED),
-                    );
-                } else if dev.total_bytes > 0 {
-                    ui.label(
-                        RichText::new(format_bytes(dev.total_bytes))
-                            .size(11.5)
-                            .color(TEXT_MUTED),
-                    );
-                } else {
-                    ui.label(RichText::new(&dev.raw_device_path).size(11.0).color(TEXT_MUTED));
-                }
-            });
-
-        let click = frame_resp.response.interact(egui::Sense::click());
-        if click.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-        if click.clicked() {
+        if resp.clicked() {
             self.selected_device_idx = Some(idx);
         }
     }
 
     fn render_open_image_card_slot(&mut self, ui: &mut egui::Ui) {
         let col_w = ui.available_width();
-        let frame_resp = egui::Frame::NONE
-            .fill(BG_SURFACE)
-            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-            .corner_radius(11.0)
-            .inner_margin(egui::Margin::symmetric(14, 12))
-            .show(ui, |ui| {
-                ui.set_width((col_w - 28.0).max(120.0));
-                ui.set_min_height(74.0);
-                ui.vertical_centered(|ui| {
-                    ui.add_space(20.0);
-                    ui.label(
-                        RichText::new(self.lang.open_img_card())
-                            .size(13.0)
-                            .strong()
-                            .color(ACCENT),
-                    );
-                    ui.add_space(2.0);
-                    ui.label(
-                        RichText::new(if self.lang.is_tr() {
-                            "Yönetici izni olmadan doğrudan tarar"
-                        } else {
-                            "Opens directly without Admin rights"
-                        })
-                        .size(11.0)
-                        .color(TEXT_MUTED),
-                    );
-                });
-            });
+        let ctx = ui.ctx().clone();
+        let appear = self.next_card_appear(&ctx);
+        let lang = self.lang;
 
-        let click = frame_resp.response.interact(egui::Sense::click());
-        if click.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-        if click.clicked() {
+        let resp = ui
+            .scope(|ui| {
+                ui.multiply_opacity(appear);
+                animated_card(
+                    ui,
+                    egui::Id::unique("open_image_card_slot"),
+                    false,
+                    BG_SURFACE,
+                    egui::Margin::symmetric(14, 12),
+                    |ui, _| {
+                        ui.set_width((col_w - 28.0).max(120.0));
+                        ui.set_min_height(74.0);
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(20.0);
+                            ui.label(
+                                RichText::new(lang.open_img_card())
+                                    .size(13.0)
+                                    .strong()
+                                    .color(ACCENT),
+                            );
+                            ui.add_space(2.0);
+                            ui.label(
+                                RichText::new(if lang.is_tr() {
+                                    "Yönetici izni olmadan doğrudan tarar"
+                                } else {
+                                    "Opens directly without Admin rights"
+                                })
+                                .size(11.0)
+                                .color(TEXT_MUTED),
+                            );
+                        });
+                    },
+                )
+            })
+            .inner;
+
+        if resp.clicked() {
             self.open_image_dialog();
         }
     }
 
     fn render_open_image_card_wide(&mut self, ui: &mut egui::Ui, max_w: f32) {
-        let frame_resp = egui::Frame::NONE
-            .fill(BG_SURFACE)
-            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-            .corner_radius(11.0)
-            .inner_margin(egui::Margin::symmetric(16, 12))
-            .show(ui, |ui| {
-                ui.set_width((max_w - 32.0).max(120.0));
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(self.lang.open_img_card())
-                            .size(13.0)
-                            .strong()
-                            .color(ACCENT),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(if self.lang.is_tr() {
-                                "Yönetici izni olmadan doğrudan açılır"
-                            } else {
-                                "Opens directly without Admin rights"
-                            })
-                            .size(11.5)
-                            .color(TEXT_MUTED),
-                        );
-                    });
-                });
-            });
+        let ctx = ui.ctx().clone();
+        let appear = self.next_card_appear(&ctx);
+        let lang = self.lang;
 
-        let click = frame_resp.response.interact(egui::Sense::click());
-        if click.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-        if click.clicked() {
+        let resp = ui
+            .scope(|ui| {
+                ui.multiply_opacity(appear);
+                animated_card(
+                    ui,
+                    egui::Id::unique("open_image_card_wide"),
+                    false,
+                    BG_SURFACE,
+                    egui::Margin::symmetric(16, 12),
+                    |ui, _| {
+                        ui.set_width((max_w - 32.0).max(120.0));
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(lang.open_img_card())
+                                    .size(13.0)
+                                    .strong()
+                                    .color(ACCENT),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(if lang.is_tr() {
+                                        "Yönetici izni olmadan doğrudan açılır"
+                                    } else {
+                                        "Opens directly without Admin rights"
+                                    })
+                                    .size(11.5)
+                                    .color(TEXT_MUTED),
+                                );
+                            });
+                        });
+                    },
+                )
+            })
+            .inner;
+
+        if resp.clicked() {
             self.open_image_dialog();
         }
     }
@@ -1251,26 +1327,12 @@ impl OpenRecoverApp {
                     }
 
                     let stage_txt = self.lang.localize_stage(&self.scan_stage);
-                    ui.label(
-                        RichText::new(&stage_txt)
-                            .size(18.0)
-                            .strong()
-                            .color(TEXT_PRI),
-                    );
-                    ui.add_space(14.0);
-
                     ui.horizontal(|ui| {
-                        let bar_w = (ui.available_width() - 48.0).max(160.0);
-                        ui.add(
-                            egui::ProgressBar::new(self.scan_fraction)
-                                .desired_width(bar_w)
-                                .desired_height(10.0)
-                                .corner_radius(5.0)
-                                .fill(ACCENT),
-                        );
+                        ui.add(egui::Spinner::new().size(18.0).color(ACCENT));
+                        ui.add_space(4.0);
                         ui.label(
-                            RichText::new(format!("{:.0}%", self.scan_fraction * 100.0))
-                                .size(12.5)
+                            RichText::new(&stage_txt)
+                                .size(18.0)
                                 .strong()
                                 .color(TEXT_PRI),
                         );
@@ -1278,12 +1340,40 @@ impl OpenRecoverApp {
                     ui.add_space(14.0);
 
                     ui.horizontal(|ui| {
+                        let bar_w = (ui.available_width() - 48.0).max(160.0);
+                        let shown = smooth_progress_bar(
+                            ui,
+                            egui::Id::unique(("scan_progress", self.view_changed_at.to_bits())),
+                            self.scan_fraction,
+                            bar_w,
+                            10.0,
+                            true,
+                        );
+                        ui.label(
+                            RichText::new(format!("{:.0}%", shown * 100.0))
+                                .size(12.5)
+                                .strong()
+                                .color(TEXT_PRI),
+                        );
+                    });
+                    ui.add_space(14.0);
+
+                    // Counter rolls up toward the real number instead of jumping.
+                    let found_shown = ui
+                        .ctx()
+                        .animate_value_with_time(
+                            egui::Id::unique(("scan_found_counter", self.view_changed_at.to_bits())),
+                            self.scan_found as f32,
+                            0.45,
+                        )
+                        .round() as usize;
+                    ui.horizontal(|ui| {
                         pill_badge(
                             ui,
                             &if self.lang.is_tr() {
-                                format!("Bulunan: {} dosya", self.scan_found)
+                                format!("Bulunan: {} dosya", found_shown)
                             } else {
-                                format!("Found: {} files", self.scan_found)
+                                format!("Found: {} files", found_shown)
                             },
                             EMERALD,
                             EMERALD_SOFT,
@@ -1527,7 +1617,15 @@ impl OpenRecoverApp {
                 .corner_radius(10.0)
                 .inner_margin(egui::Margin::same(8))
                 .show(ui, |ui| {
+                    // Rows fade back in after a search / category / folder filter change.
+                    let refilter = time_progress(ctx, self.filters_changed_at, 0.22);
+                    if refilter < 1.0 {
+                        ui.multiply_opacity(0.35 + 0.65 * refilter);
+                    }
                     ui.vertical(|ui| {
+                        // Selectable labels swallow clicks on the file name / size text,
+                        // so a row only opened when clicking its empty space.
+                        ui.style_mut().interaction.selectable_labels = false;
                         ui.set_width((ui.available_width() - 16.0).max(200.0));
                         ui.set_height((avail_h - 18.0).max(140.0));
 
@@ -1618,18 +1716,20 @@ impl OpenRecoverApp {
         });
     }
 
-    fn render_preview_drawer(&mut self, ui: &mut egui::Ui) {
+    fn render_preview_drawer(&mut self, ui: &mut egui::Ui, open: &mut bool) {
+        let ctx = ui.ctx().clone();
         egui::Panel::right("preview_drawer")
             .default_size(285.0)
             .min_size(240.0)
             .max_size(460.0)
+            .drag_to_open(false)
             .frame(
                 egui::Frame::NONE
                     .fill(BG_SURFACE)
                     .stroke(Stroke::new(1.0, BORDER_SUBTLE))
                     .inner_margin(egui::Margin::same(14)),
             )
-            .show(ui, |ui| {
+            .show_collapsible(ui, open, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(self.lang.preview_title())
@@ -1639,15 +1739,22 @@ impl OpenRecoverApp {
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if subtle_button(ui, "×").clicked() {
+                            // Keep `preview` so the drawer slides out with its content intact.
                             self.focused_entry_idx = None;
-                            self.preview = PreviewData::None;
                         }
                     });
                 });
 
                 ui.add_space(10.0);
 
-                if let Some(idx) = self.focused_entry_idx {
+                // New file selected: details and preview fade + rise in.
+                let swap = time_progress(&ctx, self.preview_changed_at, ANIM_MED);
+                if swap < 1.0 {
+                    ui.multiply_opacity(swap);
+                    ui.add_space((1.0 - swap) * 8.0);
+                }
+
+                if let Some(idx) = self.focused_entry_idx.or(self.drawer_last_idx) {
                     if let Some(entry) = self.entries.get(idx) {
                         egui::Frame::NONE
                             .fill(BG_SUBTLE)
@@ -1750,15 +1857,17 @@ impl OpenRecoverApp {
             });
     }
 
-    fn render_bottom_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    fn render_bottom_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, open: &mut bool) {
         egui::Panel::bottom("bottom_bar")
+            .resizable(false)
+            .drag_to_open(false)
             .frame(
                 egui::Frame::NONE
                     .fill(BG_SURFACE)
                     .stroke(Stroke::new(1.0, BORDER_SUBTLE))
                     .inner_margin(egui::Margin::symmetric(18, 10)),
             )
-            .show(ui, |ui| {
+            .show_collapsible(ui, open, |ui| {
                 let same_vol = self
                     .selected_device_idx
                     .and_then(|i| self.devices.get(i))
@@ -1777,8 +1886,15 @@ impl OpenRecoverApp {
                     ui.add_space(6.0);
                 }
 
+                let done_t = ctx.animate_bool_with_time(
+                    egui::Id::unique("recover_summary_anim"),
+                    self.recover_summary.is_some(),
+                    0.45,
+                );
                 if let Some(ref sum) = self.recover_summary {
                     ui.horizontal(|ui| {
+                        ui.multiply_opacity(done_t);
+                        success_check(ui, done_t);
                         let msg = if self.lang.is_tr() {
                             format!(
                                 "Kurtarıldı: {} sağlam ({}) · {} sıfır bayt · {} TRIM ayrıldı · {} hata ({:.1} sn)",
@@ -1866,11 +1982,13 @@ impl OpenRecoverApp {
                                     .strong()
                                     .color(TEXT_PRI),
                             );
-                            ui.add(
-                                egui::ProgressBar::new(frac)
-                                    .desired_width(150.0)
-                                    .desired_height(8.0)
-                                    .fill(ACCENT),
+                            smooth_progress_bar(
+                                ui,
+                                egui::Id::unique(("recover_progress", self.recover_total)),
+                                frac,
+                                150.0,
+                                8.0,
+                                true,
                             );
                         } else {
                             let can_recover = self.selected_count > 0
@@ -1943,19 +2061,162 @@ fn pill_badge(ui: &mut egui::Ui, text: &str, fg: Color32, fill: Color32, border:
         });
 }
 
-fn pill_button(ui: &mut egui::Ui, active: bool, label: &str) -> egui::Response {
-    let fill = if active { ACCENT_SOFT } else { Color32::TRANSPARENT };
-    let stroke = if active {
-        Stroke::new(1.0, ACCENT_BORDER)
-    } else {
-        Stroke::NONE
+/// Eased 0..=1 progress of a time-based animation that started at `start`
+/// (seconds, `ctx.input(|i| i.time)`). Keeps repainting until it finishes.
+fn time_progress(ctx: &egui::Context, start: f64, duration: f32) -> f32 {
+    let now = ctx.input(|i| i.time);
+    let t = ((now - start) as f32 / duration).clamp(0.0, 1.0);
+    if t < 1.0 {
+        ctx.request_repaint();
+    }
+    egui::emath::easing::cubic_out(t)
+}
+
+/// A clickable card whose fill, border and warm drop shadow ease in on hover,
+/// press and selection. `add_contents` receives the eased selection amount.
+fn animated_card(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    selected: bool,
+    base_fill: Color32,
+    margin: egui::Margin,
+    add_contents: impl FnOnce(&mut egui::Ui, f32),
+) -> egui::Response {
+    let ctx = ui.ctx().clone();
+    let sel_t = ctx.animate_bool_with_time(id.with("sel"), selected, ANIM_MED);
+
+    // Reserve the widest stroke up front so the layout never jumps.
+    let mut prepared = egui::Frame::NONE
+        .stroke(Stroke::new(1.5, BORDER_SUBTLE))
+        .corner_radius(11.0)
+        .inner_margin(margin)
+        .begin(ui);
+    add_contents(&mut prepared.content_ui, sel_t);
+    let resp = prepared.allocate_space(ui).interact(egui::Sense::click());
+
+    let hover_t = ctx.animate_bool_with_time(id.with("hover"), resp.hovered(), ANIM_FAST);
+    let press_t =
+        ctx.animate_bool_with_time(id.with("press"), resp.is_pointer_button_down_on(), 0.08);
+    let lift = hover_t * (1.0 - 0.7 * press_t);
+
+    prepared.frame.fill = base_fill
+        .lerp_to_gamma(BG_CARD_HOVER, hover_t * 0.6)
+        .lerp_to_gamma(ACCENT_SOFT, sel_t);
+    prepared.frame.stroke = Stroke::new(
+        1.0 + 0.5 * sel_t,
+        BORDER_SUBTLE
+            .lerp_to_gamma(ACCENT_BORDER, hover_t)
+            .lerp_to_gamma(ACCENT, sel_t),
+    );
+    prepared.frame.shadow = egui::Shadow {
+        offset: [0, (1.0 + 4.0 * lift).round() as i8],
+        blur: (3.0 + 14.0 * lift + 6.0 * sel_t).round() as u8,
+        spread: 0,
+        color: Color32::from_rgba_unmultiplied(
+            234,
+            88,
+            12,
+            (5.0 + 30.0 * lift + 18.0 * sel_t).round() as u8,
+        ),
     };
-    let fg = if active { ACCENT } else { TEXT_SEC };
+    prepared.paint(ui);
+
+    if resp.hovered() {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+/// Soft highlight band sweeping across a filled progress bar.
+fn paint_shimmer(ui: &egui::Ui, fill_rect: egui::Rect) {
+    if fill_rect.width() < 24.0 {
+        return;
+    }
+    let time = ui.input(|i| i.time);
+    let band_w = 70.0f32;
+    let travel = fill_rect.width() + band_w * 2.0;
+    let phase = ((time * 0.7).fract() as f32) * travel;
+    let x0 = fill_rect.left() - band_w + phase;
+
+    let clip = fill_rect.shrink2(Vec2::new(fill_rect.height() * 0.5, 0.0));
+    let painter = ui.painter().with_clip_rect(clip);
+    let clear = Color32::from_white_alpha(0);
+    let bright = Color32::from_white_alpha(90);
+    let mut mesh = egui::Mesh::default();
+    let (top, bot) = (fill_rect.top(), fill_rect.bottom());
+    for (x, c) in [(x0, clear), (x0 + band_w * 0.5, bright), (x0 + band_w, clear)] {
+        mesh.colored_vertex(egui::pos2(x, top), c);
+        mesh.colored_vertex(egui::pos2(x, bot), c);
+    }
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(1, 2, 3);
+    mesh.add_triangle(2, 3, 4);
+    mesh.add_triangle(3, 4, 5);
+    painter.add(egui::Shape::mesh(mesh));
+    ui.ctx().request_repaint();
+}
+
+/// Rounded progress bar that eases toward `target` and shimmers while `busy`.
+fn smooth_progress_bar(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    target: f32,
+    width: f32,
+    height: f32,
+    busy: bool,
+) -> f32 {
+    let shown = ui
+        .ctx()
+        .animate_value_with_time(id, target.clamp(0.0, 1.0), 0.35);
+    let resp = ui.add(
+        egui::ProgressBar::new(shown)
+            .desired_width(width)
+            .desired_height(height)
+            .corner_radius(height * 0.5)
+            .fill(ACCENT),
+    );
+    if busy {
+        let mut fill_rect = resp.rect;
+        fill_rect.set_width(resp.rect.width() * shown);
+        paint_shimmer(ui, fill_rect);
+    }
+    shown
+}
+
+/// Green check badge that pops in with a slight overshoot.
+fn success_check(ui: &mut egui::Ui, t: f32) {
+    let size = 18.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
+    let scale = egui::emath::easing::back_out(t.clamp(0.0, 1.0));
+    if scale <= 0.0 {
+        return;
+    }
+    let c = rect.center();
+    let r = size * 0.5 * scale;
+    let p = ui.painter();
+    p.circle_filled(c, r, EMERALD);
+    let pts = vec![
+        c + Vec2::new(-0.42, 0.02) * r,
+        c + Vec2::new(-0.12, 0.32) * r,
+        c + Vec2::new(0.45, -0.30) * r,
+    ];
+    p.add(egui::Shape::line(pts, Stroke::new(2.0 * scale.min(1.0), Color32::WHITE)));
+}
+
+/// Segmented-control pill whose highlight fades in/out when it becomes active.
+fn pill_button(ui: &mut egui::Ui, active: bool, label: &str) -> egui::Response {
+    let id = ui.make_persistent_id(("pill", label));
+    let t = ui.ctx().animate_bool_with_time(id, active, ANIM_MED);
     ui.add(
-        egui::Button::new(RichText::new(label).size(12.0).strong().color(fg))
-            .fill(fill)
-            .stroke(stroke)
-            .corner_radius(7.0),
+        egui::Button::new(
+            RichText::new(label)
+                .size(12.0)
+                .strong()
+                .color(TEXT_SEC.lerp_to_gamma(ACCENT, t)),
+        )
+        .fill(Color32::TRANSPARENT.lerp_to_gamma(ACCENT_SOFT, t))
+        .stroke(Stroke::new(1.0, Color32::TRANSPARENT.lerp_to_gamma(ACCENT_BORDER, t)))
+        .corner_radius(7.0),
     )
 }
 
@@ -1975,32 +2236,76 @@ fn primary_cta_button(
     fill: Color32,
     min_size: Vec2,
 ) -> egui::Response {
-    let bg = if enabled { fill } else { BG_SUBTLE };
-    let fg = if enabled { Color32::WHITE } else { TEXT_MUTED };
-    ui.add_enabled(
+    // Stable across label changes such as "Recover (3) →".
+    let id = ui.next_auto_id().with("cta_anim");
+    let ctx = ui.ctx().clone();
+    let en_t = ctx.animate_bool_with_time(id.with("enabled"), enabled, ANIM_MED);
+    let hover_t = ctx.animate_bool_with_time(
+        id.with("hover"),
+        enabled && ctx.read_response(ui.next_auto_id()).is_some_and(|r| r.hovered()),
+        ANIM_FAST,
+    );
+
+    let bg = BG_SUBTLE.lerp_to_gamma(fill, en_t);
+    let bg = bg.lerp_to_gamma(Color32::from_rgb(249, 115, 22), hover_t * 0.55);
+    let fg = TEXT_MUTED.lerp_to_gamma(Color32::WHITE, en_t);
+    let stroke = Stroke::new(1.0, BORDER_SUBTLE.lerp_to_gamma(fill, en_t));
+
+    // Warm glow painted behind the button on hover.
+    let glow_idx = ui.painter().add(egui::Shape::Noop);
+    let resp = ui.add_enabled(
         enabled,
         egui::Button::new(RichText::new(label).size(13.0).strong().color(fg))
             .fill(bg)
-            .stroke(if enabled {
-                Stroke::NONE
-            } else {
-                Stroke::new(1.0, BORDER_SUBTLE)
-            })
+            .stroke(stroke)
             .corner_radius(9.0)
             .min_size(min_size),
-    )
+    );
+    if hover_t > 0.0 {
+        let glow = egui::Shadow {
+            offset: [0, (2.0 + 2.0 * hover_t).round() as i8],
+            blur: (6.0 + 12.0 * hover_t).round() as u8,
+            spread: 0,
+            color: Color32::from_rgba_unmultiplied(234, 88, 12, (80.0 * hover_t) as u8),
+        };
+        ui.painter()
+            .set(glow_idx, glow.as_shape(resp.rect, CornerRadius::same(9)));
+    }
+    if resp.hovered() && enabled {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
 }
 
-fn render_brand_mark(ui: &mut egui::Ui, size: f32) {
+/// Brand mark; while `busy` the inner ring turns into a rotating arc.
+fn render_brand_mark(ui: &mut egui::Ui, size: f32, busy: bool) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
+    let busy_t = ui
+        .ctx()
+        .animate_bool_with_time(egui::Id::unique("brand_busy"), busy, ANIM_MED);
     let p = ui.painter();
     p.rect_filled(rect, 7.0, ACCENT);
-    p.circle_stroke(
-        rect.center(),
-        size * 0.27,
-        Stroke::new(2.0, Color32::WHITE),
-    );
-    p.circle_filled(rect.center(), size * 0.10, Color32::from_rgb(255, 237, 213));
+    let c = rect.center();
+    let r = size * 0.27;
+    let ring = Stroke::new(2.0, Color32::WHITE);
+    if busy_t <= 0.0 {
+        p.circle_stroke(c, r, ring);
+    } else {
+        let time = ui.input(|i| i.time) as f32;
+        let start = time * 5.0;
+        // Arc shrinks from a full circle to 3/4 as busy_t rises.
+        let sweep = std::f32::consts::TAU * (1.0 - 0.25 * busy_t);
+        let n = 28;
+        let pts: Vec<egui::Pos2> = (0..=n)
+            .map(|i| {
+                let a = start + sweep * i as f32 / n as f32;
+                c + Vec2::new(a.cos(), a.sin()) * r
+            })
+            .collect();
+        p.add(egui::Shape::line(pts, ring));
+        ui.ctx().request_repaint();
+    }
+    p.circle_filled(c, size * 0.10, Color32::from_rgb(255, 237, 213));
 }
 
 fn health_color(h: FileHealth) -> Color32 {
@@ -2085,6 +2390,8 @@ fn apply_theme(ctx: &egui::Context) {
         style.spacing.item_spacing = Vec2::new(8.0, 6.0);
         style.spacing.button_padding = Vec2::new(11.0, 5.5);
         style.spacing.scroll.bar_width = 7.0;
+        // Default (1/12 s) makes panel slides and collapsing headers look instant.
+        style.animation_time = 0.22;
 
         let v = &mut style.visuals;
         *v = egui::Visuals::light();

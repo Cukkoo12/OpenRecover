@@ -3,6 +3,7 @@ pub mod device;
 pub mod fat;
 pub mod ntfs;
 pub mod recover;
+pub mod recycle;
 pub mod types;
 
 use std::collections::BTreeMap;
@@ -157,6 +158,9 @@ pub fn run_scan(
             }
         }
     }
+
+    // Emptied Recycle Bin: "$RAB12CD.jpg" -> "_RecycleBin/C/Users/.../holiday.jpg".
+    recycle::restore_recycle_bin_names(dev.as_ref(), &mut all_entries);
 
     if matches!(mode, ScanMode::DeepCarve | ScanMode::Combined) {
         match carver::scan_carve(&dev, cancel, progress_cb) {

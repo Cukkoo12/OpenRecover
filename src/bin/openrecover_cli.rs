@@ -170,14 +170,18 @@ fn main() {
                             }
                         });
                         println!(
-                            "Recovered: intact={}, zero={}, trimmed_sep={}, err={}, bytes={}, dest={}",
+                            "Recovered: intact={}, partial={}, zero={}, trimmed_sep={}, err={}, bytes={}, dest={}",
                             sum.recovered_intact,
+                            sum.recovered_partial,
                             sum.recovered_zero_size,
                             sum.separated_trimmed,
                             sum.skipped_errors,
                             format_bytes(sum.bytes_written),
                             sum.dest_dir
                         );
+                        if let Some(report) = &sum.report_path {
+                            println!("Report: {}", report);
+                        }
                     } else {
                         for e in matched.iter().take(30) {
                             println!(

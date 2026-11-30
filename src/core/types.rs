@@ -304,9 +304,13 @@ pub enum RecoverEvent {
 #[derive(Debug, Clone, Default)]
 pub struct RecoverSummary {
     pub recovered_intact: usize,
+    /// Written, but the device returned fewer bytes than the file size.
+    pub recovered_partial: usize,
     pub recovered_zero_size: usize,
     pub separated_trimmed: usize,
     pub skipped_errors: usize,
+    /// CSV listing every file's outcome, written into the destination folder.
+    pub report_path: Option<String>,
     pub bytes_written: u64,
     pub dest_dir: String,
     pub elapsed_secs: f64,

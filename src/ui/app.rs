@@ -1930,9 +1930,10 @@ impl OpenRecoverApp {
                         success_check(ui, done_t);
                         let msg = if self.lang.is_tr() {
                             format!(
-                                "Kurtarıldı: {} sağlam ({}) · {} sıfır bayt · {} TRIM ayrıldı · {} hata ({:.1} sn)",
+                                "Kurtarıldı: {} sağlam ({}) · {} eksik · {} sıfır bayt · {} TRIM ayrıldı · {} hata ({:.1} sn)",
                                 sum.recovered_intact,
                                 format_bytes(sum.bytes_written),
+                                sum.recovered_partial,
                                 sum.recovered_zero_size,
                                 sum.separated_trimmed,
                                 sum.skipped_errors,
@@ -1940,21 +1941,35 @@ impl OpenRecoverApp {
                             )
                         } else {
                             format!(
-                                "Recovered: {} intact ({}) · {} zero-byte · {} TRIM separated · {} errors ({:.1}s)",
+                                "Recovered: {} intact ({}) · {} partial · {} zero-byte · {} TRIM separated · {} errors ({:.1}s)",
                                 sum.recovered_intact,
                                 format_bytes(sum.bytes_written),
+                                sum.recovered_partial,
                                 sum.recovered_zero_size,
                                 sum.separated_trimmed,
                                 sum.skipped_errors,
                                 sum.elapsed_secs
                             )
                         };
-                        ui.colored_label(EMERALD, RichText::new(msg).size(12.5).strong());
+                        let problems = sum.recovered_partial + sum.skipped_errors;
+                        let color = if problems > 0 { AMBER } else { EMERALD };
+                        ui.colored_label(color, RichText::new(msg).size(12.5).strong());
                         if subtle_button(ui, self.lang.btn_open_dest()).clicked() {
                             #[cfg(windows)]
                             let _ = std::process::Command::new("explorer")
                                 .arg(&sum.dest_dir)
                                 .spawn();
+                        }
+                        if let Some(report) = &sum.report_path {
+                            let label = if self.lang.is_tr() { "Raporu Aç" } else { "Open Report" };
+                            if subtle_button(ui, label)
+                                .on_hover_text(report.as_str())
+                                .clicked()
+                            {
+                                // Opens the CSV in the default app (usually Excel).
+                                #[cfg(windows)]
+                                let _ = std::process::Command::new("explorer").arg(report).spawn();
+                            }
                         }
                     });
                     ui.add_space(6.0);

@@ -1,6 +1,6 @@
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 
 use crate::core::device::BlockDevice;
 use crate::core::types::{
@@ -272,7 +272,138 @@ fn carve_zip_size(dev: &dyn BlockDevice, start: u64) -> Option<u64> {
     None
 }
 
+/// A signature hit found by a worker: offset, extension, folder label, carved size.
+type Hit = (u64, &'static str, &'static str, u64);
+
+/// Checks a single sector start for a known file signature and, if found, works out
+/// the carved size. `sec` holds the bytes from `abs_off` onward (at least 64 bytes).
+fn detect_at(
+    dev: &dyn BlockDevice,
+    sec: &[u8],
+    abs_off: u64,
+    total: u64,
+) -> Option<(&'static str, &'static str, u64)> {
+    if sec.starts_with(b"\xFF\xD8\xFF") {
+        carve_jpeg_size(dev, abs_off).map(|s| ("jpg", "JPG", s))
+    } else if sec.starts_with(b"\x89PNG\r\n\x1a\n") {
+        carve_png_size(dev, abs_off).map(|s| ("png", "PNG", s))
+    } else if sec.starts_with(b"GIF87a") || sec.starts_with(b"GIF89a") {
+        carve_marker_end(dev, abs_off, b"\x00;", 0, MAX_CARVE_IMAGE).map(|s| ("gif", "GIF", s))
+    } else if sec.starts_with(b"BM") && sec.len() >= 18 {
+        let bmp_sz = u32::from_le_bytes(sec[2..6].try_into().unwrap()) as u64;
+        let dib_sz = u32::from_le_bytes(sec[14..18].try_into().unwrap());
+        if matches!(dib_sz, 12 | 40 | 52 | 56 | 108 | 124)
+            && bmp_sz > 64
+            && bmp_sz <= MAX_CARVE_IMAGE
+            && abs_off + bmp_sz <= total
+        {
+            Some(("bmp", "BMP", bmp_sz))
+        } else {
+            None
+        }
+    } else if sec.starts_with(b"RIFF") {
+        carve_riff_size(sec)
+    } else if sec.len() >= 12 && &sec[4..8] == b"ftyp" {
+        carve_mp4_size(dev, abs_off).map(|s| ("mp4", "MP4", s))
+    } else if sec.starts_with(b"%PDF-") {
+        carve_marker_end(dev, abs_off, b"%%EOF", 2, MAX_CARVE_DOC).map(|s| ("pdf", "PDF", s))
+    } else if sec.starts_with(b"PK\x03\x04") {
+        carve_zip_size(dev, abs_off).map(|s| ("zip", "ZIP", s))
+    } else if sec.starts_with(b"SQLite format 3\0") {
+        carve_sqlite_size(sec, total, abs_off).map(|s| ("sqlite", "SQLite", s))
+    } else {
+        None
+    }
+}
+
+/// Scans every sector start of one block read from `block_off` and records each hit.
+fn scan_block(
+    dev: &dyn BlockDevice,
+    block_off: u64,
+    buf: &[u8],
+    step: usize,
+    total: u64,
+    cancel: &AtomicBool,
+    hits: &mut Vec<Hit>,
+    hit_count: &AtomicUsize,
+) {
+    let mut in_buf = 0usize;
+    while in_buf + 64 <= buf.len() {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        let sec = &buf[in_buf..];
+        if !is_sector_zero(&sec[..sec.len().min(step)]) {
+            let abs_off = block_off + in_buf as u64;
+            if let Some((ext, folder, size)) = detect_at(dev, sec, abs_off, total) {
+                hits.push((abs_off, ext, folder, size));
+                hit_count.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        in_buf += step;
+    }
+}
+
+/// Keeps hits in disk order and drops any that start inside a file already carved
+/// (e.g. EXIF thumbnails inside a JPEG), matching a front-to-back sequential scan.
+fn select_hits(mut hits: Vec<Hit>, step: usize) -> Vec<Hit> {
+    hits.sort_unstable_by_key(|h| h.0);
+    let step = step as u64;
+    let mut next_allowed = 0u64;
+    let mut kept = Vec::with_capacity(hits.len());
+    for h in hits {
+        if h.0 < next_allowed {
+            continue;
+        }
+        let advance = h.3.div_ceil(step).max(1) * step;
+        next_allowed = h.0 + advance;
+        kept.push(h);
+    }
+    kept
+}
+
+fn hit_to_entry(seq: usize, (abs_off, ext, folder, size): Hit) -> RecoveredEntry {
+    let name = format!("carved_{:06}.{}", seq, ext);
+    let rel_path = format!("_DeepCarve/{}/{}", folder, name);
+    let folder_path = format!("_DeepCarve/{}", folder);
+    RecoveredEntry {
+        id: 1_000_000_000u64 + (seq as u64 - 1),
+        name,
+        rel_path_lower: rel_path.to_ascii_lowercase(),
+        rel_path,
+        folder_path,
+        ext: ext.to_string(),
+        size,
+        modified_unix: 0,
+        fs_kind: FileSystemKind::RawCarved,
+        health: FileHealth::Intact,
+        category: FileCategory::from_ext(ext),
+        source_desc: format!("Carved @ 0x{:X}", abs_off),
+        payload: FilePayload::Extents {
+            runs: vec![(Some(abs_off), size)],
+            unit_bytes: 1,
+            file_size: size,
+            compressed: false,
+            compression_unit_bytes: 0,
+        },
+    }
+}
+
+/// Number of signature-scanning workers. One extra thread does the sequential reads.
+fn carve_workers() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .saturating_sub(1)
+        .clamp(1, 7)
+}
+
 /// Deep sector-aligned signature scanner across any disk, partition, or raw `.img` file.
+///
+/// Pipeline: one reader thread streams the device front-to-back in `SCAN_BLOCK`
+/// chunks (keeps HDD access sequential), worker threads search each chunk for
+/// signatures and size the hits, and the calling thread reports progress. Hits are
+/// then filtered in disk order so results match a single-threaded scan.
 pub fn scan_carve(
     dev: &Arc<dyn BlockDevice>,
     cancel: &AtomicBool,
@@ -280,128 +411,87 @@ pub fn scan_carve(
 ) -> io::Result<(Vec<RecoveredEntry>, Vec<String>)> {
     let total = dev.total_size();
     let step = dev.sector_size().max(512) as usize;
-    let mut entries = Vec::new();
-    let warnings = Vec::new();
-    let mut offset = 0u64;
-    let mut id_counter = 1_000_000_000u64;
-    let mut file_seq = 1usize;
+    let workers = carve_workers();
 
-    while offset < total {
-        if cancel.load(Ordering::Relaxed) {
-            break;
-        }
-        let read_len = SCAN_BLOCK.min((total - offset) as usize);
-        let buf = dev.read_at(offset, read_len)?;
-        if buf.is_empty() {
-            break;
-        }
+    let scanned = AtomicU64::new(0);
+    let hit_count = AtomicUsize::new(0);
+    let read_error: Mutex<Option<io::Error>> = Mutex::new(None);
+    // Bounded queue caps memory at roughly (2 * workers + 1) blocks in flight.
+    let (block_tx, block_rx) = mpsc::sync_channel::<(u64, Vec<u8>)>(workers);
+    let block_rx = Mutex::new(block_rx);
+    let dev_ref: &dyn BlockDevice = dev.as_ref();
 
-        let mut in_buf = 0usize;
-        while in_buf + 64 <= buf.len() {
-            if cancel.load(Ordering::Relaxed) {
-                break;
-            }
-            let sec = &buf[in_buf..];
-            let sec_slice = &sec[..sec.len().min(step)];
-            if is_sector_zero(sec_slice) {
-                in_buf += step;
-                continue;
-            }
-
-            let abs_off = offset + in_buf as u64;
-            let detected: Option<(&'static str, &'static str, u64)> =
-                if sec.starts_with(b"\xFF\xD8\xFF") {
-                    carve_jpeg_size(dev.as_ref(), abs_off).map(|s| ("jpg", "JPG", s))
-                } else if sec.starts_with(b"\x89PNG\r\n\x1a\n") {
-                    carve_png_size(dev.as_ref(), abs_off).map(|s| ("png", "PNG", s))
-                } else if sec.starts_with(b"GIF87a") || sec.starts_with(b"GIF89a") {
-                    carve_marker_end(dev.as_ref(), abs_off, b"\x00;", 0, MAX_CARVE_IMAGE)
-                        .map(|s| ("gif", "GIF", s))
-                } else if sec.starts_with(b"BM") && sec.len() >= 18 {
-                    let bmp_sz = u32::from_le_bytes(sec[2..6].try_into().unwrap()) as u64;
-                    let dib_sz = u32::from_le_bytes(sec[14..18].try_into().unwrap());
-                    if matches!(dib_sz, 12 | 40 | 52 | 56 | 108 | 124)
-                        && bmp_sz > 64
-                        && bmp_sz <= MAX_CARVE_IMAGE
-                        && abs_off + bmp_sz <= total
-                    {
-                        Some(("bmp", "BMP", bmp_sz))
-                    } else {
-                        None
+    let mut hits: Vec<Hit> = std::thread::scope(|s| {
+        let read_error = &read_error;
+        s.spawn(move || {
+            let mut offset = 0u64;
+            while offset < total && !cancel.load(Ordering::Relaxed) {
+                let read_len = SCAN_BLOCK.min((total - offset) as usize);
+                match dev_ref.read_at(offset, read_len) {
+                    Ok(buf) if !buf.is_empty() => {
+                        let n = buf.len() as u64;
+                        if block_tx.send((offset, buf)).is_err() {
+                            break;
+                        }
+                        offset += n;
                     }
-                } else if sec.starts_with(b"RIFF") {
-                    carve_riff_size(sec)
-                } else if sec.len() >= 12 && &sec[4..8] == b"ftyp" {
-                    carve_mp4_size(dev.as_ref(), abs_off).map(|s| ("mp4", "MP4", s))
-                } else if sec.starts_with(b"%PDF-") {
-                    carve_marker_end(dev.as_ref(), abs_off, b"%%EOF", 2, MAX_CARVE_DOC)
-                        .map(|s| ("pdf", "PDF", s))
-                } else if sec.starts_with(b"PK\x03\x04") {
-                    carve_zip_size(dev.as_ref(), abs_off).map(|s| ("zip", "ZIP", s))
-                } else if sec.starts_with(b"SQLite format 3\0") {
-                    carve_sqlite_size(sec, total, abs_off).map(|s| ("sqlite", "SQLite", s))
-                } else {
-                    None
-                };
-
-            if let Some((ext, folder, size)) = detected {
-                let name = format!("carved_{:06}.{}", file_seq, ext);
-                let rel_path = format!("_DeepCarve/{}/{}", folder, name);
-                let folder_path = format!("_DeepCarve/{}", folder);
-                entries.push(RecoveredEntry {
-                    id: id_counter,
-                    name,
-                    rel_path_lower: rel_path.to_ascii_lowercase(),
-                    rel_path,
-                    folder_path,
-                    ext: ext.to_string(),
-                    size,
-                    modified_unix: 0,
-                    fs_kind: FileSystemKind::RawCarved,
-                    health: FileHealth::Intact,
-                    category: FileCategory::from_ext(ext),
-                    source_desc: format!("Carved @ 0x{:X}", abs_off),
-                    payload: FilePayload::Extents {
-                        runs: vec![(Some(abs_off), size)],
-                        unit_bytes: 1,
-                        file_size: size,
-                        compressed: false,
-                        compression_unit_bytes: 0,
-                    },
-                });
-                id_counter += 1;
-                file_seq += 1;
-
-                // Advance past the carved file aligned to sector boundary
-                let advance = (((size as usize) + step - 1) / step) * step;
-                if in_buf + advance < buf.len() {
-                    in_buf += advance.max(step);
-                } else {
-                    offset = abs_off + advance as u64;
-                    in_buf = buf.len();
-                    break;
+                    Ok(_) => break,
+                    Err(e) => {
+                        *read_error.lock().unwrap() = Some(e);
+                        break;
+                    }
                 }
-            } else {
-                in_buf += step;
             }
-        }
-
-        if in_buf >= buf.len() && offset + buf.len() as u64 > offset {
-            let next_off = offset + buf.len() as u64;
-            if next_off > offset {
-                offset = next_off;
-            }
-        }
-
-        progress_cb(ScanEvent::Progress {
-            stage: "Deep Carving".to_string(),
-            fraction: (offset.min(total) as f32 / total.max(1) as f32),
-            found_count: entries.len(),
-            detail: format!("{}/{} MB", offset / (1024 * 1024), total / (1024 * 1024)),
+            // Dropping the sender lets workers drain the queue and exit.
         });
-    }
 
-    Ok((entries, warnings))
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let (block_rx, scanned, hit_count) = (&block_rx, &scanned, &hit_count);
+                s.spawn(move || {
+                    let mut local = Vec::new();
+                    loop {
+                        let msg = block_rx.lock().unwrap().recv();
+                        let Ok((off, buf)) = msg else { break };
+                        scan_block(dev_ref, off, &buf, step, total, cancel, &mut local, hit_count);
+                        scanned.fetch_add(buf.len() as u64, Ordering::Relaxed);
+                    }
+                    local
+                })
+            })
+            .collect();
+
+        let report = |cb: &mut dyn FnMut(ScanEvent)| {
+            let done = scanned.load(Ordering::Relaxed).min(total);
+            cb(ScanEvent::Progress {
+                stage: "Deep Carving".to_string(),
+                fraction: done as f32 / total.max(1) as f32,
+                found_count: hit_count.load(Ordering::Relaxed),
+                detail: format!("{}/{} MB", done / (1024 * 1024), total / (1024 * 1024)),
+            });
+        };
+        while !handles.iter().all(|h| h.is_finished()) {
+            report(progress_cb);
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+        report(progress_cb);
+
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap_or_default())
+            .collect()
+    });
+
+    if let Some(e) = read_error.into_inner().unwrap() {
+        return Err(e);
+    }
+    hits = select_hits(hits, step);
+    let entries = hits
+        .into_iter()
+        .enumerate()
+        .map(|(i, h)| hit_to_entry(i + 1, h))
+        .collect();
+    Ok((entries, Vec::new()))
 }
 
 #[cfg(test)]
@@ -467,5 +557,129 @@ mod tests {
         assert_eq!(entries[2].ext, "pdf");
         assert_eq!(entries[2].size, pdf.len() as u64);
         assert_eq!(crate::core::recover::read_entry_bytes(dev.as_ref(), &entries[2], 1024).unwrap(), pdf);
+    }
+
+    /// Minimal valid PNG whose total length is controlled by one IDAT chunk.
+    fn make_png(payload_len: usize) -> Vec<u8> {
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&[0u8; 13 + 4]);
+        png.extend_from_slice(&(payload_len as u32).to_be_bytes());
+        png.extend_from_slice(b"IDAT");
+        png.extend(std::iter::repeat_n(0xA5u8, payload_len));
+        png.extend_from_slice(&[0u8; 4]);
+        png.extend_from_slice(&0u32.to_be_bytes());
+        png.extend_from_slice(b"IEND");
+        png.extend_from_slice(&[0xAE, 0x42, 0x60, 0x82]);
+        png
+    }
+
+    fn make_pdf(body_len: usize) -> Vec<u8> {
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        pdf.extend(std::iter::repeat_n(b'x', body_len));
+        pdf.extend_from_slice(b"\n%%EOF\r\n");
+        pdf
+    }
+
+    fn scan(disk: Vec<u8>) -> Vec<(u64, String, u64)> {
+        let dev: Arc<dyn BlockDevice> = Arc::new(MemDev(disk));
+        let (entries, _) = scan_carve(&dev, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        for (i, e) in entries.iter().enumerate() {
+            assert_eq!(e.name, format!("carved_{:06}.{}", i + 1, e.ext));
+        }
+        entries
+            .iter()
+            .map(|e| match &e.payload {
+                FilePayload::Extents { runs, .. } => (runs[0].0.unwrap(), e.ext.clone(), e.size),
+                _ => unreachable!(),
+            })
+            .collect()
+    }
+
+    /// Straightforward single-threaded reference: visit sector starts front to back
+    /// and jump past every carved file.
+    fn reference_scan(disk: &[u8]) -> Vec<(u64, String, u64)> {
+        let dev = MemDev(disk.to_vec());
+        let total = disk.len() as u64;
+        let mut out = Vec::new();
+        let mut off = 0usize;
+        while off + 64 <= disk.len() {
+            if let Some((ext, _, size)) = detect_at(&dev, &disk[off..], off as u64, total) {
+                out.push((off as u64, ext.to_string(), size));
+                off += (size as usize).div_ceil(512).max(1) * 512;
+            } else {
+                off += 512;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn test_file_crossing_block_boundary_does_not_hide_the_next_one() {
+        // Regression: the old loop skipped an extra SCAN_BLOCK after any file that
+        // ran past the end of a 2 MB read, losing files packed right behind it.
+        let mut disk = vec![0u8; 3 * SCAN_BLOCK];
+        let first = make_png(40_000);
+        let first_off = SCAN_BLOCK - 8 * 512; // starts in block 0, ends in block 1
+        disk[first_off..first_off + first.len()].copy_from_slice(&first);
+        let second = make_pdf(3_000);
+        let second_off = (first_off + first.len()).div_ceil(512) * 512;
+        disk[second_off..second_off + second.len()].copy_from_slice(&second);
+
+        let found = scan(disk);
+        assert_eq!(
+            found,
+            vec![
+                (first_off as u64, "png".to_string(), first.len() as u64),
+                (second_off as u64, "pdf".to_string(), second.len() as u64),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_signature_inside_carved_file_is_not_reported() {
+        // A sector-aligned PNG header inside a PDF body belongs to the PDF.
+        let mut disk = vec![0u8; 64 * 1024];
+        let mut pdf = make_pdf(8 * 512);
+        let inner = make_png(100);
+        pdf[1024..1024 + inner.len()].copy_from_slice(&inner);
+        disk[4096..4096 + pdf.len()].copy_from_slice(&pdf);
+
+        assert_eq!(scan(disk), vec![(4096, "pdf".to_string(), pdf.len() as u64)]);
+    }
+
+    #[test]
+    fn test_parallel_scan_matches_sequential_reference() {
+        // xorshift64: deterministic pseudo-random layouts without extra crates.
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rnd = move |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+
+        for _ in 0..12 {
+            let size = (5 * SCAN_BLOCK) as u64 + rnd(3 * 1024 * 1024) / 512 * 512 + rnd(512);
+            let mut disk = vec![0u8; size as usize];
+            for _ in 0..(20 + rnd(40)) {
+                let file = match rnd(3) {
+                    0 => make_png(rnd(300_000) as usize),
+                    1 => make_pdf(rnd(200_000) as usize),
+                    _ => {
+                        // Noise sector that is non-zero but matches no signature.
+                        vec![0x5Au8; 512]
+                    }
+                };
+                let off = (rnd(size) / 512 * 512) as usize;
+                let end = (off + file.len()).min(disk.len());
+                disk[off..end].copy_from_slice(&file[..end - off]);
+            }
+            let expected = reference_scan(&disk);
+            assert!(!expected.is_empty());
+            assert_eq!(scan(disk), expected);
+        }
     }
 }

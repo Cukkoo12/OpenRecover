@@ -38,7 +38,7 @@ Geliştirirken yapay zekâ desteği (Claude) kullandım ve bunu saklamıyorum. K
 </a>
 
 - **Microsoft Store:** Tek tıkla kurulum ve otomatik güncellemeler için **[Microsoft Store sayfasından](https://apps.microsoft.com/detail/9p7107gzt7rv)** yükleyebilirsiniz.
-- **Taşınabilir Sürüm (Kurulum Gerektirmez):** **[GitHub Releases (v0.1.2)](https://github.com/Cukkoo12/OpenRecover/releases/latest)** sayfasından tek başına çalışan **[openrecover.exe](https://github.com/Cukkoo12/OpenRecover/releases/latest/download/openrecover.exe)** (`~5.9 MB`) dosyasını veya `OpenRecover-v0.1.2-windows-x64.zip` paketini indirebilirsiniz.
+- **Taşınabilir Sürüm (Kurulum Gerektirmez):** **[GitHub Releases (v0.1.3)](https://github.com/Cukkoo12/OpenRecover/releases/latest)** sayfasından tek başına çalışan **[openrecover.exe](https://github.com/Cukkoo12/OpenRecover/releases/latest/download/openrecover.exe)** (`~5.9 MB`) dosyasını veya `OpenRecover-v0.1.3-windows-x64.zip` paketini indirebilirsiniz.
 
 ### Özellikler
 

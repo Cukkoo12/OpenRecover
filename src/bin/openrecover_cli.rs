@@ -3,7 +3,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use openrecover::core::device::{
-    enumerate_devices, inspect_image_file, is_same_volume, open_device_reader,
+    enumerate_devices, inspect_image_file, is_same_volume, locate_folder, open_device_reader,
 };
 use openrecover::core::imaging::create_image;
 use openrecover::core::lost_partitions::{as_devices, find_lost_partitions, probe_at};
@@ -19,6 +19,9 @@ fn print_usage() {
     println!("Usage:");
     println!("  openrecover-cli list");
     println!("  openrecover-cli scan <source> [--mode quick|carve|combined] [--at <offset>] [--filter <substr>] [--out <dest_dir>] [--save <scan.orscan>]");
+    println!(
+        r"  (<source> can also be a folder such as C:\Users\me\Desktop: its drive is scanned, results limited to it)"
+    );
     println!("  openrecover-cli find-partitions <source>");
     println!("  openrecover-cli image <source> <output.img>");
     println!("Examples:");
@@ -207,9 +210,23 @@ fn scan_cmd(args: &[String]) {
         }
     }
 
-    let device = match at {
-        None => resolve_source(src, false),
-        Some(offset) => {
+    // A folder (not a drive root) as source: scan its drive, keep that subtree.
+    let src_path = Path::new(src.as_str());
+    let folder_source = if at.is_none() && src_path.is_dir() {
+        locate_folder(&enumerate_devices(), src_path).filter(|(_, rel)| !rel.is_empty())
+    } else {
+        None
+    };
+    if let Some((_, rel)) = &folder_source {
+        if filter.is_none() {
+            filter = Some(format!("{}/", rel.to_ascii_lowercase()));
+        }
+    }
+
+    let device = match (at, &folder_source) {
+        (None, Some((idx, _))) => enumerate_devices().remove(*idx),
+        (None, None) => resolve_source(src, false),
+        (Some(offset), _) => {
             // A partition found by `find-partitions`: read the parent at that offset.
             let parent = resolve_source(src, true);
             let dev = open_device_reader(&parent).unwrap_or_else(|e| fail(&e.to_string(), 2));

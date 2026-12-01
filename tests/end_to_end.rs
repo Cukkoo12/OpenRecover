@@ -34,6 +34,12 @@ impl Drop for TempDir {
     }
 }
 
+/// Checksum of an 8.3 name, stored in every LFN entry of that file.
+fn sfn_checksum(name: &[u8; 11]) -> u8 {
+    name.iter()
+        .fold(0u8, |sum, &b| sum.rotate_right(1).wrapping_add(b))
+}
+
 /// Deterministic, non-repeating test content.
 fn content(seed: u8, len: usize) -> Vec<u8> {
     (0..len)
@@ -87,6 +93,7 @@ fn fat32_volume() -> (Vec<u8>, Vec<(String, Vec<u8>)>) {
         let mut e = [0u8; 32];
         e[0] = 0xE5;
         e[11] = 0x0F;
+        e[13] = sfn_checksum(b"PHOTO-~1JPG"); // name before the delete
         for (i, u) in part.iter().enumerate() {
             e[slots[i]..slots[i] + 2].copy_from_slice(&u.to_le_bytes());
         }
@@ -176,6 +183,44 @@ fn fat32_image_deleted_files_recover_byte_identical() {
         // FAT stores local time: 12:00 on this machine's clock, as UTC.
         let expected = 1_592_222_400 - local_utc_offset_secs();
         assert_eq!(secs as i64, expected, "{}", name);
+    }
+}
+
+#[test]
+fn combined_scan_of_partitioned_disk_finds_named_files() {
+    // Regression: Combined mode on a whole disk only carved and never read the
+    // partitions' file systems, so files lost their names and folders.
+    let tmp = TempDir::new("combined");
+    let (vol, files) = fat32_volume();
+    let mut disk = vec![0u8; 4 * MIB];
+    let start_lba = (MIB / SECTOR) as u32;
+    disk[446 + 4] = 0x0C; // FAT32 LBA
+    disk[446 + 8..446 + 12].copy_from_slice(&start_lba.to_le_bytes());
+    disk[446 + 12..446 + 16].copy_from_slice(&((vol.len() / SECTOR) as u32).to_le_bytes());
+    disk[510] = 0x55;
+    disk[511] = 0xAA;
+    disk[MIB..MIB + vol.len()].copy_from_slice(&vol);
+    let img = tmp.0.join("disk.img");
+    fs::write(&img, &disk).unwrap();
+
+    let device = inspect_image_file(&img).unwrap().remove(0);
+    assert_eq!(device.fs_kind, FileSystemKind::Fat32); // the partition itself
+    let whole = DeviceInfo {
+        fs_kind: FileSystemKind::Unknown,
+        base_offset: 0,
+        part_length: 0,
+        total_bytes: disk.len() as u64,
+        ..device
+    };
+    let entries = scan(&whole, ScanMode::Combined);
+    for (name, bytes) in &files {
+        let e = entries
+            .iter()
+            .find(|e| e.name.ends_with(name.as_str()))
+            .unwrap_or_else(|| panic!("{} not found by name", name));
+        let dev = open_device_reader(&whole).unwrap();
+        let got = openrecover::core::recover::read_entry_bytes(dev.as_ref(), e, 1 << 20).unwrap();
+        assert_eq!(&got, bytes, "{}", name);
     }
 }
 

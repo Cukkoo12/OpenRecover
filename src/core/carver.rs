@@ -948,7 +948,9 @@ pub fn scan_carve(
                     }
                     Ok(_) => break,
                     Err(e) => {
-                        *read_error.lock().unwrap() = Some(e);
+                        *read_error
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(e);
                         break;
                     }
                 }
@@ -962,11 +964,32 @@ pub fn scan_carve(
                 s.spawn(move || {
                     let mut local = Vec::new();
                     loop {
-                        let msg = block_rx.lock().unwrap().recv();
+                        // A poisoned lock still holds a usable receiver.
+                        let msg = block_rx
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .recv();
                         let Ok((off, buf)) = msg else { break };
-                        scan_block(
-                            dev_ref, off, &buf, step, total, cancel, &mut local, hit_count,
-                        );
+                        // A parser bug on odd data must not kill the worker: with every
+                        // worker gone the reader would block on the full queue forever.
+                        // The block's hits are lost, the scan goes on.
+                        let mut block_hits = Vec::new();
+                        let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            scan_block(
+                                dev_ref,
+                                off,
+                                &buf,
+                                step,
+                                total,
+                                cancel,
+                                &mut block_hits,
+                                hit_count,
+                            )
+                        }))
+                        .is_ok();
+                        if ok {
+                            local.append(&mut block_hits);
+                        }
                         scanned.fetch_add(buf.len() as u64, Ordering::Relaxed);
                     }
                     local
@@ -995,7 +1018,10 @@ pub fn scan_carve(
             .collect()
     });
 
-    if let Some(e) = read_error.into_inner().unwrap() {
+    if let Some(e) = read_error
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    {
         return Err(e);
     }
     hits = select_hits(hits, step);

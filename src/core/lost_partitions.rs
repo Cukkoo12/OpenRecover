@@ -42,21 +42,23 @@ fn parse_boot(sec: &[u8]) -> Option<Boot> {
 
     if &sec[3..11] == b"NTFS    " {
         let spc_raw = sec[13];
-        let spc = if spc_raw <= 128 {
-            u64::from(spc_raw)
-        } else {
-            1u64 << (256 - u32::from(spc_raw))
+        // 1..=128 directly, 0xE0..=0xFF means 2^(256 - n); other values are junk.
+        let spc = match spc_raw {
+            0..=128 => u64::from(spc_raw),
+            0xE0..=0xFF => 1u64 << (256 - u32::from(spc_raw)),
+            _ => 0,
         };
         let total = u64::from_le_bytes(sec[40..48].try_into().ok()?);
         let mft_lcn = u64::from_le_bytes(sec[48..56].try_into().ok()?);
-        if !bps_ok || spc == 0 || !spc.is_power_of_two() || total == 0 || mft_lcn * spc >= total {
+        let mft_sector = mft_lcn.checked_mul(spc)?;
+        if !bps_ok || spc == 0 || !spc.is_power_of_two() || total == 0 || mft_sector >= total {
             return None;
         }
         // The backup boot sector sits right after the last counted sector.
         return Some(Boot {
             kind: FileSystemKind::Ntfs,
-            size: (total + 1) * bps,
-            mft_rel: Some(mft_lcn * spc * bps),
+            size: total.checked_add(1)?.checked_mul(bps)?,
+            mft_rel: Some(mft_sector.checked_mul(bps)?),
         });
     }
     if &sec[3..11] == b"EXFAT   " {

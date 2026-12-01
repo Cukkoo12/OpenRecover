@@ -40,6 +40,37 @@ fn follow_fat32_chain(
     chain
 }
 
+/// Whether any cluster in `chain` has a non-zero FAT32 entry. Reads the FAT once
+/// per run of consecutive clusters instead of 4 bytes per cluster, which made
+/// scanning large deleted files crawl.
+fn fat32_any_in_use(dev: &dyn BlockDevice, fat_offset: u64, chain: &[u32]) -> bool {
+    const MAX_READ: usize = 1024 * 1024;
+    let mut i = 0;
+    while i < chain.len() {
+        let first = chain[i];
+        let mut n = 1usize;
+        while i + n < chain.len()
+            && chain[i + n] == first.wrapping_add(n as u32)
+            && n * 4 < MAX_READ
+        {
+            n += 1;
+        }
+        let Ok(buf) = dev.read_at(fat_offset + u64::from(first) * 4, n * 4) else {
+            return false;
+        };
+        if buf
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|e| u32::from_le_bytes(*e) & 0x0FFF_FFFF != 0)
+        {
+            return true;
+        }
+        i += n;
+    }
+    false
+}
+
 fn clusters_to_byte_runs(
     clusters: &[u32],
     data_offset: u64,
@@ -190,8 +221,15 @@ pub fn scan_exfat(
             "Invalid exFAT boot sector",
         ));
     }
-    let sec_shift = boot[108].clamp(9, 12);
-    let spc_shift = boot[109].min(25);
+    let sec_shift = boot[108];
+    let spc_shift = boot[109];
+    // exFAT allows 512 B..4 KB sectors and clusters up to 32 MB (shifts sum <= 25).
+    if !(9..=12).contains(&sec_shift) || u32::from(sec_shift) + u32::from(spc_shift) > 25 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Invalid exFAT sector / cluster size",
+        ));
+    }
     let sector_size = 1u64 << sec_shift;
     let cluster_size = sector_size << spc_shift;
     let fat_offset = u32::from_le_bytes(boot[80..84].try_into().unwrap()) as u64 * sector_size;
@@ -341,7 +379,7 @@ pub fn scan_exfat(
                                     first_cluster,
                                     data_len,
                                     no_fat_chain || entry_deleted,
-                                    &in_use,
+                                    &|chain: &[u32]| chain.iter().any(|&c| in_use(c)),
                                 );
                                 entries.push(RecoveredEntry {
                                     id: next_id,
@@ -397,6 +435,27 @@ fn decode_sfn(raw: &[u8]) -> String {
     } else {
         format!("{}.{}", stem, ext)
     }
+}
+
+/// Checksum of an 8.3 name that every LFN entry of that file stores at byte 13.
+fn sfn_checksum(name: &[u8]) -> u8 {
+    name[..11]
+        .iter()
+        .fold(0u8, |sum, &b| sum.rotate_right(1).wrapping_add(b))
+}
+
+/// Whether LFN entries with checksum `chk` belong to the 8.3 entry `sfn`. A deleted
+/// entry's first byte was replaced by 0xE5, so any original first byte is tried.
+fn lfn_belongs_to(sfn: &[u8], chk: u8) -> bool {
+    if sfn[0] != 0xE5 {
+        return sfn_checksum(sfn) == chk;
+    }
+    let mut name = [0u8; 11];
+    name.copy_from_slice(&sfn[..11]);
+    (0x20..=0xFFu8).any(|b| {
+        name[0] = b;
+        sfn_checksum(&name) == chk
+    })
 }
 
 fn lfn_chunk_chars(entry: &[u8]) -> Vec<u16> {
@@ -480,7 +539,9 @@ pub fn scan_fat32(
             }
         }
 
+        // LFN pieces seen so far and the 8.3-name checksum they all carry.
         let mut lfn_parts: Vec<Vec<u16>> = Vec::new();
+        let mut lfn_chk: Option<u8> = None;
         for e in dir_bytes.as_chunks::<32>().0 {
             let first = e[0];
             if first == 0x00 {
@@ -489,16 +550,28 @@ pub fn scan_fat32(
             let attr = e[11];
             // LFN entry (either active 0x01..0x54 or deleted 0xE5 with attr 0x0F)
             if attr == 0x0F && e[12] == 0x00 && e[26] == 0x00 && e[27] == 0x00 {
+                // A new sequence (or a checksum change) drops leftovers of another file.
+                if lfn_chk != Some(e[13]) {
+                    lfn_parts.clear();
+                    lfn_chk = Some(e[13]);
+                }
                 lfn_parts.push(lfn_chunk_chars(e));
                 continue;
             }
             // Skip volume labels
             if (attr & 0x08) != 0 {
                 lfn_parts.clear();
+                lfn_chk = None;
                 continue;
             }
 
             let is_deleted = first == 0xE5 || parent_deleted;
+            // Only use the long name if it was written for this 8.3 entry; otherwise
+            // it is a leftover of an older file whose slot was reused.
+            if lfn_chk.is_some_and(|chk| !lfn_belongs_to(e, chk)) {
+                lfn_parts.clear();
+            }
+            lfn_chk = None;
             let name = if !lfn_parts.is_empty() {
                 let mut all_u16 = Vec::new();
                 for part in lfn_parts.iter().rev() {
@@ -556,7 +629,7 @@ pub fn scan_fat32(
                     file_size,
                     false,
                     // FAT32 clears a deleted file's FAT links; a non-zero entry means reuse.
-                    &|c| read_fat32_entry(dev.as_ref(), fat_offset, c).is_some_and(|v| v != 0),
+                    &|chain: &[u32]| fat32_any_in_use(dev.as_ref(), fat_offset, chain),
                 );
                 entries.push(RecoveredEntry {
                     id: next_id,
@@ -601,7 +674,7 @@ fn build_fat_payload(
     first_cluster: u32,
     file_size: u64,
     assume_contiguous: bool,
-    in_use: &dyn Fn(u32) -> bool,
+    any_in_use: &dyn Fn(&[u32]) -> bool,
 ) -> (FileHealth, FilePayload) {
     if file_size == 0 {
         return (FileHealth::ZeroByte, FilePayload::Empty);
@@ -643,7 +716,7 @@ fn build_fat_payload(
     };
     // A deleted file's clusters are free; any that are in use again now hold
     // another file's data.
-    let reused = chain.iter().any(|&c| in_use(c));
+    let reused = any_in_use(&chain);
     let health = if runs.is_empty() {
         FileHealth::PartialOrCorrupted
     } else if reused {
@@ -809,6 +882,8 @@ mod tests {
         e0[12] = 0;
         e0[26] = 0;
         e0[27] = 0;
+        let chk = sfn_checksum(b"TATILDE~TXT");
+        e0[13] = chk;
         let p2: Vec<u16> = "im.txt\0".encode_utf16().collect();
         let offs = [1usize, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30];
         for (i, &u) in p2.iter().enumerate() {
@@ -823,6 +898,7 @@ mod tests {
         e1[12] = 0;
         e1[26] = 0;
         e1[27] = 0;
+        e1[13] = chk;
         let p1: Vec<u16> = "TatildeCek\0".encode_utf16().collect();
         for (i, &u) in p1.iter().enumerate() {
             e1[offs[i]..offs[i] + 2].copy_from_slice(&u.to_le_bytes());
@@ -861,6 +937,15 @@ mod tests {
         let recovered =
             crate::core::recover::read_entry_bytes(dev.as_ref(), &entries[0], 1024).unwrap();
         assert_eq!(recovered, FAT32_MSG);
+    }
+
+    #[test]
+    fn lfn_checksum_matches_only_its_own_short_name() {
+        let chk = sfn_checksum(b"TATILDE~TXT");
+        assert!(lfn_belongs_to(b"TATILDE~TXT", chk));
+        assert!(!lfn_belongs_to(b"OTHER   TXT", chk));
+        // Deleted: first byte is 0xE5, the original 'T' is found again.
+        assert!(lfn_belongs_to(b"\xE5ATILDE~TXT", chk));
     }
 
     #[test]

@@ -145,22 +145,34 @@ pub fn parse_boot_sector(boot: &[u8]) -> io::Result<NtfsVolumeInfo> {
             "Invalid NTFS sector size",
         ));
     }
-    let spc_raw = boot[13] as i8;
-    let spc: u64 = if spc_raw < 0 {
-        1u64 << ((-spc_raw) as u32)
-    } else {
-        (spc_raw as u64).max(1)
+    // Sectors per cluster: 1..=128 directly, or 2^(256 - n) for larger clusters
+    // (n = 0xF4..=0xFF up to 2 MB clusters). Anything else is a corrupt sector.
+    let spc: u64 = match boot[13] {
+        n @ 1..=128 if n.is_power_of_two() => u64::from(n),
+        n @ 0xE0..=0xFF => 1u64 << (256 - u32::from(n)),
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid NTFS sectors per cluster",
+            ))
+        }
     };
     let cluster_size = sector_size * spc;
     let total_sectors = u64::from_le_bytes(boot[40..48].try_into().unwrap());
     let total_clusters = total_sectors / spc.max(1);
     let mft_start_lcn = u64::from_le_bytes(boot[48..56].try_into().unwrap());
 
+    // Clusters per MFT record: positive = whole clusters, negative = 2^-n bytes.
     let cpr_raw = boot[64] as i8;
     let record_size: usize = if cpr_raw < 0 {
-        1usize << ((-cpr_raw) as u32)
+        let shift = u32::from(cpr_raw.unsigned_abs());
+        if shift > 20 {
+            0
+        } else {
+            1usize << shift
+        }
     } else {
-        ((cpr_raw as u64) * cluster_size) as usize
+        (cpr_raw as u64).saturating_mul(cluster_size).min(1 << 20) as usize
     };
     if !(512..=16384).contains(&record_size) {
         return Err(io::Error::new(
@@ -334,8 +346,13 @@ fn parse_compact_record(buf: &[u8]) -> Option<(u64, CompactRecord)> {
 type NonResidentSegment = (u64, Vec<(Option<u64>, u64)>, u64, bool, u64);
 
 /// Extract the unnamed `$DATA` stream spec from an MFT record (and optional extension records).
+///
+/// `self_seg` is this record's own MFT number: an `$ATTRIBUTE_LIST` also lists the
+/// attributes stored in the base record itself, and following that entry would add
+/// the base record's runs a second time (duplicating the start of the file).
 fn parse_unnamed_data_spec(
     buf: &[u8],
+    self_seg: u64,
     total_clusters: u64,
     ext_reader: Option<&dyn Fn(u64) -> Option<Vec<u8>>>,
 ) -> Option<DataStreamSpec> {
@@ -396,7 +413,11 @@ fn parse_unnamed_data_spec(
                     }
                 }
             }
-        } else if attr_type == ATTR_ATTRIBUTE_LIST && non_res == 0 && ext_reader.is_some() {
+        } else if attr_type == ATTR_ATTRIBUTE_LIST
+            && non_res == 0
+            && rec_len >= 24
+            && ext_reader.is_some()
+        {
             let vlen = u32::from_le_bytes(buf[off + 16..off + 20].try_into().ok()?) as usize;
             let voff = u16::from_le_bytes(buf[off + 20..off + 22].try_into().ok()?) as usize;
             let abs = off + voff;
@@ -412,7 +433,7 @@ fn parse_unnamed_data_spec(
                 if entry_type == ATTR_DATA && entry_name_len == 0 {
                     let seg = u64::from_le_bytes(buf[p + 16..p + 24].try_into().ok()?)
                         & 0x0000_FFFF_FFFF_FFFF;
-                    if seg != 0 && !attr_list_entries.contains(&seg) {
+                    if seg != 0 && seg != self_seg && !attr_list_entries.contains(&seg) {
                         attr_list_entries.push(seg);
                     }
                 }
@@ -425,7 +446,9 @@ fn parse_unnamed_data_spec(
     if let Some(reader) = ext_reader {
         for ext_seg in attr_list_entries {
             if let Some(ext_buf) = reader(ext_seg) {
-                if let Some(ext_spec) = parse_unnamed_data_spec(&ext_buf, total_clusters, None) {
+                if let Some(ext_spec) =
+                    parse_unnamed_data_spec(&ext_buf, ext_seg, total_clusters, None)
+                {
                     if ext_spec.resident.is_some() && non_res_segments.is_empty() {
                         return Some(ext_spec);
                     }
@@ -616,7 +639,7 @@ fn read_volume_bitmap(
     if !apply_usa_fixup(&mut rec, info.sector_size as usize) {
         return None;
     }
-    let spec = parse_unnamed_data_spec(&rec, info.total_clusters, None)?;
+    let spec = parse_unnamed_data_spec(&rec, 6, info.total_clusters, None)?;
     if let Some(inline) = spec.resident {
         return Some(inline);
     }
@@ -642,9 +665,10 @@ pub fn scan_ntfs(
         ));
     }
 
-    let mft_spec = parse_unnamed_data_spec(&mft0, info.total_clusters, None).ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidData, "Cannot locate $MFT $DATA runs")
-    })?;
+    let mft_spec =
+        parse_unnamed_data_spec(&mft0, 0, info.total_clusters, None).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "Cannot locate $MFT $DATA runs")
+        })?;
     let mut mft_runs = mft_spec.runs;
     let mft_size = mft_spec.size;
 
@@ -694,7 +718,8 @@ pub fn scan_ntfs(
             info.record_size,
         ) {
             if apply_usa_fixup(&mut ext_buf, info.sector_size as usize) {
-                if let Some(ext_spec) = parse_unnamed_data_spec(&ext_buf, info.total_clusters, None)
+                if let Some(ext_spec) =
+                    parse_unnamed_data_spec(&ext_buf, s, info.total_clusters, None)
                 {
                     mft_runs.extend(ext_spec.runs);
                 }
@@ -729,6 +754,10 @@ pub fn scan_ntfs(
             break;
         }
         let count = chunk.len() / info.record_size;
+        if count == 0 {
+            // The $MFT runs end inside a record: nothing more can be read.
+            break;
+        }
         for i in 0..count {
             let cur_seg = seg + i as u64;
             let mut rec_buf = chunk[i * info.record_size..(i + 1) * info.record_size].to_vec();
@@ -797,7 +826,7 @@ pub fn scan_ntfs(
             continue;
         };
         let Some(spec) =
-            parse_unnamed_data_spec(&rec_buf, info.total_clusters, Some(&read_mft_seg))
+            parse_unnamed_data_spec(&rec_buf, s_id, info.total_clusters, Some(&read_mft_seg))
         else {
             continue;
         };
@@ -1119,6 +1148,90 @@ mod tests {
             // "Modified", not "MFT record changed" (which the delete itself bumps).
             assert_eq!(entries[0].modified_unix, 1_600_000_000);
         }
+    }
+
+    #[test]
+    fn test_attribute_list_does_not_duplicate_base_record_runs() {
+        // Regression: the $ATTRIBUTE_LIST also names the base record itself; following
+        // that entry added the first fragment twice and replaced the file's second half
+        // with a copy of its first.
+        let cluster_size = 4096usize;
+        let total_clusters = 64usize;
+        let mut img = vec![0u8; total_clusters * cluster_size];
+        img[3..11].copy_from_slice(b"NTFS    ");
+        img[11..13].copy_from_slice(&512u16.to_le_bytes());
+        img[13] = 8;
+        img[40..48].copy_from_slice(&((total_clusters * 8) as u64).to_le_bytes());
+        img[48..56].copy_from_slice(&2u64.to_le_bytes());
+        img[64] = (-10i8) as u8;
+
+        let mft_base = 2 * cluster_size;
+        let put = |img: &mut Vec<u8>, n: usize, rec: Vec<u8>| {
+            img[mft_base + n * 1024..mft_base + (n + 1) * 1024].copy_from_slice(&rec);
+        };
+        put(
+            &mut img,
+            0,
+            make_mft_record(1, FLAG_IN_USE, &make_nonres_data(&[0x11, 3, 2], 12 * 1024)),
+        );
+        put(
+            &mut img,
+            5,
+            make_mft_record(5, FLAG_IN_USE | FLAG_IS_DIR, &make_fn_attr(".", 5, 5)),
+        );
+
+        // File data: cluster 10 (VCN 0, in base record 8) + cluster 20 (VCN 1, in record 9).
+        let first = vec![b'A'; cluster_size];
+        let second = vec![b'B'; 100];
+        img[10 * cluster_size..11 * cluster_size].copy_from_slice(&first);
+        img[20 * cluster_size..20 * cluster_size + 100].copy_from_slice(&second);
+        let file_size = (cluster_size + 100) as u64;
+
+        let list_entry = |seg: u64, vcn: u64| {
+            let mut e = vec![0u8; 32];
+            e[0..4].copy_from_slice(&ATTR_DATA.to_le_bytes());
+            e[4..6].copy_from_slice(&32u16.to_le_bytes());
+            e[8..16].copy_from_slice(&vcn.to_le_bytes());
+            e[16..24].copy_from_slice(&seg.to_le_bytes());
+            e
+        };
+        let mut list = list_entry(8, 0); // the base record itself
+        list.extend(list_entry(9, 1));
+        let mut attrs8 = make_fn_attr("big.bin", 5, 5);
+        attrs8.extend(make_res_attr(ATTR_ATTRIBUTE_LIST, &list));
+        attrs8.extend(make_nonres_data(&[0x11, 1, 10], file_size));
+        put(&mut img, 8, make_mft_record(2, 0, &attrs8));
+
+        let mut ext_data = make_nonres_data(&[0x11, 1, 20], 0);
+        ext_data[16..24].copy_from_slice(&1u64.to_le_bytes()); // lowest VCN
+        let mut rec9 = make_mft_record(2, 0, &ext_data);
+        rec9[32..40].copy_from_slice(&8u64.to_le_bytes()); // base record = 8
+        put(&mut img, 9, rec9);
+
+        let dev: Arc<dyn BlockDevice> = Arc::new(MemDevice(img));
+        let (entries, _) = scan_ntfs(&dev, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].rel_path, "big.bin");
+        let got =
+            crate::core::recover::read_entry_bytes(dev.as_ref(), &entries[0], 1 << 20).unwrap();
+        let mut expected = first;
+        expected.extend_from_slice(&second);
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn test_corrupt_cluster_size_is_rejected_not_panicking() {
+        let mut boot = vec![0u8; 512];
+        boot[3..11].copy_from_slice(b"NTFS    ");
+        boot[11..13].copy_from_slice(&512u16.to_le_bytes());
+        boot[64] = (-10i8) as u8;
+        for spc in [0u8, 3, 0x80 + 1, 0x9C, 0xC0] {
+            boot[13] = spc;
+            assert!(parse_boot_sector(&boot).is_err(), "spc byte {:#x}", spc);
+        }
+        boot[13] = 8;
+        boot[64] = 0x80; // -128: used to overflow the negation
+        assert!(parse_boot_sector(&boot).is_err());
     }
 
     #[test]

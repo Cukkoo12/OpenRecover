@@ -272,12 +272,18 @@ impl BlockDevice for CachedBlockDevice {
             let chunk = match cached {
                 Some(c) => c,
                 None => {
+                    let bad_before = self.inner.unreadable_sectors();
                     let data = Arc::new(self.inner.read_at(chunk_start, self.chunk_size)?);
-                    let mut guard = self
-                        .cache
-                        .lock()
-                        .map_err(|_| io::Error::other("cache lock poisoned"))?;
-                    guard.insert(chunk_start, Arc::clone(&data), self.max_chunks);
+                    // A chunk with zero-filled bad sectors is not cached: a later read
+                    // (e.g. recovery after a preview) must hit the bad sectors again so
+                    // they are counted for that file too.
+                    if self.inner.unreadable_sectors() == bad_before {
+                        let mut guard = self
+                            .cache
+                            .lock()
+                            .map_err(|_| io::Error::other("cache lock poisoned"))?;
+                        guard.insert(chunk_start, Arc::clone(&data), self.max_chunks);
+                    }
                     data
                 }
             };
@@ -363,7 +369,8 @@ pub fn parse_partitions(dev: &dyn BlockDevice) -> Vec<PartitionEntry> {
         let part_lba = u64::from_le_bytes(hdr[72..80].try_into().unwrap());
         let num_entries = u32::from_le_bytes(hdr[80..84].try_into().unwrap()).min(128) as usize;
         let entry_size = u32::from_le_bytes(hdr[84..88].try_into().unwrap()) as usize;
-        if entry_size >= 128 && num_entries > 0 {
+        // The spec requires 128 * 2^n; anything huge is a corrupt header.
+        if (128..=4096).contains(&entry_size) && num_entries > 0 {
             if let Ok(table) = dev.read_at(part_lba * sector, num_entries * entry_size) {
                 for i in 0..num_entries {
                     let base = i * entry_size;
@@ -425,6 +432,25 @@ pub fn parse_partitions(dev: &dyn BlockDevice) -> Vec<PartitionEntry> {
             if num_sectors == 0 {
                 continue;
             }
+            if is_extended_type(ptype) {
+                // Logical partitions live in a chain of EBRs inside this container.
+                for (start, len) in logical_partitions(dev, start_lba, sector) {
+                    let slice = SliceDeviceProbe {
+                        dev,
+                        base: start,
+                        len,
+                    };
+                    let fs_kind = detect_filesystem(&slice);
+                    parts.push(PartitionEntry {
+                        index: parts.len() + 1,
+                        offset_bytes: start,
+                        size_bytes: len,
+                        label: format!("Logical partition {}", parts.len() + 1),
+                        fs_kind,
+                    });
+                }
+                continue;
+            }
             let offset_bytes = start_lba * sector;
             let size_bytes = num_sectors * sector;
             let slice = SliceDeviceProbe {
@@ -443,6 +469,45 @@ pub fn parse_partitions(dev: &dyn BlockDevice) -> Vec<PartitionEntry> {
         }
     }
     parts
+}
+
+fn is_extended_type(ptype: u8) -> bool {
+    matches!(ptype, 0x05 | 0x0F | 0x85)
+}
+
+/// Walks the EBR chain of an extended partition starting at `ext_lba` and returns
+/// each logical partition as (byte offset, byte length). Every EBR holds one
+/// logical entry (relative to that EBR) and a link to the next EBR (relative to
+/// the start of the extended partition).
+fn logical_partitions(dev: &dyn BlockDevice, ext_lba: u64, sector: u64) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut ebr_lba = ext_lba;
+    while out.len() < 128 && seen.insert(ebr_lba) {
+        let Ok(ebr) = dev.read_at(ebr_lba * sector, 512) else {
+            break;
+        };
+        if ebr.len() < 512 || ebr[510] != 0x55 || ebr[511] != 0xAA {
+            break;
+        }
+        let entry = |i: usize| {
+            let off = 446 + i * 16;
+            let ptype = ebr[off + 4];
+            let start = u32::from_le_bytes(ebr[off + 8..off + 12].try_into().unwrap()) as u64;
+            let count = u32::from_le_bytes(ebr[off + 12..off + 16].try_into().unwrap()) as u64;
+            (ptype, start, count)
+        };
+        let (ptype, start, count) = entry(0);
+        if ptype != 0 && count > 0 {
+            out.push(((ebr_lba + start) * sector, count * sector));
+        }
+        let (next_type, next_start, _) = entry(1);
+        if !is_extended_type(next_type) || next_start == 0 {
+            break;
+        }
+        ebr_lba = ext_lba + next_start;
+    }
+    out
 }
 
 struct SliceDeviceProbe<'a> {
@@ -1417,6 +1482,54 @@ mod resilient_tests {
             io::ErrorKind::PermissionDenied
         );
         assert_eq!(dev.unreadable_sectors(), 0);
+    }
+
+    #[test]
+    fn cached_bad_sectors_are_counted_on_every_read() {
+        // Regression: the cache kept the zero-filled chunk, so recovering a file after
+        // previewing it reported no bad sectors and called it intact.
+        let data = vec![9u8; 128 * 1024];
+        let dev = CachedBlockDevice::new(Arc::new(ResilientDevice::new(Arc::new(FlakyDev {
+            data,
+            bad: 1024..1536,
+            fatal: None,
+        }))));
+        assert!(dev.read_at(0, 4096).unwrap()[1024..1536]
+            .iter()
+            .all(|&b| b == 0));
+        assert_eq!(dev.unreadable_sectors(), 1);
+        dev.read_at(0, 4096).unwrap();
+        assert_eq!(dev.unreadable_sectors(), 2);
+        // Clean chunks are still served from the cache.
+        assert_eq!(dev.read_at(70_000, 16).unwrap(), vec![9u8; 16]);
+    }
+
+    #[test]
+    fn logical_partitions_in_extended_partition_are_listed() {
+        let mut data = vec![0u8; 400 * 512];
+        let entry = |buf: &mut [u8], sector: usize, slot: usize, ptype: u8, start: u32, n: u32| {
+            let off = sector * 512 + 446 + slot * 16;
+            buf[off + 4] = ptype;
+            buf[off + 8..off + 12].copy_from_slice(&start.to_le_bytes());
+            buf[off + 12..off + 16].copy_from_slice(&n.to_le_bytes());
+            buf[sector * 512 + 510] = 0x55;
+            buf[sector * 512 + 511] = 0xAA;
+        };
+        entry(&mut data, 0, 0, 0x07, 10, 50); // primary
+        entry(&mut data, 0, 1, 0x05, 100, 200); // extended container
+        entry(&mut data, 100, 0, 0x07, 1, 50); // logical 1 (relative to its EBR)
+        entry(&mut data, 100, 1, 0x05, 60, 100); // next EBR (relative to container)
+        entry(&mut data, 160, 0, 0x0B, 1, 20); // logical 2
+        let dev = FlakyDev {
+            data,
+            bad: 0..0,
+            fatal: None,
+        };
+        let parts: Vec<(u64, u64)> = parse_partitions(&dev)
+            .iter()
+            .map(|p| (p.offset_bytes / 512, p.size_bytes / 512))
+            .collect();
+        assert_eq!(parts, vec![(10, 50), (101, 50), (161, 20)]);
     }
 
     #[test]

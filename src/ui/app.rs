@@ -96,6 +96,8 @@ enum ViewKind {
 
 enum PreviewData {
     None,
+    /// Being read / decoded on a background thread.
+    Loading,
     Image {
         texture: TextureHandle,
         dims: (u32, u32),
@@ -107,6 +109,91 @@ enum PreviewData {
         hex: String,
     },
     Error(String),
+}
+
+/// What the preview thread hands back; the texture is made on the UI thread.
+enum PreviewResult {
+    Image {
+        image: egui::ColorImage,
+        dims: (u32, u32),
+    },
+    Text(String),
+    Hex(String),
+    Error(String),
+}
+
+/// Reads and decodes a preview off the UI thread, so a slow or failing disk
+/// cannot freeze the window.
+fn build_preview(reader: &dyn BlockDevice, entry: &RecoveredEntry) -> PreviewResult {
+    const MAX_IMAGE: u64 = 16 * 1024 * 1024;
+    let is_img = matches!(
+        entry.ext.as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp"
+    );
+    let max_read = if is_img {
+        MAX_IMAGE as usize
+    } else {
+        16 * 1024
+    };
+
+    let bytes = match read_entry_bytes(reader, entry, max_read) {
+        Ok(b) => b,
+        Err(e) => return PreviewResult::Error(e.to_string()),
+    };
+    if is_img && !bytes.is_empty() && entry.size <= MAX_IMAGE {
+        if let Ok(img) = image::load_from_memory(&bytes) {
+            // Original size is shown; the texture is a thumbnail (the drawer draws it
+            // at most a few hundred pixels wide, and GPUs cap texture sizes).
+            let dims = (img.width(), img.height());
+            let img = if dims.0 > 1024 || dims.1 > 1024 {
+                img.thumbnail(1024, 1024)
+            } else {
+                img
+            };
+            let rgba = img.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            let image =
+                egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw());
+            return PreviewResult::Image { image, dims };
+        }
+    }
+
+    let is_text_ext = matches!(
+        entry.ext.as_str(),
+        "txt"
+            | "json"
+            | "md"
+            | "log"
+            | "ini"
+            | "cfg"
+            | "conf"
+            | "xml"
+            | "csv"
+            | "yaml"
+            | "yml"
+            | "toml"
+            | "rs"
+            | "py"
+            | "js"
+            | "ts"
+            | "cs"
+            | "gd"
+            | "html"
+            | "css"
+            | "sql"
+    );
+    if is_text_ext
+        || (!bytes.is_empty()
+            && bytes
+                .iter()
+                .take(256)
+                .all(|&b| b == 9 || b == 10 || b == 13 || (0x20..0x7F).contains(&b)))
+    {
+        if let Ok(s) = std::str::from_utf8(&bytes) {
+            return PreviewResult::Text(s.chars().take(4000).collect());
+        }
+    }
+    PreviewResult::Hex(format_hex_dump(&bytes[..bytes.len().min(512)]))
 }
 
 pub struct OpenRecoverApp {
@@ -154,6 +241,9 @@ pub struct OpenRecoverApp {
     // Preview state
     focused_entry_idx: Option<usize>,
     preview: PreviewData,
+    /// Result of the newest preview request (older ones are dropped with their channel).
+    preview_rx: Option<mpsc::Receiver<(u64, PreviewResult)>>,
+    preview_entry_id: u64,
 
     // Recovery state
     dest_dir: String,
@@ -282,6 +372,8 @@ impl OpenRecoverApp {
 
             focused_entry_idx: None,
             preview: PreviewData::None,
+            preview_rx: None,
+            preview_entry_id: 0,
 
             dest_dir: String::new(),
             separate_trimmed: true,
@@ -378,6 +470,7 @@ impl OpenRecoverApp {
         self.focused_entry_idx = None;
         self.drawer_last_idx = None;
         self.preview = PreviewData::None;
+        self.preview_rx = None;
         self.active_folder_filter = None;
 
         self.active_reader = open_device_reader(&device).ok();
@@ -704,6 +797,7 @@ impl OpenRecoverApp {
         self.focused_entry_idx = None;
         self.drawer_last_idx = None;
         self.preview = PreviewData::None;
+        self.preview_rx = None;
         self.recover_summary = None;
         self.recover_error = None;
         self.active_folder_filter = None;
@@ -991,85 +1085,54 @@ impl OpenRecoverApp {
         self.preview_changed_at = ctx.input(|i| i.time);
         let Some(entry) = self.entries.get(idx).cloned() else {
             self.preview = PreviewData::None;
+            self.preview_rx = None;
             return;
         };
         let Some(ref reader) = self.active_reader else {
             self.preview = PreviewData::Error(self.lang.err_no_reader().to_string());
+            self.preview_rx = None;
             return;
         };
 
-        let is_img = matches!(
-            entry.ext.as_str(),
-            "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp"
-        );
-        let max_read = if is_img { 12 * 1024 * 1024 } else { 16 * 1024 };
-
-        match read_entry_bytes(reader.as_ref(), &entry, max_read) {
-            Ok(bytes) => {
-                if is_img && !bytes.is_empty() && entry.size <= 16 * 1024 * 1024 {
-                    if let Ok(img) = image::load_from_memory(&bytes) {
-                        let rgba = img.to_rgba8();
-                        let dims = rgba.dimensions();
-                        let color_img = egui::ColorImage::from_rgba_unmultiplied(
-                            [dims.0 as usize, dims.1 as usize],
-                            rgba.as_raw(),
-                        );
-                        let tex = ctx.load_texture(
-                            format!("preview_{}", entry.id),
-                            color_img,
-                            egui::TextureOptions::LINEAR,
-                        );
-                        self.preview = PreviewData::Image { texture: tex, dims };
-                        return;
-                    }
-                }
-
-                let is_text_ext = matches!(
-                    entry.ext.as_str(),
-                    "txt"
-                        | "json"
-                        | "md"
-                        | "log"
-                        | "ini"
-                        | "cfg"
-                        | "conf"
-                        | "xml"
-                        | "csv"
-                        | "yaml"
-                        | "yml"
-                        | "toml"
-                        | "rs"
-                        | "py"
-                        | "js"
-                        | "ts"
-                        | "cs"
-                        | "gd"
-                        | "html"
-                        | "css"
-                        | "sql"
-                );
-                if is_text_ext
-                    || (!bytes.is_empty()
-                        && bytes
-                            .iter()
-                            .take(256)
-                            .all(|&b| b == 9 || b == 10 || b == 13 || (0x20..0x7F).contains(&b)))
-                {
-                    if let Ok(s) = std::str::from_utf8(&bytes) {
-                        self.preview = PreviewData::Text {
-                            text: s.chars().take(4000).collect(),
-                        };
-                        return;
-                    }
-                }
-
-                let hex = format_hex_dump(&bytes[..bytes.len().min(512)]);
-                self.preview = PreviewData::Hex { hex };
+        let reader = Arc::clone(reader);
+        let (tx, rx) = mpsc::channel();
+        self.preview_rx = Some(rx);
+        self.preview_entry_id = entry.id;
+        self.preview = PreviewData::Loading;
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = build_preview(reader.as_ref(), &entry);
+            // The receiver is gone if another file was clicked meanwhile.
+            if tx.send((entry.id, result)).is_ok() {
+                ctx.request_repaint();
             }
-            Err(e) => {
-                self.preview = PreviewData::Error(e.to_string());
-            }
+        });
+    }
+
+    fn poll_preview(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.preview_rx else {
+            return;
+        };
+        let Ok((id, result)) = rx.try_recv() else {
+            return;
+        };
+        self.preview_rx = None;
+        if id != self.preview_entry_id {
+            return;
         }
+        self.preview = match result {
+            PreviewResult::Image { image, dims } => PreviewData::Image {
+                texture: ctx.load_texture(
+                    format!("preview_{}", id),
+                    image,
+                    egui::TextureOptions::LINEAR,
+                ),
+                dims,
+            },
+            PreviewResult::Text(text) => PreviewData::Text { text },
+            PreviewResult::Hex(hex) => PreviewData::Hex { hex },
+            PreviewResult::Error(e) => PreviewData::Error(e),
+        };
     }
 
     fn render_folder_node(&mut self, ui: &mut egui::Ui, node: &FolderNode) {
@@ -1163,6 +1226,7 @@ impl eframe::App for OpenRecoverApp {
         self.poll_recovery();
         self.poll_partition_search();
         self.poll_imaging();
+        self.poll_preview(ctx);
         if self.scanning || self.recovering {
             // Single, capped heartbeat that drives progress polling and all busy animations.
             ctx.request_repaint_after(BUSY_FRAME);
@@ -2545,6 +2609,12 @@ impl OpenRecoverApp {
                             .id_salt("prev_scroll")
                             .show(ui, |ui| match &self.preview {
                                 PreviewData::None => {}
+                                PreviewData::Loading => {
+                                    ui.vertical_centered(|ui| {
+                                        ui.add_space(24.0);
+                                        ui.spinner();
+                                    });
+                                }
                                 PreviewData::Image { texture, dims } => {
                                     let avail_w = ui.available_width().max(120.0);
                                     let aspect = dims.1 as f32 / dims.0.max(1) as f32;

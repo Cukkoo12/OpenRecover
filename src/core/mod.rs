@@ -127,10 +127,11 @@ pub fn run_scan(
                 Err(e) => warnings.push(format!("FAT32 scan note: {}", e)),
             },
             _ => {
-                if mode == ScanMode::QuickTree {
-                    // Check if the device is a raw disk with partitions (PhysicalDrive / raw image)
+                // A raw disk (PhysicalDrive / whole-disk image): scan every partition in
+                // its table, in Quick and Combined mode alike.
+                {
                     let parts = device::parse_partitions(dev.as_ref());
-                    if parts.is_empty() {
+                    if parts.is_empty() && mode == ScanMode::QuickTree {
                         warnings.push(
                             "Unknown/RAW filesystem: run Deep Carving to recover by file signatures."
                                 .to_string(),
@@ -155,11 +156,18 @@ pub fn run_scan(
                                 }
                                 _ => continue,
                             };
-                            if let Ok((mut e, mut w)) = res {
-                                // Shift partition-relative extent offsets by partition base offset!
-                                shift_extents_by(&mut e, part.offset_bytes);
-                                all_entries.append(&mut e);
-                                warnings.append(&mut w);
+                            match res {
+                                Ok((mut e, mut w)) => {
+                                    // Extents are partition-relative; make them disk-relative.
+                                    shift_extents_by(&mut e, part.offset_bytes);
+                                    renumber_after(&all_entries, &mut e);
+                                    all_entries.append(&mut e);
+                                    warnings.append(&mut w);
+                                }
+                                Err(e) => warnings.push(format!(
+                                    "Partition {} ({}) scan note: {}",
+                                    part.index, part.fs_kind, e
+                                )),
                             }
                         }
                     }
@@ -240,6 +248,22 @@ fn drop_carved_duplicates(named: &[RecoveredEntry], carved: &mut Vec<RecoveredEn
     before - carved.len()
 }
 
+/// Each partition's scan numbers its entries from scratch; keep ids unique
+/// across partitions so selection, previews and file-name suffixes don't collide.
+fn renumber_after(existing: &[RecoveredEntry], new: &mut [RecoveredEntry]) {
+    let Some(max_id) = existing.iter().map(|e| e.id).max() else {
+        return;
+    };
+    let min_new = new.iter().map(|e| e.id).min().unwrap_or(0);
+    if min_new > max_id {
+        return;
+    }
+    let delta = max_id + 1 - min_new;
+    for e in new {
+        e.id += delta;
+    }
+}
+
 fn shift_extents_by(entries: &mut [RecoveredEntry], base_offset: u64) {
     if base_offset == 0 {
         return;
@@ -260,8 +284,9 @@ fn shift_extents_by(entries: &mut [RecoveredEntry], base_offset: u64) {
                         *lcn = lcn.saturating_add(delta_units);
                     }
                 }
-            } else if !compressed {
-                // Convert cluster runs to exact byte offsets when partition isn't cluster-aligned
+            } else {
+                // Partition not cluster-aligned: switch to byte units. Compressed streams
+                // work in any unit, so their compression unit just becomes bytes too.
                 let mut byte_runs = Vec::with_capacity(runs.len());
                 for &(lcn_opt, cnt) in runs.iter() {
                     let b_off = lcn_opt.map(|l| base_offset + l * unit_bytes);

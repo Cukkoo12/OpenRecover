@@ -155,6 +155,30 @@ impl Lang {
         }
     }
 
+    pub fn opt_include_existing(self) -> &'static str {
+        if self.is_tr() {
+            "Silinmemiş dosyaları da listele"
+        } else {
+            "Also list files that are not deleted"
+        }
+    }
+
+    pub fn opt_include_existing_hint(self) -> &'static str {
+        if self.is_tr() {
+            "Kayıp, bozulmuş ya da RAW görünen bölümler için: dosyalar silinmemiş ama Windows bölümü açamıyor. Bulunan kayıp bölümlerde ve boot sektörü yedekten okunan birimlerde kendiliğinden açılır."
+        } else {
+            "For lost, damaged or RAW partitions: the files are not deleted, Windows just cannot open the partition. Turned on automatically for found lost partitions and for volumes read through a backup boot sector."
+        }
+    }
+
+    pub fn carve_types_label(self) -> &'static str {
+        if self.is_tr() {
+            "Derin taramada aranacak türler:"
+        } else {
+            "Deep scan looks for:"
+        }
+    }
+
     pub fn mode_combined_hint(self) -> &'static str {
         if self.is_tr() {
             "Önce klasör yapısını çıkarır, ardından derin sektör taramasıyla kalan dosyaları bulur."

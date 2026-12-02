@@ -224,6 +224,74 @@ fn combined_scan_of_partitioned_disk_finds_named_files() {
     }
 }
 
+/// `fat32_volume` with its two files undeleted: names restored and FAT chains
+/// written, like the files on a partition whose table entry was lost.
+fn fat32_volume_live() -> (Vec<u8>, Vec<(String, Vec<u8>)>) {
+    let (mut v, files) = fat32_volume();
+    let root = (4 + 2 - 2) * SECTOR;
+    v[root] = b'R';
+    v[root + 32] = 0x42; // last LFN piece, sequence 2
+    v[root + 64] = 0x01;
+    v[root + 96] = b'P';
+    let fat = 2 * SECTOR;
+    for (c, next) in [
+        (2u32, 0x0FFF_FFFFu32),
+        (10, 11),
+        (11, 12),
+        (12, 0x0FFF_FFFF),
+        (20, 21),
+        (21, 0x0FFF_FFFF),
+    ] {
+        v[fat + c as usize * 4..fat + c as usize * 4 + 4].copy_from_slice(&next.to_le_bytes());
+    }
+    let files = files
+        .into_iter()
+        .map(|(n, b)| {
+            (
+                if n == "EPORT.DOC" {
+                    "REPORT.DOC".to_string()
+                } else {
+                    n
+                },
+                b,
+            )
+        })
+        .collect();
+    (v, files)
+}
+
+#[test]
+fn files_of_a_lost_partition_are_recovered_even_if_never_deleted() {
+    // TestDisk's main use: the partition table entry is gone, the files are not.
+    let tmp = TempDir::new("lost_live");
+    let (vol, files) = fat32_volume_live();
+    let mut disk = vec![0u8; 4 * MIB];
+    disk[MIB..MIB + vol.len()].copy_from_slice(&vol);
+    let img = tmp.0.join("table_gone.img");
+    fs::write(&img, &disk).unwrap();
+
+    let whole = inspect_image_file(&img).unwrap().remove(0);
+    let reader = open_device_reader(&whole).unwrap();
+    let found =
+        find_lost_partitions(reader.as_ref(), &AtomicBool::new(false), &mut |_, _| {}).unwrap();
+    let part = as_devices(&whole, &found, false).remove(0);
+    let entries = scan(&part, ScanMode::QuickTree);
+    assert_eq!(
+        entries.len(),
+        2,
+        "{:?}",
+        entries.iter().map(|e| &e.name).collect::<Vec<_>>()
+    );
+    assert!(entries.iter().all(|e| e.health == FileHealth::Existing));
+
+    let out = tmp.0.join("out");
+    recover_all(&part, &entries, &out);
+    for (name, bytes) in &files {
+        let path = find_file(&out, name).unwrap_or_else(|| panic!("{} not recovered", name));
+        assert_eq!(&fs::read(path).unwrap(), bytes, "{}", name);
+    }
+}
+
 #[test]
 fn lost_partition_is_found_and_its_files_recovered() {
     let tmp = TempDir::new("lost");

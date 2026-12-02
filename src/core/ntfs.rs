@@ -27,6 +27,8 @@ pub struct NtfsVolumeInfo {
     pub record_size: usize,
     pub total_clusters: u64,
     pub mft_start_lcn: u64,
+    /// `$MFTMirr`: copy of the first MFT records, used when record 0 is damaged.
+    pub mft_mirr_lcn: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -161,6 +163,7 @@ pub fn parse_boot_sector(boot: &[u8]) -> io::Result<NtfsVolumeInfo> {
     let total_sectors = u64::from_le_bytes(boot[40..48].try_into().unwrap());
     let total_clusters = total_sectors / spc.max(1);
     let mft_start_lcn = u64::from_le_bytes(boot[48..56].try_into().unwrap());
+    let mft_mirr_lcn = u64::from_le_bytes(boot[56..64].try_into().unwrap());
 
     // Clusters per MFT record: positive = whole clusters, negative = 2^-n bytes.
     let cpr_raw = boot[64] as i8;
@@ -187,6 +190,7 @@ pub fn parse_boot_sector(boot: &[u8]) -> io::Result<NtfsVolumeInfo> {
         record_size,
         total_clusters,
         mft_start_lcn,
+        mft_mirr_lcn,
     })
 }
 
@@ -647,28 +651,71 @@ fn read_volume_bitmap(
     (!bytes.is_empty()).then_some(bytes)
 }
 
+/// Scan an NTFS volume for deleted files.
 pub fn scan_ntfs(
     dev: &Arc<dyn BlockDevice>,
     cancel: &AtomicBool,
     progress_cb: &mut dyn FnMut(ScanEvent),
 ) -> io::Result<(Vec<RecoveredEntry>, Vec<String>)> {
-    let mut warnings = Vec::new();
-    let boot = dev.read_at(0, 512)?;
-    let info = parse_boot_sector(&boot)?;
+    scan_ntfs_ex(dev, false, cancel, progress_cb)
+}
 
-    let mft_offset = info.mft_start_lcn.saturating_mul(info.cluster_size);
-    let mut mft0 = dev.read_at(mft_offset, info.record_size)?;
-    if !apply_usa_fixup(&mut mft0, info.sector_size as usize) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Invalid $MFT record 0 fixup",
-        ));
+/// Reads `$MFT` record 0 at `lcn` and returns it with the `$MFT` data stream.
+fn read_mft_record0(
+    dev: &dyn BlockDevice,
+    info: &NtfsVolumeInfo,
+    lcn: u64,
+) -> Option<(Vec<u8>, DataStreamSpec)> {
+    let mut rec = dev
+        .read_at(lcn.saturating_mul(info.cluster_size), info.record_size)
+        .ok()?;
+    if !apply_usa_fixup(&mut rec, info.sector_size as usize) {
+        return None;
+    }
+    let spec = parse_unnamed_data_spec(&rec, 0, info.total_clusters, None)?;
+    (!spec.runs.is_empty()).then_some((rec, spec))
+}
+
+/// Scan an NTFS volume. With `include_existing`, files that are not deleted are
+/// listed too (for lost / damaged partitions). A damaged boot sector or `$MFT`
+/// record 0 is read from its backup (last sector / `$MFTMirr`), and then
+/// existing files are always listed: such a volume no longer opens in Windows.
+pub fn scan_ntfs_ex(
+    dev: &Arc<dyn BlockDevice>,
+    include_existing: bool,
+    cancel: &AtomicBool,
+    progress_cb: &mut dyn FnMut(ScanEvent),
+) -> io::Result<(Vec<RecoveredEntry>, Vec<String>)> {
+    let mut warnings = Vec::new();
+    let mut include_existing = include_existing;
+    let (boot, boot_from_backup) =
+        crate::core::device::read_boot_sector(dev.as_ref(), FileSystemKind::Ntfs, &|b| {
+            parse_boot_sector(b).is_ok()
+        })?;
+    let info = parse_boot_sector(&boot)?;
+    if boot_from_backup {
+        warnings.push(
+            "NTFS boot sector is damaged; used its backup copy at the end of the volume."
+                .to_string(),
+        );
+        include_existing = true;
     }
 
-    let mft_spec =
-        parse_unnamed_data_spec(&mft0, 0, info.total_clusters, None).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "Cannot locate $MFT $DATA runs")
-        })?;
+    let (mft0, mft_spec) = match read_mft_record0(dev.as_ref(), &info, info.mft_start_lcn) {
+        Some(found) => found,
+        None => {
+            let mirror =
+                read_mft_record0(dev.as_ref(), &info, info.mft_mirr_lcn).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "Cannot locate $MFT $DATA runs")
+                })?;
+            warnings.push(
+                "$MFT record 0 is damaged; located the MFT through its mirror ($MFTMirr)."
+                    .to_string(),
+            );
+            include_existing = true;
+            mirror
+        }
+    };
     let mut mft_runs = mft_spec.runs;
     let mft_size = mft_spec.size;
 
@@ -768,8 +815,11 @@ pub fn scan_ntfs(
                 if base_ref != 0 {
                     continue;
                 }
-                let deleted_file = !compact.in_use && !compact.is_dir && compact.has_data;
-                if deleted_file {
+                // Records 0-15 are NTFS's own metadata ($MFT, $Bitmap, ...).
+                let wanted = (!compact.in_use || (include_existing && cur_seg >= 16))
+                    && !compact.is_dir
+                    && compact.has_data;
+                if wanted {
                     candidate_segs.push(cur_seg);
                 }
                 records.insert(cur_seg, compact);
@@ -839,6 +889,9 @@ pub fn scan_ntfs(
             continue;
         }
         let meta = &records[&s_id];
+        if meta.in_use && rel_path.starts_with("$Extend/") {
+            continue; // change journal, quotas, ... (metadata, not user files)
+        }
         let ext = rel_path
             .rsplit('.')
             .next()
@@ -852,6 +905,19 @@ pub fn scan_ntfs(
 
         let (health, payload) = if spec.size == 0 {
             (FileHealth::ZeroByte, FilePayload::Empty)
+        } else if meta.in_use {
+            // A live file owns its clusters: no reuse / TRIM guessing needed.
+            let payload = match spec.resident {
+                Some(inline) => FilePayload::Inline(inline),
+                None => FilePayload::Extents {
+                    runs: spec.runs,
+                    unit_bytes: info.cluster_size,
+                    file_size: spec.size,
+                    compressed: spec.compressed,
+                    compression_unit_bytes: spec.compression_unit_clusters * info.cluster_size,
+                },
+            };
+            (FileHealth::Existing, payload)
         } else if let Some(inline) = spec.resident {
             let h = if inline.iter().all(|&b| b == 0) {
                 FileHealth::LikelyTrimmedZero
@@ -1240,5 +1306,89 @@ mod tests {
         assert_eq!(allocated_clusters(&bitmap, &[(Some(4), 4)]), 2); // clusters 5, 7
         assert_eq!(allocated_clusters(&bitmap, &[(Some(0), 4), (None, 9)]), 0);
         assert_eq!(allocated_clusters(&bitmap, &[(Some(8), 100)]), 1); // past end ignored
+    }
+
+    /// `ntfs_with_bitmap` with the MFT grown to 20 records (clusters 2-6) and a
+    /// live (not deleted) "live.txt" in record 17 (user files start at 16+).
+    fn ntfs_with_live_file() -> Vec<u8> {
+        let mut img = ntfs_with_bitmap(false);
+        let cluster_size = 4096usize;
+        let mft_base = 2 * cluster_size;
+        img[mft_base..mft_base + 1024].copy_from_slice(&make_mft_record(
+            1,
+            FLAG_IN_USE,
+            &make_nonres_data(&[0x11, 5, 2], 20 * 1024),
+        ));
+        img[12 * cluster_size..12 * cluster_size + 9].copy_from_slice(b"live data");
+        let mut attrs = make_fn_attr("live.txt", 5, 5);
+        attrs.extend_from_slice(&make_nonres_data(&[0x11, 1, 12], 9));
+        img[mft_base + 17 * 1024..mft_base + 18 * 1024].copy_from_slice(&make_mft_record(
+            1,
+            FLAG_IN_USE,
+            &attrs,
+        ));
+        img
+    }
+
+    fn scan_img(img: Vec<u8>, include_existing: bool) -> (Vec<RecoveredEntry>, Vec<String>) {
+        let dev: Arc<dyn BlockDevice> = Arc::new(MemDevice(img));
+        scan_ntfs_ex(&dev, include_existing, &AtomicBool::new(false), &mut |_| {}).unwrap()
+    }
+
+    #[test]
+    fn existing_files_are_listed_only_when_asked() {
+        let (deleted_only, _) = scan_img(ntfs_with_live_file(), false);
+        assert_eq!(deleted_only.len(), 1);
+        assert_eq!(deleted_only[0].name, "photo.jpg");
+
+        let (all, _) = scan_img(ntfs_with_live_file(), true);
+        let live = all
+            .iter()
+            .find(|e| e.name == "live.txt")
+            .expect("live file");
+        assert_eq!(all.len(), 2, "system records ($MFT, $Bitmap) stay hidden");
+        assert_eq!(live.health, FileHealth::Existing);
+        let dev = MemDevice(ntfs_with_live_file());
+        assert_eq!(
+            crate::core::recover::read_entry_bytes(&dev, live, 1024).unwrap(),
+            b"live data"
+        );
+    }
+
+    #[test]
+    fn wiped_boot_sector_is_read_from_its_backup() {
+        let mut img = ntfs_with_live_file();
+        let end = img.len();
+        let boot: Vec<u8> = img[..512].to_vec();
+        img[end - 512..].copy_from_slice(&boot);
+        img[..512].fill(0);
+
+        let (entries, warnings) = scan_img(img, false);
+        assert!(
+            warnings.iter().any(|w| w.contains("backup")),
+            "{:?}",
+            warnings
+        );
+        // The volume no longer opens in Windows: live files are listed by themselves.
+        assert_eq!(entries.len(), 2);
+    }
+
+    #[test]
+    fn damaged_mft_record_zero_is_read_from_the_mirror() {
+        let mut img = ntfs_with_live_file();
+        let cluster_size = 4096usize;
+        let mft_base = 2 * cluster_size;
+        let rec0: Vec<u8> = img[mft_base..mft_base + 1024].to_vec();
+        img[20 * cluster_size..20 * cluster_size + 1024].copy_from_slice(&rec0);
+        img[56..64].copy_from_slice(&20u64.to_le_bytes()); // $MFTMirr at cluster 20
+        img[mft_base..mft_base + 1024].fill(0);
+
+        let (entries, warnings) = scan_img(img, false);
+        assert!(
+            warnings.iter().any(|w| w.contains("$MFTMirr")),
+            "{:?}",
+            warnings
+        );
+        assert_eq!(entries.len(), 2);
     }
 }

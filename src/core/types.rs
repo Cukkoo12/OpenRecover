@@ -112,6 +112,9 @@ pub enum FileHealth {
     /// Some of the deleted file's clusters now belong to another file, so its
     /// content has been (at least partly) replaced.
     Overwritten,
+    /// Not deleted: a live file of a lost, damaged or RAW partition that the
+    /// system can no longer open. Its data is where the file system says.
+    Existing,
 }
 
 impl FileHealth {
@@ -159,6 +162,13 @@ impl FileHealth {
                     "Overwritten"
                 }
             }
+            Self::Existing => {
+                if tr {
+                    "Mevcut (Silinmemiş)"
+                } else {
+                    "Existing (Not Deleted)"
+                }
+            }
         }
     }
 }
@@ -179,13 +189,14 @@ impl FileCategory {
     pub fn from_ext(ext: &str) -> Self {
         match ext {
             "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "ico" | "svg" | "tif" | "tiff"
-            | "raw" | "cr2" | "cr3" | "nef" | "arw" | "dng" | "heic" | "heif" | "avif" => {
-                Self::Images
-            }
+            | "raw" | "cr2" | "cr3" | "nef" | "arw" | "dng" | "heic" | "heif" | "avif" | "psd"
+            | "psb" => Self::Images,
             "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "txt" | "rtf" | "md"
             | "csv" | "odt" | "ods" | "odp" | "epub" | "msg" => Self::Documents,
             "mp4" | "mov" | "mkv" | "avi" | "wmv" | "webm" | "flv" | "mp3" | "wav" | "flac"
-            | "ogg" | "m4a" | "aac" | "3gp" => Self::VideosAudio,
+            | "ogg" | "oga" | "ogv" | "opus" | "wma" | "mid" | "midi" | "m4a" | "aac" | "3gp" => {
+                Self::VideosAudio
+            }
             "zip" | "rar" | "7z" | "tar" | "gz" | "bz2" | "xz" | "iso" | "apk" => Self::Archives,
             "json" | "yaml" | "yml" | "toml" | "xml" | "ini" | "cfg" | "conf" | "rs" | "py"
             | "js" | "ts" | "tsx" | "jsx" | "cs" | "cpp" | "c" | "h" | "java" | "gd" | "html"
@@ -246,6 +257,38 @@ impl FileCategory {
                 }
             }
         }
+    }
+}
+
+impl FileCategory {
+    /// Categories a deep scan can be limited to (everything except `All`).
+    pub const CARVABLE: [FileCategory; 6] = [
+        Self::Images,
+        Self::Documents,
+        Self::VideosAudio,
+        Self::Archives,
+        Self::CodeConfig,
+        Self::Other,
+    ];
+}
+
+/// Extra choices for a scan beyond its [`ScanMode`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScanOptions {
+    /// Also list files that are not deleted. Meant for lost / damaged / RAW
+    /// partitions, whose files are intact but unreachable. Lost partitions and
+    /// volumes read through a backup boot sector turn this on by themselves.
+    pub include_existing: bool,
+    /// Deep scan only looks for these kinds of files; `None` = all of them.
+    pub carve_categories: Option<Vec<FileCategory>>,
+}
+
+impl ScanOptions {
+    /// Whether the deep scan should look for files with this extension.
+    pub fn carves_ext(&self, ext: &str) -> bool {
+        self.carve_categories
+            .as_ref()
+            .is_none_or(|cats| cats.contains(&FileCategory::from_ext(ext)))
     }
 }
 

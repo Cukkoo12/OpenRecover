@@ -347,6 +347,67 @@ pub fn detect_filesystem(dev: &dyn BlockDevice) -> FileSystemKind {
     FileSystemKind::Unknown
 }
 
+/// Where a file system keeps copies of its boot sector, for each possible sector
+/// size: NTFS in the volume's last sector, FAT32 at sector 6, exFAT at sector 12.
+fn backup_boot_offsets(dev: &dyn BlockDevice, kind: FileSystemKind) -> Vec<u64> {
+    const SECTOR_SIZES: [u64; 4] = [512, 1024, 2048, 4096];
+    let total = dev.total_size();
+    match kind {
+        FileSystemKind::Ntfs => SECTOR_SIZES
+            .iter()
+            .filter_map(|&s| total.checked_sub(s).map(|o| o / s * s))
+            .collect(),
+        FileSystemKind::Fat32 => SECTOR_SIZES.iter().map(|&s| 6 * s).collect(),
+        FileSystemKind::ExFat => SECTOR_SIZES.iter().map(|&s| 12 * s).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Reads the boot sector of a `kind` volume, falling back to the file system's
+/// backup copy when the first sector is damaged or wiped (TestDisk does the
+/// same). `valid` decides whether a sector is usable. Returns the sector and
+/// whether it is the backup.
+pub fn read_boot_sector(
+    dev: &dyn BlockDevice,
+    kind: FileSystemKind,
+    valid: &dyn Fn(&[u8]) -> bool,
+) -> io::Result<(Vec<u8>, bool)> {
+    let primary = dev.read_at(0, 512)?;
+    if valid(&primary) {
+        return Ok((primary, false));
+    }
+    for off in backup_boot_offsets(dev, kind) {
+        if let Ok(sec) = dev.read_at(off, 512) {
+            if valid(&sec) {
+                return Ok((sec, true));
+            }
+        }
+    }
+    Ok((primary, false))
+}
+
+/// File system of a volume whose own boot sector is unusable, judged from the
+/// backup boot sectors. Only meaningful for a single volume (a disk with a
+/// partition table would match the backup of its last partition).
+pub fn detect_filesystem_from_backup(dev: &dyn BlockDevice) -> FileSystemKind {
+    let sig_at = |kind: FileSystemKind, range: std::ops::Range<usize>, sig: &[u8]| {
+        backup_boot_offsets(dev, kind).into_iter().any(|off| {
+            dev.read_at(off, 512).is_ok_and(|s| {
+                s.len() >= 512 && s[510..512] == [0x55, 0xAA] && &s[range.clone()] == sig
+            })
+        })
+    };
+    if sig_at(FileSystemKind::Ntfs, 3..11, b"NTFS    ") {
+        FileSystemKind::Ntfs
+    } else if sig_at(FileSystemKind::ExFat, 3..11, b"EXFAT   ") {
+        FileSystemKind::ExFat
+    } else if sig_at(FileSystemKind::Fat32, 82..90, b"FAT32   ") {
+        FileSystemKind::Fat32
+    } else {
+        FileSystemKind::Unknown
+    }
+}
+
 /// Discovered MBR/GPT partition entry.
 #[derive(Debug, Clone)]
 pub struct PartitionEntry {

@@ -15,9 +15,9 @@ use crate::core::recover::{read_entry_bytes, recover_entries};
 use crate::core::session::{load_session, save_session};
 use crate::core::types::{
     format_bytes, format_date, local_utc_offset_secs, BusKind, DeviceInfo, FileCategory,
-    FileHealth, RecoverEvent, RecoverSummary, RecoveredEntry, ScanEvent, ScanMode,
+    FileHealth, RecoverEvent, RecoverSummary, RecoveredEntry, ScanEvent, ScanMode, ScanOptions,
 };
-use crate::core::{run_scan, FolderNode};
+use crate::core::{run_scan_with, FolderNode};
 use crate::i18n::Lang;
 
 // Warm Orange + Crisp White Design System
@@ -209,6 +209,10 @@ pub struct OpenRecoverApp {
     selected_device_idx: Option<usize>,
     show_physical_disks: bool,
     scan_mode: ScanMode,
+    /// List live files too (lost / RAW partitions).
+    include_existing: bool,
+    /// Kinds of files the deep scan looks for (never empty).
+    carve_categories: Vec<FileCategory>,
 
     // Scan state
     scanning: bool,
@@ -344,6 +348,8 @@ impl OpenRecoverApp {
             selected_device_idx: selected_idx,
             show_physical_disks: false,
             scan_mode: initial_mode,
+            include_existing: false,
+            carve_categories: FileCategory::CARVABLE.to_vec(),
 
             scanning: false,
             scan_cancel: Arc::new(AtomicBool::new(false)),
@@ -446,6 +452,11 @@ impl OpenRecoverApp {
         };
         let device = self.devices[dev_idx].clone();
         let mode = self.scan_mode;
+        let opts = ScanOptions {
+            include_existing: self.include_existing,
+            carve_categories: (self.carve_categories.len() < FileCategory::CARVABLE.len())
+                .then(|| self.carve_categories.clone()),
+        };
 
         self.show_home = false;
         self.scanning = true;
@@ -484,7 +495,7 @@ impl OpenRecoverApp {
         std::thread::spawn(move || {
             // No per-event wake-up: the scanning view repaints at BUSY_FRAME pace and
             // drains the channel each frame. Only the final event wakes the UI.
-            let final_ev = run_scan(&device, mode, &cancel, &mut |ev| {
+            let final_ev = run_scan_with(&device, mode, &opts, &cancel, &mut |ev| {
                 let _ = tx.send(ev);
             });
             let _ = tx.send(final_ev);
@@ -1032,7 +1043,7 @@ impl OpenRecoverApp {
         if let Some((key, desc)) = self.sort {
             let entries = &self.entries;
             let health_rank = |h: FileHealth| match h {
-                FileHealth::Intact | FileHealth::Resident => 0,
+                FileHealth::Existing | FileHealth::Intact | FileHealth::Resident => 0,
                 FileHealth::PartialOrCorrupted => 1,
                 FileHealth::ZeroByte => 2,
                 FileHealth::LikelyTrimmedZero => 3,
@@ -1637,6 +1648,43 @@ impl OpenRecoverApp {
                                             ui.label(
                                                 RichText::new(hint).size(11.5).color(TEXT_MUTED),
                                             );
+                                            ui.add_space(8.0);
+                                            ui.checkbox(
+                                                &mut self.include_existing,
+                                                RichText::new(self.lang.opt_include_existing())
+                                                    .size(12.0)
+                                                    .color(TEXT_SEC),
+                                            )
+                                            .on_hover_text(self.lang.opt_include_existing_hint());
+                                            if self.scan_mode != ScanMode::QuickTree {
+                                                ui.add_space(6.0);
+                                                ui.label(
+                                                    RichText::new(self.lang.carve_types_label())
+                                                        .size(11.5)
+                                                        .color(TEXT_MUTED),
+                                                );
+                                                let tr = self.lang.is_tr();
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                                    for cat in FileCategory::CARVABLE {
+                                                        let on =
+                                                            self.carve_categories.contains(&cat);
+                                                        if pill_button(ui, on, cat.label(tr))
+                                                            .clicked()
+                                                        {
+                                                            if !on {
+                                                                self.carve_categories.push(cat);
+                                                            } else if self.carve_categories.len()
+                                                                > 1
+                                                            {
+                                                                // At least one kind stays selected.
+                                                                self.carve_categories
+                                                                    .retain(|c| *c != cat);
+                                                            }
+                                                        }
+                                                    }
+                                                });
+                                            }
                                         });
 
                                         ui.with_layout(
@@ -3206,7 +3254,7 @@ fn render_brand_mark(ui: &mut egui::Ui, size: f32, busy: bool) {
 
 fn health_color(h: FileHealth) -> Color32 {
     match h {
-        FileHealth::Intact | FileHealth::Resident => EMERALD,
+        FileHealth::Existing | FileHealth::Intact | FileHealth::Resident => EMERALD,
         FileHealth::ZeroByte => TEXT_MUTED,
         FileHealth::LikelyTrimmedZero => RED,
         FileHealth::PartialOrCorrupted => AMBER,

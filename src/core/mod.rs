@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use device::{detect_filesystem, open_device_reader};
-use types::{DeviceInfo, FileSystemKind, RecoveredEntry, ScanEvent, ScanMode};
+use types::{DeviceInfo, FileSystemKind, RecoveredEntry, ScanEvent, ScanMode, ScanOptions};
 
 /// Tree node representing a folder in the scanned results for fast UI folder browsing.
 #[derive(Debug, Clone)]
@@ -88,6 +88,52 @@ pub fn run_scan(
     cancel: &AtomicBool,
     progress_cb: &mut dyn FnMut(ScanEvent),
 ) -> ScanEvent {
+    run_scan_with(device, mode, &ScanOptions::default(), cancel, progress_cb)
+}
+
+type FsScanResult = std::io::Result<(Vec<RecoveredEntry>, Vec<String>)>;
+
+/// File-system scan of one volume, or `None` for a kind without a scanner.
+fn scan_filesystem(
+    dev: &Arc<dyn device::BlockDevice>,
+    kind: FileSystemKind,
+    include_existing: bool,
+    cancel: &AtomicBool,
+    progress_cb: &mut dyn FnMut(ScanEvent),
+) -> Option<FsScanResult> {
+    Some(match kind {
+        FileSystemKind::Ntfs => ntfs::scan_ntfs_ex(dev, include_existing, cancel, progress_cb),
+        FileSystemKind::ExFat => fat::scan_exfat_ex(dev, include_existing, cancel, progress_cb),
+        FileSystemKind::Fat32 => fat::scan_fat32_ex(dev, include_existing, cancel, progress_cb),
+        _ => return None,
+    })
+}
+
+/// Adds a file-system scan's entries and warnings, or its error as a warning.
+fn push_result(
+    res: FsScanResult,
+    label: &str,
+    all: &mut Vec<RecoveredEntry>,
+    warnings: &mut Vec<String>,
+) {
+    match res {
+        Ok((mut e, mut w)) => {
+            all.append(&mut e);
+            warnings.append(&mut w);
+        }
+        Err(e) => warnings.push(format!("{} scan note: {}", label, e)),
+    }
+}
+
+/// [`run_scan`] with [`ScanOptions`]: list existing files too, limit the deep
+/// scan to some file categories.
+pub fn run_scan_with(
+    device: &DeviceInfo,
+    mode: ScanMode,
+    opts: &ScanOptions,
+    cancel: &AtomicBool,
+    progress_cb: &mut dyn FnMut(ScanEvent),
+) -> ScanEvent {
     let started = Instant::now();
     let dev = match open_device_reader(device) {
         Ok(d) => d,
@@ -99,79 +145,54 @@ pub fn run_scan(
     } else {
         detect_filesystem(dev.as_ref())
     };
+    // A partition found by the lost-partition search is not in any partition
+    // table, so Windows cannot open it: its live files are what the user is after.
+    let include_existing = opts.include_existing || device.id.starts_with("lost:");
 
     let mut all_entries: Vec<RecoveredEntry> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
 
     if matches!(mode, ScanMode::QuickTree | ScanMode::Combined) {
-        match fs_kind {
-            FileSystemKind::Ntfs => match ntfs::scan_ntfs(&dev, cancel, progress_cb) {
-                Ok((mut e, mut w)) => {
-                    all_entries.append(&mut e);
-                    warnings.append(&mut w);
-                }
-                Err(e) => warnings.push(format!("NTFS scan note: {}", e)),
-            },
-            FileSystemKind::ExFat => match fat::scan_exfat(&dev, cancel, progress_cb) {
-                Ok((mut e, mut w)) => {
-                    all_entries.append(&mut e);
-                    warnings.append(&mut w);
-                }
-                Err(e) => warnings.push(format!("exFAT scan note: {}", e)),
-            },
-            FileSystemKind::Fat32 => match fat::scan_fat32(&dev, cancel, progress_cb) {
-                Ok((mut e, mut w)) => {
-                    all_entries.append(&mut e);
-                    warnings.append(&mut w);
-                }
-                Err(e) => warnings.push(format!("FAT32 scan note: {}", e)),
-            },
-            _ => {
-                // A raw disk (PhysicalDrive / whole-disk image): scan every partition in
-                // its table, in Quick and Combined mode alike.
-                {
-                    let parts = device::parse_partitions(dev.as_ref());
-                    if parts.is_empty() && mode == ScanMode::QuickTree {
-                        warnings.push(
-                            "Unknown/RAW filesystem: run Deep Carving to recover by file signatures."
-                                .to_string(),
-                        );
-                    } else {
-                        for part in parts {
-                            let slice: Arc<dyn device::BlockDevice> =
-                                Arc::new(device::SliceBlockDevice::new(
-                                    Arc::clone(&dev),
-                                    part.offset_bytes,
-                                    part.size_bytes,
-                                ));
-                            let res = match part.fs_kind {
-                                FileSystemKind::Ntfs => {
-                                    ntfs::scan_ntfs(&slice, cancel, progress_cb)
-                                }
-                                FileSystemKind::ExFat => {
-                                    fat::scan_exfat(&slice, cancel, progress_cb)
-                                }
-                                FileSystemKind::Fat32 => {
-                                    fat::scan_fat32(&slice, cancel, progress_cb)
-                                }
-                                _ => continue,
-                            };
-                            match res {
-                                Ok((mut e, mut w)) => {
-                                    // Extents are partition-relative; make them disk-relative.
-                                    shift_extents_by(&mut e, part.offset_bytes);
-                                    renumber_after(&all_entries, &mut e);
-                                    all_entries.append(&mut e);
-                                    warnings.append(&mut w);
-                                }
-                                Err(e) => warnings.push(format!(
-                                    "Partition {} ({}) scan note: {}",
-                                    part.index, part.fs_kind, e
-                                )),
-                            }
-                        }
-                    }
-                }
+        if let Some(res) = scan_filesystem(&dev, fs_kind, include_existing, cancel, progress_cb) {
+            push_result(res, fs_kind.as_str(), &mut all_entries, &mut warnings);
+        } else {
+            // A raw disk (PhysicalDrive / whole-disk image): scan every partition in
+            // its table, in Quick and Combined mode alike.
+            let parts = device::parse_partitions(dev.as_ref());
+            let backup_kind = if parts.is_empty() {
+                // No table and no readable boot sector: a single volume whose first
+                // sector is damaged may still have its backup boot sector.
+                device::detect_filesystem_from_backup(dev.as_ref())
+            } else {
+                FileSystemKind::Unknown
+            };
+            if let Some(res) = scan_filesystem(&dev, backup_kind, true, cancel, progress_cb) {
+                push_result(res, backup_kind.as_str(), &mut all_entries, &mut warnings);
+            } else if parts.is_empty() && mode == ScanMode::QuickTree {
+                warnings.push(
+                    "Unknown/RAW filesystem: try Find Lost Partitions, or Deep Carving to recover by file signatures."
+                        .to_string(),
+                );
+            }
+            for part in parts {
+                let slice: Arc<dyn device::BlockDevice> = Arc::new(device::SliceBlockDevice::new(
+                    Arc::clone(&dev),
+                    part.offset_bytes,
+                    part.size_bytes,
+                ));
+                let Some(res) =
+                    scan_filesystem(&slice, part.fs_kind, include_existing, cancel, progress_cb)
+                else {
+                    continue;
+                };
+                let label = format!("Partition {} ({})", part.index, part.fs_kind);
+                let res = res.map(|(mut e, w)| {
+                    // Extents are partition-relative; make them disk-relative.
+                    shift_extents_by(&mut e, part.offset_bytes);
+                    renumber_after(&all_entries, &mut e);
+                    (e, w)
+                });
+                push_result(res, &label, &mut all_entries, &mut warnings);
             }
         }
     }
@@ -180,7 +201,7 @@ pub fn run_scan(
     recycle::restore_recycle_bin_names(dev.as_ref(), &mut all_entries);
 
     if matches!(mode, ScanMode::DeepCarve | ScanMode::Combined) {
-        match carver::scan_carve(&dev, cancel, progress_cb) {
+        match carver::scan_carve_with(&dev, opts, cancel, progress_cb) {
             Ok((mut e, mut w)) => {
                 let dropped = drop_carved_duplicates(&all_entries, &mut e);
                 if dropped > 0 {

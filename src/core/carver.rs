@@ -4,7 +4,7 @@ use std::sync::{mpsc, Arc, Mutex};
 
 use crate::core::device::BlockDevice;
 use crate::core::types::{
-    FileCategory, FileHealth, FilePayload, FileSystemKind, RecoveredEntry, ScanEvent,
+    FileCategory, FileHealth, FilePayload, FileSystemKind, RecoveredEntry, ScanEvent, ScanOptions,
 };
 
 const SCAN_BLOCK: usize = 2 * 1024 * 1024; // 2 MB aligned read chunks
@@ -699,6 +699,466 @@ fn carve_tiff_raw(
     Some((ext, folder, end))
 }
 
+// ----------------------------------------------------------------------------
+// Formats PhotoRec knows that were missing: Ogg (Vorbis / Opus / Theora), FLAC,
+// PSD / PSB, ASF (WMV / WMA), FLV, ICO, MIDI and RTF. Sizes again come from the
+// file's own structure, never from a guess.
+// ----------------------------------------------------------------------------
+
+fn be16(b: &[u8], o: usize) -> Option<u64> {
+    Some(u64::from(u16::from_be_bytes(
+        b.get(o..o + 2)?.try_into().ok()?,
+    )))
+}
+fn be24(b: &[u8], o: usize) -> Option<u64> {
+    let v = b.get(o..o + 3)?;
+    Some((u64::from(v[0]) << 16) | (u64::from(v[1]) << 8) | u64::from(v[2]))
+}
+fn be32(b: &[u8], o: usize) -> Option<u64> {
+    Some(u64::from(u32::from_be_bytes(
+        b.get(o..o + 4)?.try_into().ok()?,
+    )))
+}
+fn le16(b: &[u8], o: usize) -> Option<u64> {
+    Some(u64::from(u16::from_le_bytes(
+        b.get(o..o + 2)?.try_into().ok()?,
+    )))
+}
+fn le32(b: &[u8], o: usize) -> Option<u64> {
+    Some(u64::from(u32::from_le_bytes(
+        b.get(o..o + 4)?.try_into().ok()?,
+    )))
+}
+fn le64(b: &[u8], o: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(b.get(o..o + 8)?.try_into().ok()?))
+}
+
+/// Ogg: walk the pages until every logical stream that began has ended.
+fn carve_ogg(dev: &dyn BlockDevice, start: u64) -> Option<(&'static str, &'static str, u64)> {
+    let mut pos = 0u64;
+    let mut kind = ("ogg", "OGG");
+    let mut begun: Vec<u32> = Vec::new();
+    let mut ended: Vec<u32> = Vec::new();
+    for page in 0..4_000_000u32 {
+        let h = dev.read_at(start + pos, 27 + 255).ok()?;
+        if h.len() < 27 || &h[0..4] != b"OggS" || h[4] != 0 {
+            return None; // stream cut off before its last page
+        }
+        let flags = h[5];
+        let serial = u32::from_le_bytes(h[14..18].try_into().ok()?);
+        let nseg = h[26] as usize;
+        let body: u64 = h.get(27..27 + nseg)?.iter().map(|&b| u64::from(b)).sum();
+        if page == 0 {
+            if flags & 0x02 == 0 {
+                return None; // must start with a beginning-of-stream page
+            }
+            let first = dev.read_at(start + 27 + nseg as u64, 8).ok()?;
+            kind = if first.starts_with(b"OpusHead") {
+                ("opus", "OPUS")
+            } else if first.starts_with(b"\x80theora") {
+                ("ogv", "OGV")
+            } else if first.starts_with(b"\x7FFLAC") {
+                ("oga", "OGA")
+            } else if first.starts_with(b"\x01vorbis") {
+                ("ogg", "OGG")
+            } else {
+                return None;
+            };
+        }
+        if flags & 0x02 != 0 && !begun.contains(&serial) {
+            begun.push(serial);
+        }
+        if !begun.contains(&serial) {
+            return None; // page of a stream that never began: not this file
+        }
+        if flags & 0x04 != 0 && !ended.contains(&serial) {
+            ended.push(serial);
+        }
+        pos += 27 + nseg as u64 + body;
+        if pos > MAX_CARVE_VIDEO {
+            return None;
+        }
+        if ended.len() == begun.len() {
+            return (page >= 1).then_some((kind.0, kind.1, pos));
+        }
+    }
+    None
+}
+
+fn crc8_flac(data: &[u8]) -> u8 {
+    data.iter().fold(0u8, |mut crc, &b| {
+        crc ^= b;
+        for _ in 0..8 {
+            crc = if crc & 0x80 != 0 {
+                (crc << 1) ^ 0x07
+            } else {
+                crc << 1
+            };
+        }
+        crc
+    })
+}
+
+fn crc16_flac(mut crc: u16, b: u8) -> u16 {
+    crc ^= u16::from(b) << 8;
+    for _ in 0..8 {
+        crc = if crc & 0x8000 != 0 {
+            (crc << 1) ^ 0x8005
+        } else {
+            crc << 1
+        };
+    }
+    crc
+}
+
+/// FLAC frame header at `h`: (header length, samples in the frame). The header
+/// ends in a CRC-8, so random 0xFFF8 bytes inside audio data are rejected.
+fn flac_frame_header(h: &[u8]) -> Option<(usize, u64)> {
+    if h.len() < 16 || h[0] != 0xFF || h[1] & 0xFE != 0xF8 {
+        return None;
+    }
+    let bs_code = h[2] >> 4;
+    let sr_code = h[2] & 0x0F;
+    if bs_code == 0 || sr_code == 15 || h[3] >> 4 >= 11 || (h[3] >> 1) & 7 == 3 || h[3] & 1 != 0 {
+        return None;
+    }
+    // UTF-8-style coded frame / sample number.
+    let lead = h[4].leading_ones() as usize;
+    let n = match lead {
+        0 => 1,
+        2..=7 => lead,
+        _ => return None,
+    };
+    if h[5..4 + n].iter().any(|&b| b & 0xC0 != 0x80) {
+        return None;
+    }
+    let mut pos = 4 + n;
+    let block = match bs_code {
+        1 => 192,
+        2..=5 => 576 << (bs_code - 2),
+        6 => {
+            pos += 1;
+            u64::from(h[pos - 1]) + 1
+        }
+        7 => {
+            pos += 2;
+            be16(h, pos - 2)? + 1
+        }
+        _ => 256 << (bs_code - 8),
+    };
+    pos += match sr_code {
+        12 => 1,
+        13 | 14 => 2,
+        _ => 0,
+    };
+    (crc8_flac(&h[..pos]) == h[pos]).then_some((pos + 1, block))
+}
+
+/// FLAC: metadata blocks, then frames. A frame ends where the CRC-16 over it is
+/// zero and the next valid frame header starts; the last frame is the one that
+/// reaches the stream's total sample count.
+fn carve_flac(dev: &dyn BlockDevice, start: u64) -> Option<u64> {
+    let mut pos = 4u64;
+    let mut total_samples = 0u64;
+    let mut max_frame = 0u64;
+    for _ in 0..128 {
+        let h = dev.read_at(start + pos, 4 + 34).ok()?;
+        let block_type = *h.first()? & 0x7F;
+        let len = be24(&h, 1)?;
+        if block_type == 127 {
+            return None;
+        }
+        if block_type == 0 {
+            if len != 34 {
+                return None;
+            }
+            max_frame = be24(&h, 4 + 7)?;
+            total_samples = (u64::from(h[4 + 13] & 0x0F) << 32) | be32(&h, 4 + 14)?;
+        }
+        pos += 4 + len;
+        if h[0] & 0x80 != 0 {
+            break;
+        }
+    }
+    if total_samples == 0 || pos > MAX_CARVE_DOC {
+        return None; // unknown length: no exact end to find
+    }
+    let window = if max_frame == 0 {
+        1024 * 1024
+    } else {
+        max_frame as usize + 16
+    };
+
+    let mut samples = 0u64;
+    loop {
+        let buf = dev.read_at(start + pos, window).ok()?;
+        let (hlen, block) = flac_frame_header(&buf)?;
+        samples += block;
+        let last = samples >= total_samples;
+        let mut crc = 0u16;
+        let mut next = None;
+        for (i, &b) in buf.iter().enumerate() {
+            if i > hlen + 2 && crc == 0 {
+                if last {
+                    next = Some(i);
+                    break;
+                }
+                if b == 0xFF && flac_frame_header(&buf[i..]).is_some() {
+                    next = Some(i);
+                    break;
+                }
+            }
+            crc = crc16_flac(crc, b);
+        }
+        if next.is_none() && last && crc == 0 && buf.len() > hlen + 2 {
+            next = Some(buf.len()); // last frame ends exactly at the device end
+        }
+        pos += next? as u64;
+        if pos > MAX_CARVE_DOC {
+            return None;
+        }
+        if last {
+            return Some(pos);
+        }
+    }
+}
+
+/// Photoshop PSD (v1) / PSB (v2): header + four length-prefixed sections; the
+/// image data size follows from its compression (raw or RLE).
+fn carve_psd(
+    dev: &dyn BlockDevice,
+    start: u64,
+    total: u64,
+) -> Option<(&'static str, &'static str, u64)> {
+    let h = dev.read_at(start, 26).ok()?;
+    if h.len() < 26 || &h[0..4] != b"8BPS" || h[6..12].iter().any(|&b| b != 0) {
+        return None;
+    }
+    let version = be16(&h, 4)?;
+    let channels = be16(&h, 12)?;
+    let height = be32(&h, 14)?;
+    let width = be32(&h, 18)?;
+    let depth = be16(&h, 22)?;
+    let max_side = if version == 1 { 30_000 } else { 300_000 };
+    if !(1..=2).contains(&version)
+        || !(1..=56).contains(&channels)
+        || !(1..=max_side).contains(&height)
+        || !(1..=max_side).contains(&width)
+        || ![1, 8, 16, 32].contains(&depth)
+        || be16(&h, 24)? > 9
+    {
+        return None;
+    }
+    let mut pos = 26u64;
+    for _ in 0..2 {
+        // color mode data, image resources
+        pos += 4 + be32(&dev.read_at(start + pos, 4).ok()?, 0)?;
+    }
+    let lm = dev.read_at(start + pos, 8).ok()?;
+    pos += if version == 1 {
+        4 + be32(&lm, 0)?
+    } else {
+        8 + u64::from_be_bytes(lm.get(0..8)?.try_into().ok()?)
+    };
+    let compression = be16(&dev.read_at(start + pos, 2).ok()?, 0)?;
+    pos += 2;
+    let rows = channels * height;
+    match compression {
+        0 => pos += rows * (width * depth).div_ceil(8),
+        1 => {
+            let count_size = if version == 1 { 2 } else { 4 };
+            let table_len = rows * count_size;
+            if table_len > 64 * 1024 * 1024 {
+                return None;
+            }
+            let table = dev.read_at(start + pos, table_len as usize).ok()?;
+            if table.len() as u64 != table_len {
+                return None;
+            }
+            let data: u64 = table
+                .chunks_exact(count_size as usize)
+                .map(|c| {
+                    if count_size == 2 {
+                        be16(c, 0).unwrap_or(0)
+                    } else {
+                        be32(c, 0).unwrap_or(0)
+                    }
+                })
+                .sum();
+            pos += table_len + data;
+        }
+        _ => return None, // ZIP-compressed image data: no stored length
+    }
+    let ext = if version == 1 { "psd" } else { "psb" };
+    (pos <= MAX_CARVE_ARCHIVE && start + pos <= total).then_some((ext, "PSD", pos))
+}
+
+const ASF_HEADER: [u8; 16] = [
+    0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0x00, 0xAA, 0x00, 0x62, 0xCE, 0x6C,
+];
+const ASF_FILE_PROPERTIES: [u8; 16] = [
+    0xA1, 0xDC, 0xAB, 0x8C, 0x47, 0xA9, 0xCF, 0x11, 0x8E, 0xE4, 0x00, 0xC0, 0x0C, 0x20, 0x53, 0x65,
+];
+const ASF_VIDEO_MEDIA: [u8; 16] = [
+    0xC0, 0xEF, 0x19, 0xBC, 0x4D, 0x5B, 0xCF, 0x11, 0xA8, 0xFD, 0x00, 0x80, 0x5F, 0x5C, 0x44, 0x2B,
+];
+
+/// ASF (WMV / WMA): the File Properties object stores the total file size.
+fn carve_asf(
+    dev: &dyn BlockDevice,
+    start: u64,
+    total: u64,
+) -> Option<(&'static str, &'static str, u64)> {
+    let h = dev.read_at(start, 30).ok()?;
+    let header_size = le64(&h, 16)?;
+    if !h.starts_with(&ASF_HEADER) || !(30..=4 * 1024 * 1024).contains(&header_size) {
+        return None;
+    }
+    let header = dev.read_at(start, header_size as usize).ok()?;
+    let mut off = 30usize;
+    let mut file_size = None;
+    while off + 24 <= header.len() {
+        let obj_size = le64(&header, off + 16)? as usize;
+        if obj_size < 24 {
+            return None;
+        }
+        if header[off..off + 16] == ASF_FILE_PROPERTIES {
+            file_size = le64(&header, off + 40);
+        }
+        off += obj_size;
+    }
+    let size = file_size?;
+    if size <= header_size || size > MAX_CARVE_VIDEO || start + size > total {
+        return None;
+    }
+    if find_bytes(&header, &ASF_VIDEO_MEDIA).is_some() {
+        Some(("wmv", "WMV", size))
+    } else {
+        Some(("wma", "WMA", size))
+    }
+}
+
+/// Flash video: walk the tags; every tag is followed by its own size, which
+/// confirms the walk is still inside the file.
+fn carve_flv(dev: &dyn BlockDevice, start: u64) -> Option<u64> {
+    let h = dev.read_at(start, 13).ok()?;
+    if h.len() < 13 || h[3] != 1 || h[4] & !0x05 != 0 || be32(&h, 5)? != 9 || be32(&h, 9)? != 0 {
+        return None;
+    }
+    let mut pos = 13u64;
+    let mut tags = 0u32;
+    loop {
+        let t = dev.read_at(start + pos, 11).ok()?;
+        if t.len() < 11 || ![8, 9, 18].contains(&(t[0] & 0x1F)) || be24(&t, 8)? != 0 {
+            break;
+        }
+        let data = be24(&t, 1)?;
+        let prev = dev.read_at(start + pos + 11 + data, 4).ok()?;
+        if be32(&prev, 0)? != 11 + data {
+            break;
+        }
+        pos += 11 + data + 4;
+        tags += 1;
+        if pos > MAX_CARVE_VIDEO {
+            return None;
+        }
+    }
+    (tags >= 2).then_some(pos)
+}
+
+/// Windows icon: a directory of images; the file ends after the furthest one.
+fn carve_ico(dev: &dyn BlockDevice, start: u64) -> Option<u64> {
+    let h = dev.read_at(start, 6 + 16 * 64).ok()?;
+    let count = le16(&h, 4)? as usize;
+    if !(1..=64).contains(&count) || h.len() < 6 + 16 * count {
+        return None;
+    }
+    let dir_end = (6 + 16 * count) as u64;
+    let mut end = dir_end;
+    for i in 0..count {
+        let e = &h[6 + 16 * i..6 + 16 * (i + 1)];
+        let planes = le16(e, 4)?;
+        let bpp = le16(e, 6)?;
+        let size = le32(e, 8)?;
+        let offset = le32(e, 12)?;
+        if e[3] != 0
+            || planes > 1
+            || ![0, 1, 4, 8, 16, 24, 32].contains(&bpp)
+            || size == 0
+            || size > 4 * 1024 * 1024
+            || offset < dir_end
+            || offset > 16 * 1024 * 1024
+        {
+            return None;
+        }
+        // Each image is a PNG or a BMP without its file header.
+        let img = dev.read_at(start + offset, 8).ok()?;
+        if !img.starts_with(b"\x89PNG\r\n\x1a\n") && le32(&img, 0)? != 40 {
+            return None;
+        }
+        end = end.max(offset + size);
+    }
+    (end <= MAX_CARVE_IMAGE).then_some(end)
+}
+
+/// Standard MIDI file: header chunk + the number of track chunks it announces.
+fn carve_midi(dev: &dyn BlockDevice, start: u64) -> Option<u64> {
+    let h = dev.read_at(start, 14).ok()?;
+    if h.len() < 14 || be32(&h, 4)? != 6 || be16(&h, 8)? > 2 {
+        return None;
+    }
+    let tracks = be16(&h, 10)?;
+    if tracks == 0 {
+        return None;
+    }
+    let mut pos = 14u64;
+    for _ in 0..tracks {
+        let t = dev.read_at(start + pos, 8).ok()?;
+        if t.len() < 8 || &t[0..4] != b"MTrk" {
+            return None;
+        }
+        pos += 8 + be32(&t, 4)?;
+        if pos > MAX_CARVE_DOC {
+            return None;
+        }
+    }
+    Some(pos)
+}
+
+/// RTF: the document is one brace group; it ends where the nesting returns to
+/// zero. RTF is 7-bit text, so a NUL byte means this is not (or no longer) RTF.
+fn carve_rtf(dev: &dyn BlockDevice, start: u64) -> Option<u64> {
+    let mut depth = 0u64;
+    let mut escaped = false;
+    let mut pos = 0u64;
+    while pos < MAX_CARVE_DOC {
+        let buf = dev.read_at(start + pos, 256 * 1024).ok()?;
+        if buf.is_empty() {
+            return None;
+        }
+        for (i, &b) in buf.iter().enumerate() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            match b {
+                0 => return None,
+                b'\\' => escaped = true,
+                b'{' => depth += 1,
+                b'}' => {
+                    depth = depth.checked_sub(1)?;
+                    if depth == 0 {
+                        return Some(pos + i as u64 + 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+        pos += buf.len() as u64;
+    }
+    None
+}
+
 /// Picks the real container type of an ISO-BMFF (`ftyp`) file from its major brand.
 /// iPhone photos (HEIC), QuickTime (MOV) and M4A share the `ftyp` signature with
 /// MP4, so labelling every hit ".mp4" left them unopenable after recovery.
@@ -775,12 +1235,36 @@ fn detect_at(
     sec: &[u8],
     abs_off: u64,
     total: u64,
+    allow: &dyn Fn(&str) -> bool,
+) -> Option<(&'static str, &'static str, u64)> {
+    let hit = detect_kind(dev, sec, abs_off, total, allow)?;
+    // Containers (ZIP, OLE, ...) are only classified after sizing them.
+    allow(hit.0).then_some(hit)
+}
+
+/// Signature check + sizing. `allow(ext)` skips the sizing work for file kinds
+/// the user did not ask for (a deep scan limited to, say, photos).
+fn detect_kind(
+    dev: &dyn BlockDevice,
+    sec: &[u8],
+    abs_off: u64,
+    total: u64,
+    allow: &dyn Fn(&str) -> bool,
 ) -> Option<(&'static str, &'static str, u64)> {
     if sec.starts_with(b"\xFF\xD8\xFF") {
+        if !allow("jpg") {
+            return None;
+        }
         carve_jpeg_size(dev, abs_off).map(|s| ("jpg", "JPG", s))
     } else if sec.starts_with(b"\x89PNG\r\n\x1a\n") {
+        if !allow("png") {
+            return None;
+        }
         carve_png_size(dev, abs_off).map(|s| ("png", "PNG", s))
     } else if sec.starts_with(b"GIF87a") || sec.starts_with(b"GIF89a") {
+        if !allow("gif") {
+            return None;
+        }
         carve_marker_end(dev, abs_off, b"\x00;", 0, MAX_CARVE_IMAGE).map(|s| ("gif", "GIF", s))
     } else if sec.starts_with(b"BM") && sec.len() >= 18 {
         let bmp_sz = u32::from_le_bytes(sec[2..6].try_into().unwrap()) as u64;
@@ -798,11 +1282,20 @@ fn detect_at(
         carve_riff_size(sec)
     } else if sec.len() >= 12 && &sec[4..8] == b"ftyp" {
         let (ext, folder) = classify_isobmff(&sec[8..12]);
+        if !allow(ext) {
+            return None;
+        }
         carve_mp4_size(dev, abs_off).map(|s| (ext, folder, s))
     } else if sec.starts_with(b"%PDF-") {
+        if !allow("pdf") {
+            return None;
+        }
         carve_marker_end(dev, abs_off, b"%%EOF", 0, MAX_CARVE_DOC)
             .map(|s| ("pdf", "PDF", s + pdf_eol_len(dev, abs_off + s)))
     } else if sec.starts_with(b"PK\x03\x04") {
+        if !allow("zip") && !allow("docx") {
+            return None;
+        }
         carve_zip_size(dev, abs_off).map(|s| {
             let (ext, folder) = classify_zip(dev, abs_off, s);
             (ext, folder, s)
@@ -812,15 +1305,70 @@ fn detect_at(
     } else if sec.starts_with(b"7z\xBC\xAF\x27\x1C") {
         carve_7z_size(sec, total, abs_off).map(|s| ("7z", "7Z", s))
     } else if sec.starts_with(b"Rar!\x1A\x07") {
+        if !allow("rar") {
+            return None;
+        }
         carve_rar_size(dev, abs_off).map(|s| ("rar", "RAR", s))
     } else if sec.starts_with(b"\x1A\x45\xDF\xA3") {
+        if !allow("mkv") {
+            return None;
+        }
         carve_mkv_size(dev, abs_off)
     } else if sec.starts_with(b"ID3") {
+        if !allow("mp3") {
+            return None;
+        }
         carve_mp3_size(dev, abs_off).map(|s| ("mp3", "MP3", s))
     } else if sec.starts_with(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1") {
+        if !allow("doc") {
+            return None;
+        }
         carve_ole(dev, abs_off)
     } else if sec.starts_with(b"II*\x00") || sec.starts_with(b"MM\x00*") {
+        if !allow("cr2") {
+            return None;
+        }
         carve_tiff_raw(dev, sec, abs_off)
+    } else if sec.starts_with(b"OggS") {
+        if !allow("ogg") {
+            return None;
+        }
+        carve_ogg(dev, abs_off)
+    } else if sec.starts_with(b"fLaC") {
+        if !allow("flac") {
+            return None;
+        }
+        carve_flac(dev, abs_off).map(|s| ("flac", "FLAC", s))
+    } else if sec.starts_with(b"8BPS") {
+        if !allow("psd") {
+            return None;
+        }
+        carve_psd(dev, abs_off, total)
+    } else if sec.starts_with(&ASF_HEADER) {
+        if !allow("wmv") {
+            return None;
+        }
+        carve_asf(dev, abs_off, total)
+    } else if sec.starts_with(b"FLV\x01") {
+        if !allow("flv") {
+            return None;
+        }
+        carve_flv(dev, abs_off).map(|s| ("flv", "FLV", s))
+    } else if sec.starts_with(b"\x00\x00\x01\x00") {
+        if !allow("ico") {
+            return None;
+        }
+        carve_ico(dev, abs_off).map(|s| ("ico", "ICO", s))
+    } else if sec.starts_with(b"MThd") {
+        if !allow("mid") {
+            return None;
+        }
+        carve_midi(dev, abs_off).map(|s| ("mid", "MIDI", s))
+    } else if sec.starts_with(b"{\\rtf1") {
+        if !allow("rtf") {
+            return None;
+        }
+        carve_rtf(dev, abs_off).map(|s| ("rtf", "RTF", s))
     } else {
         None
     }
@@ -835,6 +1383,7 @@ fn scan_block(
     step: usize,
     total: u64,
     cancel: &AtomicBool,
+    allow: &dyn Fn(&str) -> bool,
     hits: &mut Vec<Hit>,
     hit_count: &AtomicUsize,
 ) {
@@ -846,7 +1395,7 @@ fn scan_block(
         let sec = &buf[in_buf..];
         if !is_sector_zero(&sec[..sec.len().min(step)]) {
             let abs_off = block_off + in_buf as u64;
-            if let Some((ext, folder, size)) = detect_at(dev, sec, abs_off, total) {
+            if let Some((ext, folder, size)) = detect_at(dev, sec, abs_off, total, allow) {
                 hits.push((abs_off, ext, folder, size));
                 hit_count.fetch_add(1, Ordering::Relaxed);
             }
@@ -920,6 +1469,18 @@ pub fn scan_carve(
     cancel: &AtomicBool,
     progress_cb: &mut dyn FnMut(ScanEvent),
 ) -> io::Result<(Vec<RecoveredEntry>, Vec<String>)> {
+    scan_carve_with(dev, &ScanOptions::default(), cancel, progress_cb)
+}
+
+/// [`scan_carve`] that only looks for the file categories `opts` allows.
+pub fn scan_carve_with(
+    dev: &Arc<dyn BlockDevice>,
+    opts: &ScanOptions,
+    cancel: &AtomicBool,
+    progress_cb: &mut dyn FnMut(ScanEvent),
+) -> io::Result<(Vec<RecoveredEntry>, Vec<String>)> {
+    let allow = |ext: &str| opts.carves_ext(ext);
+    let allow: &(dyn Fn(&str) -> bool + Sync) = &allow;
     let total = dev.total_size();
     let step = dev.sector_size().max(512) as usize;
     let workers = carve_workers();
@@ -982,6 +1543,7 @@ pub fn scan_carve(
                                 step,
                                 total,
                                 cancel,
+                                allow,
                                 &mut block_hits,
                                 hit_count,
                             )
@@ -1158,7 +1720,9 @@ mod tests {
         let mut out = Vec::new();
         let mut off = 0usize;
         while off + 64 <= disk.len() {
-            if let Some((ext, _, size)) = detect_at(&dev, &disk[off..], off as u64, total) {
+            if let Some((ext, _, size)) =
+                detect_at(&dev, &disk[off..], off as u64, total, &|_| true)
+            {
                 out.push((off as u64, ext.to_string(), size));
                 off += (size as usize).div_ceil(512).max(1) * 512;
             } else {
@@ -1408,5 +1972,160 @@ mod tests {
             assert!(!expected.is_empty());
             assert_eq!(scan(disk), expected);
         }
+    }
+
+    /// Places each file at its own sector-aligned slot and returns the disk and
+    /// the expected (offset, ext, size) list.
+    fn disk_with(files: &[(&str, Vec<u8>)]) -> (Vec<u8>, Vec<(u64, String, u64)>) {
+        let mut disk = vec![0u8; 512];
+        let mut expected = Vec::new();
+        for (ext, bytes) in files {
+            let off = disk.len();
+            disk.extend_from_slice(bytes);
+            disk.resize((disk.len() + 1023) / 512 * 512 + 512, 0);
+            expected.push((off as u64, ext.to_string(), bytes.len() as u64));
+        }
+        disk.resize(disk.len() + 4096, 0);
+        (disk, expected)
+    }
+
+    fn ogg_page(flags: u8, serial: u32, body: &[u8]) -> Vec<u8> {
+        let mut p = b"OggS\x00".to_vec();
+        p.push(flags);
+        p.extend_from_slice(&[0u8; 8]); // granule
+        p.extend_from_slice(&serial.to_le_bytes());
+        p.extend_from_slice(&[0u8; 8]); // sequence + CRC
+        let mut segs = Vec::new();
+        let mut left = body.len();
+        while left >= 255 {
+            segs.push(255u8);
+            left -= 255;
+        }
+        segs.push(left as u8);
+        p.push(segs.len() as u8);
+        p.extend_from_slice(&segs);
+        p.extend_from_slice(body);
+        p
+    }
+
+    fn flac_file() -> Vec<u8> {
+        let mut f = b"fLaC".to_vec();
+        f.extend_from_slice(&[0x80, 0, 0, 34]); // last block: STREAMINFO
+        let mut si = [0u8; 34];
+        si[0..2].copy_from_slice(&192u16.to_be_bytes());
+        si[2..4].copy_from_slice(&192u16.to_be_bytes());
+        si[14..18].copy_from_slice(&384u32.to_be_bytes()); // 2 frames x 192 samples
+        f.extend_from_slice(&si);
+        for n in 0..2u8 {
+            let mut frame = vec![0xFF, 0xF8, 0x10, 0x00, n];
+            frame.push(crc8_flac(&frame));
+            frame.extend((0..60u8).map(|i| i.wrapping_mul(7).wrapping_add(n)));
+            let crc = frame.iter().fold(0u16, |c, &b| crc16_flac(c, b));
+            frame.extend_from_slice(&crc.to_be_bytes());
+            f.extend_from_slice(&frame);
+        }
+        f
+    }
+
+    fn psd_file() -> Vec<u8> {
+        let mut f = b"8BPS".to_vec();
+        f.extend_from_slice(&1u16.to_be_bytes());
+        f.extend_from_slice(&[0u8; 6]);
+        f.extend_from_slice(&1u16.to_be_bytes()); // channels
+        f.extend_from_slice(&2u32.to_be_bytes()); // height
+        f.extend_from_slice(&4u32.to_be_bytes()); // width
+        f.extend_from_slice(&8u16.to_be_bytes()); // depth
+        f.extend_from_slice(&1u16.to_be_bytes()); // grayscale
+        f.extend_from_slice(&0u32.to_be_bytes()); // color mode data
+        f.extend_from_slice(&4u32.to_be_bytes()); // image resources
+        f.extend_from_slice(b"8BIM");
+        f.extend_from_slice(&0u32.to_be_bytes()); // layers
+        f.extend_from_slice(&0u16.to_be_bytes()); // raw image data
+        f.extend_from_slice(&[0x55; 8]);
+        f
+    }
+
+    fn asf_file() -> Vec<u8> {
+        let total = 300u64;
+        let mut f = ASF_HEADER.to_vec();
+        f.extend_from_slice(&(30u64 + 104).to_le_bytes());
+        f.extend_from_slice(&1u32.to_le_bytes());
+        f.extend_from_slice(&[1, 2]);
+        let mut props = ASF_FILE_PROPERTIES.to_vec();
+        props.extend_from_slice(&104u64.to_le_bytes());
+        props.extend_from_slice(&[0u8; 16]); // file id
+        props.extend_from_slice(&total.to_le_bytes());
+        props.resize(104, 0);
+        f.extend_from_slice(&props);
+        f.resize(total as usize, 0x11);
+        f
+    }
+
+    fn flv_file() -> Vec<u8> {
+        let mut f = b"FLV\x01\x05\x00\x00\x00\x09\x00\x00\x00\x00".to_vec();
+        for (kind, len) in [(18u8, 10u32), (9, 5)] {
+            f.push(kind);
+            f.extend_from_slice(&len.to_be_bytes()[1..]);
+            f.extend_from_slice(&[0u8; 7]); // timestamp + stream id
+            f.extend(std::iter::repeat_n(0x42, len as usize));
+            f.extend_from_slice(&(11 + len).to_be_bytes());
+        }
+        f
+    }
+
+    fn ico_file() -> Vec<u8> {
+        let mut f = vec![0, 0, 1, 0, 1, 0];
+        f.extend_from_slice(&[16, 16, 0, 0]);
+        f.extend_from_slice(&1u16.to_le_bytes()); // planes
+        f.extend_from_slice(&32u16.to_le_bytes()); // bpp
+        f.extend_from_slice(&100u32.to_le_bytes()); // size
+        f.extend_from_slice(&22u32.to_le_bytes()); // offset
+        f.extend_from_slice(&40u32.to_le_bytes()); // BITMAPINFOHEADER
+        f.resize(122, 0x33);
+        f
+    }
+
+    #[test]
+    fn photorec_style_formats_are_carved_with_exact_sizes() {
+        let mut ogg = ogg_page(
+            0x02,
+            7,
+            b"OpusHead\x01\x02\x38\x01\x80\xBB\x00\x00\x00\x00\x00",
+        );
+        ogg.extend(ogg_page(0x00, 7, &[0x21; 300]));
+        ogg.extend(ogg_page(0x04, 7, &[0x22; 40]));
+        let midi =
+            b"MThd\x00\x00\x00\x06\x00\x00\x00\x01\x00\x60MTrk\x00\x00\x00\x04\x00\xFF\x2F\x00"
+                .to_vec();
+        let rtf = br"{\rtf1\ansi {\b bold} literal \{ brace \} and \\ backslash}".to_vec();
+
+        let (disk, expected) = disk_with(&[
+            ("opus", ogg),
+            ("flac", flac_file()),
+            ("psd", psd_file()),
+            ("wma", asf_file()),
+            ("flv", flv_file()),
+            ("ico", ico_file()),
+            ("mid", midi),
+            ("rtf", rtf),
+        ]);
+        assert_eq!(scan(disk), expected);
+    }
+
+    #[test]
+    fn deep_scan_can_be_limited_to_some_categories() {
+        let pdf = make_pdf(100);
+        let png = make_png(100);
+        let (disk, expected) = disk_with(&[("pdf", pdf), ("png", png)]);
+        let dev: Arc<dyn BlockDevice> = Arc::new(MemDev(disk));
+        let opts = ScanOptions {
+            include_existing: false,
+            carve_categories: Some(vec![FileCategory::Images]),
+        };
+        let (entries, _) =
+            scan_carve_with(&dev, &opts, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].ext, "png");
+        assert_eq!(entries[0].size, expected[1].2);
     }
 }

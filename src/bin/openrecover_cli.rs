@@ -8,10 +8,11 @@ use openrecover::core::device::{
 use openrecover::core::imaging::create_image;
 use openrecover::core::lost_partitions::{as_devices, find_lost_partitions, probe_at};
 use openrecover::core::recover::recover_entries;
-use openrecover::core::run_scan;
+use openrecover::core::run_scan_with;
 use openrecover::core::session::save_session;
 use openrecover::core::types::{
-    format_bytes, BusKind, DeviceInfo, FileSystemKind, RecoverEvent, ScanEvent, ScanMode,
+    format_bytes, BusKind, DeviceInfo, FileCategory, FileSystemKind, RecoverEvent, ScanEvent,
+    ScanMode, ScanOptions,
 };
 
 fn print_usage() {
@@ -19,6 +20,8 @@ fn print_usage() {
     println!("Usage:");
     println!("  openrecover-cli list");
     println!("  openrecover-cli scan <source> [--mode quick|carve|combined] [--at <offset>] [--filter <substr>] [--out <dest_dir>] [--save <scan.orscan>]");
+    println!("        [--include-existing]  also list files that are not deleted (lost / RAW partitions)");
+    println!("        [--types photos,docs,media,archives,code,other]  deep scan only these kinds");
     println!(
         r"  (<source> can also be a folder such as C:\Users\me\Desktop: its drive is scanned, results limited to it)"
     );
@@ -30,6 +33,7 @@ fn print_usage() {
     println!("  openrecover-cli scan sdcard.img --mode combined --out D:\\SD_Out");
     println!("  openrecover-cli find-partitions phys:1");
     println!("  openrecover-cli scan phys:1 --at 1048576 --out D:\\Lost_Partition");
+    println!("  openrecover-cli scan E: --mode carve --types photos,media --out D:\\Photos");
     println!("  openrecover-cli image phys:1 E:\\failing_disk.img");
 }
 
@@ -174,6 +178,7 @@ fn scan_cmd(args: &[String]) {
     let mut out_dir: Option<PathBuf> = None;
     let mut at: Option<u64> = None;
     let mut save_to: Option<PathBuf> = None;
+    let mut opts = ScanOptions::default();
 
     let mut i = 3;
     while i < args.len() {
@@ -184,6 +189,26 @@ fn scan_cmd(args: &[String]) {
                     "combined" => ScanMode::Combined,
                     _ => ScanMode::QuickTree,
                 };
+                i += 2;
+            }
+            "--include-existing" => {
+                opts.include_existing = true;
+                i += 1;
+            }
+            "--types" if i + 1 < args.len() => {
+                let cats = args[i + 1]
+                    .split(',')
+                    .map(|t| match t.trim().to_ascii_lowercase().as_str() {
+                        "photos" | "images" => FileCategory::Images,
+                        "docs" | "documents" => FileCategory::Documents,
+                        "media" | "video" | "audio" => FileCategory::VideosAudio,
+                        "archives" => FileCategory::Archives,
+                        "code" => FileCategory::CodeConfig,
+                        "other" => FileCategory::Other,
+                        other => fail(&format!("Unknown --types value: {}", other), 1),
+                    })
+                    .collect();
+                opts.carve_categories = Some(cats);
                 i += 2;
             }
             "--filter" if i + 1 < args.len() => {
@@ -238,7 +263,7 @@ fn scan_cmd(args: &[String]) {
 
     println!("Scanning {} ({:?})...", device.display_name, mode);
     let cancel = Arc::new(AtomicBool::new(false));
-    let res = run_scan(&device, mode, &cancel, &mut |ev| {
+    let res = run_scan_with(&device, mode, &opts, &cancel, &mut |ev| {
         if let ScanEvent::Progress {
             stage,
             fraction,

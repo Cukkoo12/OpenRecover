@@ -155,6 +155,7 @@ fn health_code(v: FileHealth) -> u8 {
         FileHealth::LikelyTrimmedZero => 3,
         FileHealth::PartialOrCorrupted => 4,
         FileHealth::Overwritten => 5,
+        FileHealth::Existing => 6,
     }
 }
 fn health_from(c: u8) -> io::Result<FileHealth> {
@@ -165,6 +166,7 @@ fn health_from(c: u8) -> io::Result<FileHealth> {
         3 => FileHealth::LikelyTrimmedZero,
         4 => FileHealth::PartialOrCorrupted,
         5 => FileHealth::Overwritten,
+        6 => FileHealth::Existing,
         _ => return Err(bad("unknown health code")),
     })
 }

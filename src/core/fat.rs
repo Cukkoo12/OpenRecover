@@ -209,12 +209,29 @@ fn read_exfat_bitmap(
     Some(bitmap)
 }
 
+/// Scan an exFAT volume for deleted files.
 pub fn scan_exfat(
     dev: &Arc<dyn BlockDevice>,
     cancel: &AtomicBool,
     progress_cb: &mut dyn FnMut(ScanEvent),
 ) -> io::Result<(Vec<RecoveredEntry>, Vec<String>)> {
-    let boot = dev.read_at(0, 512)?;
+    scan_exfat_ex(dev, false, cancel, progress_cb)
+}
+
+/// Scan an exFAT volume; `include_existing` also lists files that are not
+/// deleted. A damaged boot sector is read from the backup boot region
+/// (sector 12), which also turns `include_existing` on.
+pub fn scan_exfat_ex(
+    dev: &Arc<dyn BlockDevice>,
+    include_existing: bool,
+    cancel: &AtomicBool,
+    progress_cb: &mut dyn FnMut(ScanEvent),
+) -> io::Result<(Vec<RecoveredEntry>, Vec<String>)> {
+    let (boot, boot_from_backup) =
+        crate::core::device::read_boot_sector(dev.as_ref(), FileSystemKind::ExFat, &|b| {
+            b.len() >= 512 && &b[3..11] == b"EXFAT   "
+        })?;
+    let include_existing = include_existing || boot_from_backup;
     if boot.len() < 512 || &boot[3..11] != b"EXFAT   " {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -240,6 +257,10 @@ pub fn scan_exfat(
 
     let mut entries = Vec::new();
     let mut warnings = Vec::new();
+    if boot_from_backup {
+        warnings
+            .push("exFAT boot sector is damaged; used its backup copy (sector 12).".to_string());
+    }
 
     // exFAT tracks free/used clusters in an allocation bitmap, not in the FAT.
     let alloc_bitmap = read_exfat_bitmap(
@@ -362,7 +383,7 @@ pub fn scan_exfat(
                                         rel_path,
                                     ));
                                 }
-                            } else if entry_deleted {
+                            } else if entry_deleted || include_existing {
                                 let ext = name
                                     .rsplit('.')
                                     .next()
@@ -379,6 +400,7 @@ pub fn scan_exfat(
                                     first_cluster,
                                     data_len,
                                     no_fat_chain || entry_deleted,
+                                    !entry_deleted,
                                     &|chain: &[u32]| chain.iter().any(|&c| in_use(c)),
                                 );
                                 entries.push(RecoveredEntry {
@@ -470,12 +492,41 @@ fn lfn_chunk_chars(entry: &[u8]) -> Vec<u16> {
     chars
 }
 
+/// Scan a FAT32 volume for deleted files.
 pub fn scan_fat32(
     dev: &Arc<dyn BlockDevice>,
     cancel: &AtomicBool,
     progress_cb: &mut dyn FnMut(ScanEvent),
 ) -> io::Result<(Vec<RecoveredEntry>, Vec<String>)> {
-    let boot = dev.read_at(0, 512)?;
+    scan_fat32_ex(dev, false, cancel, progress_cb)
+}
+
+/// Whether `b` is a usable FAT32 boot sector (BPB with a FAT32 FAT size).
+fn fat32_boot_ok(b: &[u8]) -> bool {
+    if b.len() < 512 {
+        return false;
+    }
+    let bps = u16::from_le_bytes([b[11], b[12]]);
+    let fat_sz32 = u32::from_le_bytes([b[36], b[37], b[38], b[39]]);
+    bps.is_power_of_two()
+        && bps >= 512
+        && b[13] != 0
+        && fat_sz32 != 0
+        && (&b[82..90] == b"FAT32   " || b[510..512] == [0x55, 0xAA])
+}
+
+/// Scan a FAT32 volume; `include_existing` also lists files that are not
+/// deleted. A damaged boot sector is read from the backup at sector 6, which
+/// also turns `include_existing` on.
+pub fn scan_fat32_ex(
+    dev: &Arc<dyn BlockDevice>,
+    include_existing: bool,
+    cancel: &AtomicBool,
+    progress_cb: &mut dyn FnMut(ScanEvent),
+) -> io::Result<(Vec<RecoveredEntry>, Vec<String>)> {
+    let (boot, boot_from_backup) =
+        crate::core::device::read_boot_sector(dev.as_ref(), FileSystemKind::Fat32, &fat32_boot_ok)?;
+    let include_existing = include_existing || boot_from_backup;
     if boot.len() < 512 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -511,6 +562,9 @@ pub fn scan_fat32(
 
     let mut entries = Vec::new();
     let mut warnings = Vec::new();
+    if boot_from_backup {
+        warnings.push("FAT32 boot sector is damaged; used its backup copy (sector 6).".to_string());
+    }
     let machine_offset = crate::core::types::local_utc_offset_secs();
     let mut visited_dirs: HashSet<u32> = HashSet::new();
     let mut queue: Vec<(u32, bool, String)> = vec![(root_clus, false, String::new())];
@@ -612,7 +666,7 @@ pub fn scan_fat32(
                 if first_cluster >= 2 {
                     queue.push((first_cluster, is_deleted, rel_path));
                 }
-            } else if is_deleted {
+            } else if is_deleted || include_existing {
                 let ext = name
                     .rsplit('.')
                     .next()
@@ -628,6 +682,7 @@ pub fn scan_fat32(
                     first_cluster,
                     file_size,
                     false,
+                    !is_deleted,
                     // FAT32 clears a deleted file's FAT links; a non-zero entry means reuse.
                     &|chain: &[u32]| fat32_any_in_use(dev.as_ref(), fat_offset, chain),
                 );
@@ -674,6 +729,7 @@ fn build_fat_payload(
     first_cluster: u32,
     file_size: u64,
     assume_contiguous: bool,
+    existing: bool,
     any_in_use: &dyn Fn(&[u32]) -> bool,
 ) -> (FileHealth, FilePayload) {
     if file_size == 0 {
@@ -696,7 +752,8 @@ fn build_fat_payload(
             cluster_count,
             needed_clusters,
         );
-        if fat_chain.len() >= needed_clusters {
+        if fat_chain.len() >= needed_clusters || existing {
+            // A live file's FAT chain is authoritative, even when it is short.
             fat_chain
         } else {
             // Deleted FAT32 entries normally have FAT links cleared to 0; assume contiguous from first_cluster.
@@ -708,6 +765,22 @@ fn build_fat_payload(
     };
 
     let runs = clusters_to_byte_runs(&chain, heap_offset, cluster_size);
+    if existing {
+        // Not deleted: its clusters are its own, so no reuse / TRIM guessing.
+        let health = if chain.len() < needed_clusters {
+            FileHealth::PartialOrCorrupted
+        } else {
+            FileHealth::Existing
+        };
+        let payload = FilePayload::Extents {
+            runs,
+            unit_bytes: 1,
+            file_size,
+            compressed: false,
+            compression_unit_bytes: 0,
+        };
+        return (health, payload);
+    }
     let peek = if let Some((Some(off), _)) = runs.first() {
         dev.read_at(*off, (file_size as usize).min(4096))
             .unwrap_or_default()
@@ -953,5 +1026,81 @@ mod tests {
         let (entries, _) = scan_fat32_image(fat32_image(true));
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].health, FileHealth::Overwritten);
+    }
+
+    /// FAT32 volume laid out like a real one: 8 reserved sectors (boot at 0,
+    /// backup boot at 6), one FAT, a live "LIVE.TXT" and a deleted "_ONE.TXT".
+    fn fat32_with_backup_boot() -> Vec<u8> {
+        let sector = 512usize;
+        let mut img = vec![0u8; 64 * sector];
+        img[11..13].copy_from_slice(&512u16.to_le_bytes());
+        img[13] = 1;
+        img[14..16].copy_from_slice(&8u16.to_le_bytes()); // reserved
+        img[16] = 1;
+        img[32..36].copy_from_slice(&64u32.to_le_bytes());
+        img[36..40].copy_from_slice(&1u32.to_le_bytes());
+        img[44..48].copy_from_slice(&2u32.to_le_bytes());
+        img[50..52].copy_from_slice(&6u16.to_le_bytes()); // backup boot sector
+        img[82..90].copy_from_slice(b"FAT32   ");
+        img[510] = 0x55;
+        img[511] = 0xAA;
+        let boot = img[..512].to_vec();
+        img[6 * sector..7 * sector].copy_from_slice(&boot);
+
+        let fat = 8 * sector;
+        let data = 9 * sector;
+        let cluster = |c: usize| data + (c - 2) * sector;
+        for c in [2usize, 5] {
+            img[fat + c * 4..fat + c * 4 + 4].copy_from_slice(&0x0FFF_FFFFu32.to_le_bytes());
+        }
+        img[cluster(5)..cluster(5) + 4].copy_from_slice(b"live");
+        img[cluster(7)..cluster(7) + 4].copy_from_slice(b"gone");
+        let entry = |name: &[u8; 11], first: u16, size: u32| {
+            let mut e = [0u8; 32];
+            e[..11].copy_from_slice(name);
+            e[11] = 0x20;
+            e[26..28].copy_from_slice(&first.to_le_bytes());
+            e[28..32].copy_from_slice(&size.to_le_bytes());
+            e
+        };
+        let root = cluster(2);
+        img[root..root + 32].copy_from_slice(&entry(b"LIVE    TXT", 5, 4));
+        img[root + 32..root + 64].copy_from_slice(&entry(b"\xE5ONE    TXT", 7, 4));
+        img
+    }
+
+    #[test]
+    fn fat32_lists_existing_files_and_uses_backup_boot_sector() {
+        let scan = |img: Vec<u8>, existing: bool| {
+            let dev: Arc<dyn BlockDevice> = Arc::new(MemDev(img));
+            scan_fat32_ex(&dev, existing, &AtomicBool::new(false), &mut |_| {}).unwrap()
+        };
+        let (deleted, _) = scan(fat32_with_backup_boot(), false);
+        assert_eq!(deleted.len(), 1);
+        assert_eq!(deleted[0].name, "_ONE.TXT");
+
+        let (all, _) = scan(fat32_with_backup_boot(), true);
+        let live = all
+            .iter()
+            .find(|e| e.name == "LIVE.TXT")
+            .expect("live file");
+        assert_eq!(live.health, FileHealth::Existing);
+
+        // Boot sector wiped: the backup at sector 6 is used, live files included.
+        let mut wiped = fat32_with_backup_boot();
+        wiped[..512].fill(0);
+        let (entries, warnings) = scan(wiped.clone(), false);
+        assert!(
+            warnings.iter().any(|w| w.contains("backup")),
+            "{:?}",
+            warnings
+        );
+        assert_eq!(entries.len(), 2);
+        let dev = MemDev(wiped);
+        let live = entries.iter().find(|e| e.name == "LIVE.TXT").unwrap();
+        assert_eq!(
+            crate::core::recover::read_entry_bytes(&dev, live, 64).unwrap(),
+            b"live"
+        );
     }
 }

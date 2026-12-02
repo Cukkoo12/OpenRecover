@@ -10,7 +10,9 @@ use crate::core::types::{
 const SCAN_BLOCK: usize = 2 * 1024 * 1024; // 2 MB aligned read chunks
 const MAX_CARVE_IMAGE: u64 = 50 * 1024 * 1024;
 const MAX_CARVE_DOC: u64 = 128 * 1024 * 1024;
-const MAX_CARVE_VIDEO: u64 = 4 * 1024 * 1024 * 1024;
+/// Upper bound for videos and archives. Not a real limit (videos and archives
+/// past 4 GB are common): their sizes are also checked against the device end.
+const MAX_CARVE_VIDEO: u64 = 1 << 40;
 
 fn is_sector_zero(sec: &[u8]) -> bool {
     let (prefix, aligned, suffix) = unsafe { sec.align_to::<u64>() };
@@ -189,7 +191,8 @@ fn carve_mp4_size(dev: &dyn BlockDevice, start: u64) -> Option<u64> {
         } else {
             sz32
         };
-        if atom_sz < 8 || pos + atom_sz > MAX_CARVE_VIDEO {
+        let end = pos.checked_add(atom_sz)?;
+        if atom_sz < 8 || end > MAX_CARVE_VIDEO || start + end > dev.total_size() {
             break;
         }
         if box_type == b"moov" || box_type == b"mdat" {
@@ -265,27 +268,136 @@ fn pdf_eol_len(dev: &dyn BlockDevice, at: u64) -> u64 {
     }
 }
 
+/// ZIP compression methods seen in the wild (stored, deflate, deflate64, bzip2,
+/// LZMA, zstd, MP3, XZ, PPMd, AES). Anything else is not a real local header.
+const ZIP_METHODS: [u16; 10] = [0, 8, 9, 12, 14, 93, 94, 95, 98, 99];
+
+/// ZIP: walk the local file headers to the central directory, then find the
+/// End Of Central Directory record that belongs to this archive.
+///
+/// Walking (instead of grabbing the first `PK\x05\x06`) skips over stored files
+/// inside the archive, such as a ZIP saved inside a ZIP, whose own end record
+/// used to cut the outer file short. Entries written with a data descriptor
+/// carry no size up front; from there on the end record is searched for and
+/// only accepted when its central directory ends exactly where it starts.
 fn carve_zip_size(dev: &dyn BlockDevice, start: u64) -> Option<u64> {
-    // Locate End of Central Directory PK\x05\x06 and add comment length at +20..22
     let mut pos = 0u64;
+    loop {
+        let h = dev.read_at(start + pos, 30).ok()?;
+        if h.len() < 30 {
+            return None;
+        }
+        match &h[0..4] {
+            b"PK\x03\x04" => {
+                let flags = u16::from_le_bytes([h[6], h[7]]);
+                let method = u16::from_le_bytes([h[8], h[9]]);
+                let name_len = u64::from(u16::from_le_bytes([h[26], h[27]]));
+                let extra_len = u64::from(u16::from_le_bytes([h[28], h[29]]));
+                if !ZIP_METHODS.contains(&method) || name_len == 0 || name_len > 4096 {
+                    return None;
+                }
+                if flags & 0x08 != 0 {
+                    break; // sizes follow the data: search for the end record instead
+                }
+                let mut compressed = u64::from(u32::from_le_bytes(h[18..22].try_into().ok()?));
+                if compressed == 0xFFFF_FFFF {
+                    compressed = zip64_local_size(dev, start + pos + 30 + name_len, &h, extra_len)?;
+                }
+                pos = pos
+                    .checked_add(30 + name_len + extra_len)?
+                    .checked_add(compressed)?;
+                if pos > MAX_CARVE_ARCHIVE || start + pos > dev.total_size() {
+                    return None;
+                }
+            }
+            // Central directory (or an archive with no entries): the end record follows.
+            // Anything else means a size field was off; the validated search below
+            // still finds this archive's own end record.
+            _ => break,
+        }
+    }
+    find_zip_end(dev, start, pos)
+}
+
+/// Compressed size from a local header's ZIP64 extra field (id 0x0001).
+fn zip64_local_size(dev: &dyn BlockDevice, extra_at: u64, h: &[u8], extra_len: u64) -> Option<u64> {
+    let extra = dev.read_at(extra_at, extra_len as usize).ok()?;
+    let mut p = 0usize;
+    while p + 4 <= extra.len() {
+        let id = u16::from_le_bytes([extra[p], extra[p + 1]]);
+        let len = u16::from_le_bytes([extra[p + 2], extra[p + 3]]) as usize;
+        if id == 0x0001 {
+            // Uncompressed size comes first when its 32-bit field is also maxed.
+            let skip = if h[22..26] == [0xFF; 4] { 8 } else { 0 };
+            let at = p + 4 + skip;
+            if at + 8 <= p + 4 + len {
+                return Some(u64::from_le_bytes(extra.get(at..at + 8)?.try_into().ok()?));
+            }
+            return None;
+        }
+        p += 4 + len;
+    }
+    None
+}
+
+/// Searches from `from` for this archive's End Of Central Directory record: the
+/// central directory it describes must end exactly where the record starts
+/// (offsets are relative to the archive's own start). Returns the archive size.
+fn find_zip_end(dev: &dyn BlockDevice, start: u64, from: u64) -> Option<u64> {
     let chunk_sz = 256 * 1024usize;
-    while pos < MAX_CARVE_DOC {
+    let mut pos = from;
+    while pos < MAX_CARVE_ARCHIVE {
         let buf = dev.read_at(start + pos, chunk_sz).ok()?;
         if buf.len() < 22 {
-            break;
+            return None;
         }
-        if let Some(hit) = find_bytes(&buf, b"PK\x05\x06") {
-            if hit + 22 <= buf.len() {
-                let comment_len = u16::from_le_bytes([buf[hit + 20], buf[hit + 21]]) as u64;
-                return Some(pos + hit as u64 + 22 + comment_len);
+        let mut at = 0usize;
+        while let Some(rel) = find_bytes(&buf[at..], b"PK\x05\x06") {
+            let hit = at + rel;
+            let e = pos + hit as u64;
+            let rec = dev.read_at(start + e, 22).ok()?;
+            if rec.len() == 22 && zip_end_matches(dev, start, e, &rec) {
+                let comment_len = u64::from(u16::from_le_bytes([rec[20], rec[21]]));
+                return Some(e + 22 + comment_len);
             }
+            at = hit + 1;
         }
         if buf.len() < chunk_sz {
-            break;
+            return None;
         }
         pos += (buf.len() - 24) as u64;
     }
     None
+}
+
+/// Whether the end record `rec` at archive offset `e` closes this archive.
+fn zip_end_matches(dev: &dyn BlockDevice, start: u64, e: u64, rec: &[u8]) -> bool {
+    let cd_size = u64::from(u32::from_le_bytes([rec[12], rec[13], rec[14], rec[15]]));
+    let cd_off = u64::from(u32::from_le_bytes([rec[16], rec[17], rec[18], rec[19]]));
+    if cd_size != 0xFFFF_FFFF && cd_off != 0xFFFF_FFFF {
+        return cd_off.checked_add(cd_size) == Some(e);
+    }
+    // ZIP64: the locator just before the end record points at the ZIP64 end
+    // record, which holds the real central directory size and offset.
+    let Some(loc_at) = e.checked_sub(20) else {
+        return false;
+    };
+    let Ok(loc) = dev.read_at(start + loc_at, 20) else {
+        return false;
+    };
+    if loc.len() < 20 || &loc[0..4] != b"PK\x06\x07" {
+        return false;
+    }
+    let z64_at = u64::from_le_bytes(loc[8..16].try_into().unwrap());
+    let Ok(z64) = dev.read_at(start + z64_at, 56) else {
+        return false;
+    };
+    if z64.len() < 56 || &z64[0..4] != b"PK\x06\x06" {
+        return false;
+    }
+    let cd_size = u64::from_le_bytes(z64[40..48].try_into().unwrap());
+    let cd_off = u64::from_le_bytes(z64[48..56].try_into().unwrap());
+    cd_off.checked_add(cd_size) == Some(z64_at)
 }
 
 // ----------------------------------------------------------------------------
@@ -294,7 +406,7 @@ fn carve_zip_size(dev: &dyn BlockDevice, start: u64) -> Option<u64> {
 // guess, so recovered files are neither cut short nor padded with junk.
 // ----------------------------------------------------------------------------
 
-const MAX_CARVE_ARCHIVE: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_CARVE_ARCHIVE: u64 = MAX_CARVE_VIDEO;
 const MAX_CARVE_RAW: u64 = 256 * 1024 * 1024;
 
 /// 7-Zip: the signature header stores where the trailing header ends.
@@ -349,7 +461,7 @@ fn carve_rar_size(dev: &dyn BlockDevice, start: u64) -> Option<u64> {
                 .checked_add(header_start as u64)?
                 .checked_add(header_size)?
                 .checked_add(data_size)?;
-            if pos > MAX_CARVE_ARCHIVE {
+            if pos > MAX_CARVE_ARCHIVE || start + pos > dev.total_size() {
                 return None;
             }
             if kind == 5 {
@@ -376,7 +488,7 @@ fn carve_rar_size(dev: &dyn BlockDevice, start: u64) -> Option<u64> {
                 0
             };
             pos += head_size + add_size;
-            if pos > MAX_CARVE_ARCHIVE {
+            if pos > MAX_CARVE_ARCHIVE || start + pos > dev.total_size() {
                 return None;
             }
             if kind == 0x7B {
@@ -416,8 +528,8 @@ fn carve_mkv_size(dev: &dyn BlockDevice, start: u64) -> Option<(&'static str, &'
         return None;
     }
     let (seg_len, l2) = ebml_vint(&h, seg + 4)?;
-    let size = (seg + 4 + l2) as u64 + seg_len;
-    if size > MAX_CARVE_ARCHIVE {
+    let size = ((seg + 4 + l2) as u64).checked_add(seg_len)?;
+    if size > MAX_CARVE_ARCHIVE || start + size > dev.total_size() {
         return None;
     }
     let header = &h[4 + l..seg];
@@ -880,7 +992,7 @@ fn carve_flac(dev: &dyn BlockDevice, start: u64) -> Option<u64> {
             break;
         }
     }
-    if total_samples == 0 || pos > MAX_CARVE_DOC {
+    if total_samples == 0 || pos > MAX_CARVE_VIDEO {
         return None; // unknown length: no exact end to find
     }
     let window = if max_frame == 0 {
@@ -914,7 +1026,7 @@ fn carve_flac(dev: &dyn BlockDevice, start: u64) -> Option<u64> {
             next = Some(buf.len()); // last frame ends exactly at the device end
         }
         pos += next? as u64;
-        if pos > MAX_CARVE_DOC {
+        if pos > MAX_CARVE_VIDEO {
             return None;
         }
         if last {
@@ -1422,8 +1534,97 @@ fn select_hits(mut hits: Vec<Hit>, step: usize) -> Vec<Hit> {
     kept
 }
 
-fn hit_to_entry(seq: usize, (abs_off, ext, folder, size): Hit) -> RecoveredEntry {
-    let name = format!("carved_{:06}.{}", seq, ext);
+/// Part number (1, 2, ...) of a RAR that is one volume of a multi-volume
+/// (split) archive, or `None` for a normal archive or an unknown number.
+fn rar_volume_part(dev: &dyn BlockDevice, start: u64) -> Option<u32> {
+    let h = dev.read_at(start, 64).ok()?;
+    if h.starts_with(b"Rar! ") {
+        // RAR5 main archive header: flag 0x01 = volume, 0x02 = number present
+        // (absent in the first volume, numbers count from 0).
+        let mut p = 8 + 4; // signature, header CRC32
+        rar_vint(&h, &mut p)?; // header size
+        if rar_vint(&h, &mut p)? != 1 {
+            return None;
+        }
+        let header_flags = rar_vint(&h, &mut p)?;
+        if header_flags & 0x01 != 0 {
+            rar_vint(&h, &mut p)?; // extra area size
+        }
+        let archive_flags = rar_vint(&h, &mut p)?;
+        if archive_flags & 0x01 == 0 {
+            return None;
+        }
+        let number = if archive_flags & 0x02 != 0 {
+            rar_vint(&h, &mut p)?
+        } else {
+            0
+        };
+        return u32::try_from(number).ok()?.checked_add(1);
+    }
+    if !h.starts_with(b"Rar! ") || h.get(9) != Some(&0x73) {
+        return None;
+    }
+    // RAR 2.9-4.x: main header flags 0x0001 = volume, 0x0100 = first volume; the
+    // number of the others is in the end-of-archive block (flag 0x0008).
+    let flags = u16::from_le_bytes([h[10], h[11]]);
+    if flags & 0x0001 == 0 {
+        return None;
+    }
+    if flags & 0x0100 != 0 {
+        return Some(1);
+    }
+    let mut pos = 7u64;
+    for _ in 0..1_000_000 {
+        let b = dev.read_at(start + pos, 13).ok()?;
+        if b.len() < 7 {
+            return None;
+        }
+        let kind = b[2];
+        let bflags = u16::from_le_bytes([b[3], b[4]]);
+        let head_size = u64::from(u16::from_le_bytes([b[5], b[6]]));
+        if kind == 0x7B {
+            if bflags & 0x0008 == 0 {
+                return None;
+            }
+            let at = if bflags & 0x0002 != 0 { 11 } else { 7 };
+            let number = u16::from_le_bytes([*b.get(at)?, *b.get(at + 1)?]);
+            return u32::from(number).checked_add(1);
+        }
+        if head_size < 7 {
+            return None;
+        }
+        let add_size = if bflags & 0x8000 != 0 && b.len() >= 11 {
+            u64::from(u32::from_le_bytes(b[7..11].try_into().ok()?))
+        } else {
+            0
+        };
+        pos += head_size + add_size;
+    }
+    None
+}
+
+/// `carved_000042` + `.part2.rar`: split RAR volumes keep their part number so
+/// they can be renamed to one set name (`backup.part1.rar`, ...) and extracted.
+pub(crate) fn carved_name(seq: usize, tail: &str) -> String {
+    format!("carved_{:06}{}", seq, tail)
+}
+
+/// The part of a carved name after its number, e.g. `.jpg` or `.part2.rar`.
+pub(crate) fn carved_tail(name: &str) -> &str {
+    name.strip_prefix("carved_")
+        .map(|rest| rest.trim_start_matches(|c: char| c.is_ascii_digit()))
+        .unwrap_or(name)
+}
+
+fn hit_to_entry(
+    seq: usize,
+    (abs_off, ext, folder, size): Hit,
+    part: Option<u32>,
+) -> RecoveredEntry {
+    let name = match part {
+        Some(n) => carved_name(seq, &format!(".part{}.{}", n, ext)),
+        None => carved_name(seq, &format!(".{}", ext)),
+    };
     let rel_path = format!("_DeepCarve/{}/{}", folder, name);
     let folder_path = format!("_DeepCarve/{}", folder);
     RecoveredEntry {
@@ -1590,7 +1791,12 @@ pub fn scan_carve_with(
     let entries = hits
         .into_iter()
         .enumerate()
-        .map(|(i, h)| hit_to_entry(i + 1, h))
+        .map(|(i, h)| {
+            let part = (h.1 == "rar")
+                .then(|| rar_volume_part(dev.as_ref(), h.0))
+                .flatten();
+            hit_to_entry(i + 1, h, part)
+        })
         .collect();
     Ok((entries, Vec::new()))
 }
@@ -1771,17 +1977,9 @@ mod tests {
         f
     }
 
-    /// ZIP with one local header naming `entry` and a valid end-of-central-directory.
+    /// Valid single-entry ZIP whose first (stored) entry is `entry`.
     fn make_zip(entry: &[u8], data: &[u8]) -> Vec<u8> {
-        let mut z = b"PK\x03\x04".to_vec();
-        z.extend_from_slice(&[0u8; 22]);
-        z.extend_from_slice(&(entry.len() as u16).to_le_bytes());
-        z.extend_from_slice(&0u16.to_le_bytes());
-        z.extend_from_slice(entry);
-        z.extend_from_slice(data);
-        z.extend_from_slice(b"PK\x05\x06");
-        z.extend_from_slice(&[0u8; 18]);
-        z
+        build_zip(&[(std::str::from_utf8(entry).unwrap(), data)], false)
     }
 
     fn make_7z() -> Vec<u8> {
@@ -2127,5 +2325,165 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].ext, "png");
         assert_eq!(entries[0].size, expected[1].2);
+    }
+
+    /// Builds a real ZIP of stored files: local headers, central directory and
+    /// end record. `descriptor` writes sizes after the data (bit 3), like
+    /// streaming zippers do.
+    fn build_zip(files: &[(&str, &[u8])], descriptor: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+        for (name, data) in files {
+            let offset = out.len() as u32;
+            let size = data.len() as u32;
+            let flags: u16 = if descriptor { 8 } else { 0 };
+            let header_size = if descriptor { 0 } else { size };
+            out.extend_from_slice(b"PK\x03\x04");
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&flags.to_le_bytes());
+            out.extend_from_slice(&[0u8; 2 + 4 + 4]); // method, time/date, crc
+            out.extend_from_slice(&header_size.to_le_bytes());
+            out.extend_from_slice(&header_size.to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(data);
+            if descriptor {
+                out.extend_from_slice(b"PK\x07\x08\x00\x00\x00\x00");
+                out.extend_from_slice(&size.to_le_bytes());
+                out.extend_from_slice(&size.to_le_bytes());
+            }
+            cd.extend_from_slice(b"PK\x01\x02");
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&flags.to_le_bytes());
+            cd.extend_from_slice(&[0u8; 2 + 4 + 4]);
+            cd.extend_from_slice(&size.to_le_bytes());
+            cd.extend_from_slice(&size.to_le_bytes());
+            cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&[0u8; 2 + 2 + 2 + 2 + 4]);
+            cd.extend_from_slice(&offset.to_le_bytes());
+            cd.extend_from_slice(name.as_bytes());
+        }
+        let cd_off = out.len() as u32;
+        out.extend_from_slice(&cd);
+        out.extend_from_slice(b"PK\x05\x06\x00\x00\x00\x00");
+        let n = (files.len() as u16).to_le_bytes();
+        out.extend_from_slice(&n);
+        out.extend_from_slice(&n);
+        out.extend_from_slice(&(cd.len() as u32).to_le_bytes());
+        out.extend_from_slice(&cd_off.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    fn zip_size_on_disk(zip: &[u8]) -> Option<u64> {
+        let mut disk = zip.to_vec();
+        disk.extend_from_slice(&[0xAB; 4096]); // unrelated data after the archive
+        carve_zip_size(&MemDev(disk), 0)
+    }
+
+    #[test]
+    fn zip_inside_zip_does_not_cut_the_outer_archive_short() {
+        // Regression: the inner archive's end record was taken as the outer one's.
+        let inner = build_zip(&[("a.txt", b"hello")], false);
+        for descriptor in [false, true] {
+            let outer = build_zip(&[("inner.zip", &inner), ("b.txt", b"world")], descriptor);
+            assert_eq!(
+                zip_size_on_disk(&outer),
+                Some(outer.len() as u64),
+                "data descriptor: {}",
+                descriptor
+            );
+        }
+    }
+
+    #[test]
+    fn zip_larger_than_128_mb_is_carved() {
+        // Regression: the end record was only searched for in the first 128 MB.
+        let big = vec![0x5Au8; 130 * 1024 * 1024];
+        let zip = build_zip(&[("video.mp4", &big), ("notes.txt", b"hi")], false);
+        assert_eq!(zip_size_on_disk(&zip), Some(zip.len() as u64));
+    }
+
+    /// RAR5 volume: main header with the volume flag (and number when not the
+    /// first), then an end-of-archive block saying more volumes follow.
+    fn rar5_volume(number: Option<u8>) -> Vec<u8> {
+        let mut f = b"Rar!\x1A\x07\x01\x00".to_vec();
+        let main: Vec<u8> = match number {
+            Some(n) => vec![1, 0, 0x03, n],
+            None => vec![1, 0, 0x01],
+        };
+        f.extend_from_slice(&[0, 0, 0, 0, main.len() as u8]);
+        f.extend_from_slice(&main);
+        f.extend_from_slice(&[0, 0, 0, 0, 3, 5, 0, 1]);
+        f
+    }
+
+    #[test]
+    fn split_rar_volumes_keep_their_part_number() {
+        let first = rar5_volume(None);
+        let second = rar5_volume(Some(1));
+        let mut disk = vec![0u8; 16 * 1024];
+        disk[4096..4096 + first.len()].copy_from_slice(&first);
+        disk[8192..8192 + second.len()].copy_from_slice(&second);
+        let dev: Arc<dyn BlockDevice> = Arc::new(MemDev(disk));
+        let (entries, _) = scan_carve(&dev, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["carved_000001.part1.rar", "carved_000002.part2.rar"]
+        );
+        assert_eq!(entries[0].size, first.len() as u64);
+        assert_eq!(entries[1].size, second.len() as u64);
+        assert_eq!(carved_tail(&entries[1].name), ".part2.rar");
+    }
+
+    /// Large virtual device: `head` at offset 0, zeros everywhere else.
+    struct SparseDev {
+        head: Vec<u8>,
+        size: u64,
+    }
+    impl BlockDevice for SparseDev {
+        fn read_at(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+            let end = (offset + len as u64).min(self.size);
+            if offset >= end {
+                return Ok(Vec::new());
+            }
+            Ok((offset..end)
+                .map(|o| self.head.get(o as usize).copied().unwrap_or(0))
+                .collect())
+        }
+        fn total_size(&self) -> u64 {
+            self.size
+        }
+        fn sector_size(&self) -> u32 {
+            512
+        }
+    }
+
+    #[test]
+    fn video_larger_than_4_gb_is_carved_whole() {
+        // Regression: a 5 GB `mdat` passed the old 4 GB cap only by being dropped,
+        // which cut camera videos down to their header.
+        let mdat = 5u64 << 30;
+        let mut head = Vec::new();
+        head.extend_from_slice(&24u32.to_be_bytes());
+        head.extend_from_slice(b"ftypisom");
+        head.extend_from_slice(&[0u8; 12]);
+        head.extend_from_slice(&1u32.to_be_bytes()); // 64-bit size follows
+        head.extend_from_slice(b"mdat");
+        head.extend_from_slice(&mdat.to_be_bytes());
+        let dev = SparseDev {
+            head,
+            size: 6 << 30,
+        };
+        assert_eq!(carve_mp4_size(&dev, 0), Some(24 + mdat));
+        // A size that runs past the device end is rejected, not trusted.
+        let small = SparseDev {
+            head: dev.head.clone(),
+            size: 1 << 30,
+        };
+        assert_eq!(carve_mp4_size(&small, 0), None);
     }
 }

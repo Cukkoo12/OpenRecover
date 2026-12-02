@@ -261,7 +261,7 @@ fn drop_carved_duplicates(named: &[RecoveredEntry], carved: &mut Vec<RecoveredEn
     carved.retain(|e| data_start(e).is_none_or(|off| !known.contains(&off)));
 
     for (i, e) in carved.iter_mut().enumerate() {
-        let name = format!("carved_{:06}.{}", i + 1, e.ext);
+        let name = carver::carved_name(i + 1, carver::carved_tail(&e.name));
         e.rel_path = format!("{}/{}", e.folder_path, name);
         e.rel_path_lower = e.rel_path.to_ascii_lowercase();
         e.name = name;

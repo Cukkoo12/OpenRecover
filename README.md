@@ -38,7 +38,7 @@ Geliştirirken yapay zekâ desteği (Claude) kullandım ve bunu saklamıyorum. K
 </a>
 
 - **Microsoft Store:** Tek tıkla kurulum ve otomatik güncellemeler için **[Microsoft Store sayfasından](https://apps.microsoft.com/detail/9p7107gzt7rv)** yükleyebilirsiniz.
-- **Taşınabilir Sürüm (Kurulum Gerektirmez):** **[GitHub Releases (v0.1.3)](https://github.com/Cukkoo12/OpenRecover/releases/latest)** sayfasından tek başına çalışan **[openrecover.exe](https://github.com/Cukkoo12/OpenRecover/releases/latest/download/openrecover.exe)** (`~5.9 MB`) dosyasını veya `OpenRecover-v0.1.3-windows-x64.zip` paketini indirebilirsiniz.
+- **Taşınabilir Sürüm (Kurulum Gerektirmez):** **[GitHub Releases (v0.1.4)](https://github.com/Cukkoo12/OpenRecover/releases/latest)** sayfasından tek başına çalışan **[openrecover.exe](https://github.com/Cukkoo12/OpenRecover/releases/latest/download/openrecover.exe)** (`~5.9 MB`) dosyasını veya `OpenRecover-v0.1.4-windows-x64.zip` paketini indirebilirsiniz.
 
 ### Özellikler
 
@@ -47,10 +47,11 @@ Geliştirirken yapay zekâ desteği (Claude) kullandım ve bunu saklamıyorum. K
   - **NTFS:** Tamponlu hızlı `$MFT` tarayıcı, USA fixup, `$ATTRIBUTE_LIST`, yerleşik (resident) dosyalar, işaretli datarun ve sparse/LZNT1 sıkıştırılmış akışlar, silinen klasörlerde `SequenceNumber + 1` ile ağaç kurma.
   - **exFAT:** `0x05 / 0x40 / 0x41` silinmiş dizin kayıtları, UTF-16LE dosya adları ve alt klasör taraması.
   - **FAT32:** `0xE5` silinmiş kayıtlar ve UCS-2 uzun dosya adı (`LFN`) geri yükleme.
-  - **Derin Tarama (Raw Carving, çok çekirdekli):** Fotoğraf `JPG`, `PNG`, `GIF`, `BMP`, `WEBP`, `HEIC/AVIF`, kamera RAW `CR2/CR3/NEF/ARW/DNG`; video/ses `MP4`, `MOV`, `MKV/WebM`, `AVI`, `WAV`, `MP3`, `M4A`, `3GP`; belge `PDF`, `DOCX/XLSX/PPTX`, `DOC/XLS/PPT`, `ODT/ODS/ODP`, `EPUB`; arşiv `ZIP`, `RAR`, `7z`, `APK`; ayrıca `SQLite`. Her dosyanın boyutu kendi yapısından hesaplanır, dosyalar eksik ya da fazlalıklı çıkmaz.
+  - **Derin Tarama (Raw Carving, çok çekirdekli):** Fotoğraf `JPG`, `PNG`, `GIF`, `BMP`, `WEBP`, `HEIC/AVIF`, `PSD`, `ICO`, kamera RAW `CR2/CR3/NEF/ARW/DNG`; video/ses `MP4`, `MOV`, `MKV/WebM`, `AVI`, `WMV/WMA`, `FLV`, `WAV`, `MP3`, `FLAC`, `OGG/Opus`, `M4A`, `MIDI`, `3GP`; belge `PDF`, `DOCX/XLSX/PPTX`, `DOC/XLS/PPT`, `ODT/ODS/ODP`, `EPUB`, `RTF`; arşiv `ZIP`, `RAR`, `7z`, `APK`; ayrıca `SQLite`. Her dosyanın boyutu kendi yapısından hesaplanır, dosyalar eksik ya da fazlalıklı çıkmaz. Hangi türlerin aranacağı seçilebilir (ör. yalnızca fotoğraflar).
 - **Dürüst Dosya Durumu:** NTFS `$Bitmap`, FAT tablosu ve exFAT ayırma haritası okunur; silindikten sonra alanı başka dosyaya verilmiş dosyalar **"Üzerine Yazılmış"** olarak işaretlenir. TRIM ile sıfırlanmış dosyalar `_TRIM_Zeroed` altına ayrılır.
 - **Bozuk Sektör Desteği:** Okunamayan sektörler atlanıp sıfırla doldurulur; tarama durmaz, etkilenen dosyalar raporda "eksik" olarak görünür.
 - **Kayıp Bölüm Arama:** Bölüm tablosu silinmiş veya bozulmuş disklerde NTFS, FAT32 ve exFAT bölümlerini önyükleme sektörlerinden (NTFS'te bölüm sonundaki yedekten de) bulur.
+- **Kayıp / RAW Bölümdeki Dosyalar:** Bulunan kayıp bölümlerde silinmemiş dosyalar da listelenir. Önyükleme sektörü bozuksa yedeği (NTFS: son sektör, FAT32: 6. sektör, exFAT: 12. sektör), `$MFT` bozuksa `$MFTMirr` kullanılır.
 - **Disk İmajı Alma:** Arızalı diskin önce birebir kopyasını (`.img`) alıp kopyayı taramanızı sağlar; okunamayan sektörler ayrı bir listeye kaydedilir.
 - **Geri Dönüşüm Kutusu:** Boşaltılmış Geri Dönüşüm Kutusundaki `$R…` dosyalarına orijinal adları ve klasörleri geri verilir.
 - **Kurtarma Raporu:** Her kurtarmada hedef klasöre dosya dosya durum, boyut ve hata nedenini içeren bir CSV rapor yazılır. Önceki kurtarmaların üzerine asla yazılmaz.
@@ -132,10 +133,11 @@ I built it with AI assistance (Claude) and I don't hide that. The code is open, 
   - **NTFS:** High-speed buffered `$MFT` parser with USA fixup, `$ATTRIBUTE_LIST`, resident inline data, variable-length signed dataruns, sparse & LZNT1 compressed streams, and deleted directory `SequenceNumber + 1` folder-tree reconstruction.
   - **exFAT:** Deleted `0x05 / 0x40 / 0x41` directory entries with UTF-16LE filenames and recursive deleted-subfolder traversal.
   - **FAT32:** Deleted `0xE5` entries with Long File Name (`LFN`) UCS-2 reconstruction and FAT-chain / contiguous recovery.
-  - **Deep Scan (signature carving, multi-core):** photos `JPG`, `PNG`, `GIF`, `BMP`, `WEBP`, `HEIC/AVIF`, camera RAW `CR2/CR3/NEF/ARW/DNG`; video/audio `MP4`, `MOV`, `MKV/WebM`, `AVI`, `WAV`, `MP3`, `M4A`, `3GP`; documents `PDF`, `DOCX/XLSX/PPTX`, `DOC/XLS/PPT`, `ODT/ODS/ODP`, `EPUB`; archives `ZIP`, `RAR`, `7z`, `APK`; plus `SQLite`. Each file's size is read from its own structure, so files come back neither cut short nor padded.
+  - **Deep Scan (signature carving, multi-core):** photos `JPG`, `PNG`, `GIF`, `BMP`, `WEBP`, `HEIC/AVIF`, `PSD`, `ICO`, camera RAW `CR2/CR3/NEF/ARW/DNG`; video/audio `MP4`, `MOV`, `MKV/WebM`, `AVI`, `WMV/WMA`, `FLV`, `WAV`, `MP3`, `FLAC`, `OGG/Opus`, `M4A`, `MIDI`, `3GP`; documents `PDF`, `DOCX/XLSX/PPTX`, `DOC/XLS/PPT`, `ODT/ODS/ODP`, `EPUB`, `RTF`; archives `ZIP`, `RAR`, `7z`, `APK`; plus `SQLite`. Each file's size is read from its own structure, so files come back neither cut short nor padded. You can limit the scan to some kinds of files (e.g. photos only).
 - **Honest File Status:** Reads the NTFS `$Bitmap`, the FAT table and the exFAT allocation bitmap; deleted files whose space was handed to another file are marked **Overwritten**. TRIM-zeroed files are separated into `_TRIM_Zeroed`.
 - **Bad Sector Handling:** Unreadable sectors are skipped and zero-filled; scans keep going and affected files show up as "partial" in the report.
 - **Lost Partition Search:** Finds NTFS, FAT32 and exFAT partitions on disks with a deleted or damaged partition table, from their boot sectors (for NTFS also from the backup at the partition's end).
+- **Files on Lost / RAW Partitions:** Found partitions also list files that were never deleted. A damaged boot sector is read from its backup (NTFS: last sector, FAT32: sector 6, exFAT: sector 12) and a damaged `$MFT` through `$MFTMirr`.
 - **Disk Imaging:** Make an exact copy (`.img`) of a failing disk first and scan the copy; unreadable sectors are listed in a separate file.
 - **Recycle Bin:** Files from an emptied Recycle Bin (`$R…`) get their original names and folders back.
 - **Recovery Report:** Every recovery writes a CSV to the destination with per-file status, size and error reason. Earlier recoveries are never overwritten.

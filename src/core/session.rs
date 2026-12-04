@@ -9,7 +9,8 @@ use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
 use crate::core::types::{
-    BusKind, DeviceInfo, FileCategory, FileHealth, FilePayload, FileSystemKind, RecoveredEntry,
+    BusKind, DeviceInfo, EntrySource, FileCategory, FileHealth, FilePayload, FileSystemKind,
+    RecoveredEntry,
 };
 
 const MAGIC: &[u8; 8] = b"ORSCAN\0\0";
@@ -240,16 +241,18 @@ fn read_device<R: Read>(d: &mut Dec<R>) -> io::Result<DeviceInfo> {
 
 fn write_entry<W: Write>(e: &mut Enc<W>, x: &RecoveredEntry) -> io::Result<()> {
     e.u64(x.id)?;
-    e.str(&x.name)?;
+    // Name and folder are part of `rel_path` now; still written so scan files
+    // stay readable by older versions.
+    e.str(x.name())?;
     e.str(&x.rel_path)?;
-    e.str(&x.folder_path)?;
+    e.str(x.folder_path())?;
     e.str(&x.ext)?;
     e.u64(x.size)?;
     e.u64(x.modified_unix as u64)?;
     e.u8(fs_code(x.fs_kind))?;
     e.u8(health_code(x.health))?;
     e.u8(category_code(x.category))?;
-    e.str(&x.source_desc)?;
+    e.str(&x.source.to_string())?;
     match &x.payload {
         FilePayload::Empty => e.u8(0),
         FilePayload::Inline(data) => {
@@ -279,16 +282,16 @@ fn write_entry<W: Write>(e: &mut Enc<W>, x: &RecoveredEntry) -> io::Result<()> {
 
 fn read_entry<R: Read>(d: &mut Dec<R>) -> io::Result<RecoveredEntry> {
     let id = d.u64()?;
-    let name = d.str()?;
+    let _name = d.str()?;
     let rel_path = d.str()?;
-    let folder_path = d.str()?;
+    let _folder_path = d.str()?;
     let ext = d.str()?;
     let size = d.u64()?;
     let modified_unix = d.u64()? as i64;
     let fs_kind = fs_from(d.u8()?)?;
     let health = health_from(d.u8()?)?;
     let category = category_from(d.u8()?)?;
-    let source_desc = d.str()?;
+    let source = EntrySource::parse(&d.str()?);
     let payload = match d.u8()? {
         0 => FilePayload::Empty,
         1 => FilePayload::Inline(d.bytes()?),
@@ -313,17 +316,14 @@ fn read_entry<R: Read>(d: &mut Dec<R>) -> io::Result<RecoveredEntry> {
     };
     Ok(RecoveredEntry {
         id,
-        rel_path_lower: rel_path.to_ascii_lowercase(),
-        name,
         rel_path,
-        folder_path,
         ext,
         size,
         modified_unix,
         fs_kind,
         health,
         category,
-        source_desc,
+        source,
         payload,
     })
 }
@@ -413,17 +413,19 @@ mod tests {
     fn entry(i: u64, payload: FilePayload, health: FileHealth) -> RecoveredEntry {
         RecoveredEntry {
             id: i,
-            name: format!("Tatil Fotoğrafı {}.jpg", i),
             rel_path: format!("Resimler/Tatil Fotoğrafı {}.jpg", i),
-            rel_path_lower: format!("resimler/tatil fotoğrafı {}.jpg", i),
-            folder_path: "Resimler".into(),
             ext: "jpg".into(),
             size: 1234 + i,
             modified_unix: 1_600_000_000 + i as i64,
             fs_kind: FileSystemKind::Ntfs,
             health,
             category: FileCategory::Images,
-            source_desc: format!("MFT #{}", i),
+            source: [
+                EntrySource::Mft(i),
+                EntrySource::Carved(0xABC0 + i),
+                EntrySource::Fat32(i as u32),
+                EntrySource::ExFat(i as u32),
+            ][i as usize % 4],
             payload,
         }
     }

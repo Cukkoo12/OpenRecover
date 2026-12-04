@@ -1,13 +1,17 @@
 pub mod carver;
 pub mod device;
 pub mod fat;
+pub mod freespace;
 pub mod imaging;
+pub mod linux;
 pub mod lost_partitions;
 pub mod ntfs;
 pub mod recover;
 pub mod recycle;
 pub mod session;
+pub mod shadow;
 pub mod types;
+pub mod verify;
 
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
@@ -43,7 +47,7 @@ impl FolderNode {
     pub fn build(entries: &[RecoveredEntry]) -> Self {
         let mut root = Self::new("Root".to_string(), String::new());
         for (idx, e) in entries.iter().enumerate() {
-            if e.folder_path.is_empty() {
+            if e.folder_path().is_empty() {
                 root.file_indices.push(idx);
                 root.total_files += 1;
                 root.total_bytes += e.size;
@@ -54,7 +58,7 @@ impl FolderNode {
             cur.total_bytes += e.size;
 
             let mut acc = String::new();
-            for part in e.folder_path.split('/').filter(|p| !p.is_empty()) {
+            for part in e.folder_path().split('/').filter(|p| !p.is_empty()) {
                 if !acc.is_empty() {
                     acc.push('/');
                 }
@@ -77,6 +81,22 @@ impl FolderNode {
         out.extend_from_slice(&self.file_indices);
         for child in self.children.values() {
             child.collect_all_indices(out);
+        }
+    }
+}
+
+/// Lowers the calling thread below normal priority. Scans and recoveries run
+/// for minutes at full speed on every core; without this a game or video in
+/// the foreground stutters and audio crackles while they run.
+pub fn background_priority() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        // SAFETY: the pseudo-handle of the current thread is always valid.
+        unsafe {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         }
     }
 }
@@ -134,6 +154,7 @@ pub fn run_scan_with(
     cancel: &AtomicBool,
     progress_cb: &mut dyn FnMut(ScanEvent),
 ) -> ScanEvent {
+    background_priority();
     let started = Instant::now();
     let dev = match open_device_reader(device) {
         Ok(d) => d,
@@ -147,7 +168,11 @@ pub fn run_scan_with(
     };
     // A partition found by the lost-partition search is not in any partition
     // table, so Windows cannot open it: its live files are what the user is after.
-    let include_existing = opts.include_existing || device.id.starts_with("lost:");
+    // A shadow copy is read like a lost partition: everything in it, then cut
+    // down to what changed since (below).
+    let shadow_root = shadow::origin_root(device);
+    let include_existing =
+        opts.include_existing || device.id.starts_with("lost:") || shadow_root.is_some();
 
     let mut all_entries: Vec<RecoveredEntry> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
@@ -197,11 +222,39 @@ pub fn run_scan_with(
         }
     }
 
+    if let (Some(root), false) = (shadow_root, opts.include_existing) {
+        progress_cb(ScanEvent::Progress {
+            stage: "Comparing".to_string(),
+            fraction: 1.0,
+            found_count: all_entries.len(),
+            detail: format!("with {}", root),
+        });
+        let same = shadow::keep_changed_since(&mut all_entries, std::path::Path::new(root));
+        if same > 0 {
+            warnings.push(format!(
+                "Shadow copy: {} files hidden (same as on {} today, deleted before the snapshot, Windows/program files, caches, logs); tick \"Also list files that are not deleted\" to see all.",
+                same, root
+            ));
+        }
+    }
+
     // Emptied Recycle Bin: "$RAB12CD.jpg" -> "_RecycleBin/C/Users/.../holiday.jpg".
     recycle::restore_recycle_bin_names(dev.as_ref(), &mut all_entries);
 
     if matches!(mode, ScanMode::DeepCarve | ScanMode::Combined) {
-        match carver::scan_carve_with(&dev, opts, cancel, progress_cb) {
+        let alloc = if opts.free_space_only {
+            let map = freespace::AllocMap::build(&dev, fs_kind);
+            if map.is_none() {
+                warnings.push(
+                    "Free space map unavailable (unknown or damaged file system); scanned the whole device."
+                        .to_string(),
+                );
+            }
+            map
+        } else {
+            None
+        };
+        match carver::scan_carve_masked(&dev, opts, alloc.as_ref(), cancel, progress_cb) {
             Ok((mut e, mut w)) => {
                 let dropped = drop_carved_duplicates(&all_entries, &mut e);
                 if dropped > 0 {
@@ -261,10 +314,8 @@ fn drop_carved_duplicates(named: &[RecoveredEntry], carved: &mut Vec<RecoveredEn
     carved.retain(|e| data_start(e).is_none_or(|off| !known.contains(&off)));
 
     for (i, e) in carved.iter_mut().enumerate() {
-        let name = carver::carved_name(i + 1, carver::carved_tail(&e.name));
-        e.rel_path = format!("{}/{}", e.folder_path, name);
-        e.rel_path_lower = e.rel_path.to_ascii_lowercase();
-        e.name = name;
+        let name = carver::carved_name(i + 1, carver::carved_tail(e.name()));
+        e.rel_path = format!("{}/{}", e.folder_path(), name);
     }
     before - carved.len()
 }
@@ -334,17 +385,14 @@ mod tests {
         let rel = format!("{}/{}", folder, name);
         RecoveredEntry {
             id: start,
-            name: name.into(),
-            rel_path_lower: rel.to_ascii_lowercase(),
             rel_path: rel,
-            folder_path: folder.into(),
             ext: name.rsplit('.').next().unwrap().into(),
             size: 100,
             modified_unix: 0,
             fs_kind: FileSystemKind::Ntfs,
             health,
             category: FileCategory::Images,
-            source_desc: String::new(),
+            source: Default::default(),
             payload: FilePayload::Extents {
                 runs: vec![(Some(start / unit), 1)],
                 unit_bytes: unit,

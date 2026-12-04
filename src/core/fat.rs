@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::core::device::BlockDevice;
 use crate::core::types::{
-    FileCategory, FileHealth, FilePayload, FileSystemKind, RecoveredEntry, ScanEvent,
+    EntrySource, FileCategory, FileHealth, FilePayload, FileSystemKind, RecoveredEntry, ScanEvent,
 };
 
 fn read_fat32_entry(dev: &dyn BlockDevice, fat_offset: u64, cluster: u32) -> Option<u32> {
@@ -209,6 +209,83 @@ fn read_exfat_bitmap(
     Some(bitmap)
 }
 
+/// Which data clusters of a FAT32 / exFAT volume are in use: bit `n` of
+/// `used` is cluster `n + 2`, which starts at `data_offset + n * cluster_size`.
+pub(crate) struct ClusterMap {
+    pub data_offset: u64,
+    pub cluster_size: u64,
+    pub used: Vec<u8>,
+}
+
+/// exFAT allocation bitmap as a [`ClusterMap`].
+pub(crate) fn exfat_allocation(dev: &dyn BlockDevice) -> Option<ClusterMap> {
+    let (boot, _) = crate::core::device::read_boot_sector(dev, FileSystemKind::ExFat, &|b| {
+        b.len() >= 512 && &b[3..11] == b"EXFAT   "
+    })
+    .ok()?;
+    let (sec_shift, spc_shift) = (boot[108], boot[109]);
+    if !(9..=12).contains(&sec_shift) || u32::from(sec_shift) + u32::from(spc_shift) > 25 {
+        return None;
+    }
+    let sector_size = 1u64 << sec_shift;
+    let cluster_size = sector_size << spc_shift;
+    let fat_offset = u32::from_le_bytes(boot[80..84].try_into().unwrap()) as u64 * sector_size;
+    let heap = u32::from_le_bytes(boot[88..92].try_into().unwrap()) as u64 * sector_size;
+    let count = u32::from_le_bytes(boot[92..96].try_into().unwrap()) as u64;
+    let root = u32::from_le_bytes(boot[96..100].try_into().unwrap());
+    let used = read_exfat_bitmap(dev, fat_offset, heap, cluster_size, count, root)?;
+    Some(ClusterMap {
+        data_offset: heap,
+        cluster_size,
+        used,
+    })
+}
+
+/// FAT32 cluster use (a non-zero FAT entry) as a [`ClusterMap`].
+pub(crate) fn fat32_allocation(dev: &dyn BlockDevice) -> Option<ClusterMap> {
+    let (boot, _) =
+        crate::core::device::read_boot_sector(dev, FileSystemKind::Fat32, &fat32_boot_ok).ok()?;
+    let bps = u16::from_le_bytes([boot[11], boot[12]]) as u64;
+    let spc = (boot[13] as u64).max(1);
+    let reserved = u16::from_le_bytes([boot[14], boot[15]]) as u64;
+    let num_fats = (boot[16] as u64).max(1);
+    let fat_sz32 = u32::from_le_bytes(boot[36..40].try_into().unwrap()) as u64;
+    let total_secs = match u16::from_le_bytes([boot[19], boot[20]]) as u64 {
+        0 => u32::from_le_bytes(boot[32..36].try_into().unwrap()) as u64,
+        s => s,
+    };
+    let fat_offset = reserved * bps;
+    let data_offset = (reserved + num_fats * fat_sz32) * bps;
+    let count = total_secs.saturating_sub(reserved + num_fats * fat_sz32) / spc;
+    // A FAT entry is 4 bytes, so the FAT can't describe more clusters than it holds.
+    let count = count.min((fat_sz32 * bps / 4).saturating_sub(2));
+
+    let mut used = vec![0u8; count.div_ceil(8) as usize];
+    const CHUNK: u64 = 1 << 20; // entries are read 1 MB at a time
+    let mut c = 0u64;
+    while c < count {
+        let n = (count - c).min(CHUNK / 4);
+        let buf = dev
+            .read_at(fat_offset + (c + 2) * 4, (n * 4) as usize)
+            .ok()?;
+        if buf.is_empty() {
+            break;
+        }
+        for (i, e) in buf.as_chunks::<4>().0.iter().enumerate() {
+            if u32::from_le_bytes(*e) & 0x0FFF_FFFF != 0 {
+                let bit = c + i as u64;
+                used[(bit / 8) as usize] |= 1 << (bit % 8);
+            }
+        }
+        c += (buf.len() / 4) as u64;
+    }
+    Some(ClusterMap {
+        data_offset,
+        cluster_size: bps * spc,
+        used,
+    })
+}
+
 /// Scan an exFAT volume for deleted files.
 pub fn scan_exfat(
     dev: &Arc<dyn BlockDevice>,
@@ -390,7 +467,6 @@ pub fn scan_exfat_ex(
                                     .filter(|x| *x != name)
                                     .unwrap_or("")
                                     .to_ascii_lowercase();
-                                let folder_path = prefix.clone();
                                 let (health, payload) = build_fat_payload(
                                     dev.as_ref(),
                                     fat_offset,
@@ -405,17 +481,14 @@ pub fn scan_exfat_ex(
                                 );
                                 entries.push(RecoveredEntry {
                                     id: next_id,
-                                    name,
-                                    rel_path_lower: rel_path.to_ascii_lowercase(),
                                     rel_path,
-                                    folder_path,
                                     category: FileCategory::from_ext(&ext),
                                     ext,
                                     size: data_len,
                                     modified_unix,
                                     fs_kind: FileSystemKind::ExFat,
                                     health,
-                                    source_desc: format!("exFAT clus #{}", first_cluster),
+                                    source: EntrySource::ExFat(first_cluster),
                                     payload,
                                 });
                                 next_id += 1;
@@ -688,17 +761,14 @@ pub fn scan_fat32_ex(
                 );
                 entries.push(RecoveredEntry {
                     id: next_id,
-                    name,
-                    rel_path_lower: rel_path.to_ascii_lowercase(),
                     rel_path,
-                    folder_path: prefix.clone(),
                     category: FileCategory::from_ext(&ext),
                     ext,
                     size: file_size,
                     modified_unix,
                     fs_kind: FileSystemKind::Fat32,
                     health,
-                    source_desc: format!("FAT32 clus #{}", first_cluster),
+                    source: EntrySource::Fat32(first_cluster),
                     payload,
                 });
                 next_id += 1;
@@ -1077,12 +1147,12 @@ mod tests {
         };
         let (deleted, _) = scan(fat32_with_backup_boot(), false);
         assert_eq!(deleted.len(), 1);
-        assert_eq!(deleted[0].name, "_ONE.TXT");
+        assert_eq!(deleted[0].name(), "_ONE.TXT");
 
         let (all, _) = scan(fat32_with_backup_boot(), true);
         let live = all
             .iter()
-            .find(|e| e.name == "LIVE.TXT")
+            .find(|e| e.name() == "LIVE.TXT")
             .expect("live file");
         assert_eq!(live.health, FileHealth::Existing);
 
@@ -1097,7 +1167,7 @@ mod tests {
         );
         assert_eq!(entries.len(), 2);
         let dev = MemDev(wiped);
-        let live = entries.iter().find(|e| e.name == "LIVE.TXT").unwrap();
+        let live = entries.iter().find(|e| e.name() == "LIVE.TXT").unwrap();
         assert_eq!(
             crate::core::recover::read_entry_bytes(&dev, live, 64).unwrap(),
             b"live"

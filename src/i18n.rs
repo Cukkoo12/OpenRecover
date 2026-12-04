@@ -171,6 +171,38 @@ impl Lang {
         }
     }
 
+    pub fn sec_shadow_copies(self) -> &'static str {
+        if self.is_tr() {
+            "Gölge Kopyalar (Önceki Sürümler)"
+        } else {
+            "Shadow Copies (Previous Versions)"
+        }
+    }
+
+    pub fn shadow_copies_hint(self) -> &'static str {
+        if self.is_tr() {
+            "Windows'un tarihli anlık görüntüleri. Taranınca o tarihten sonra silinen ya da değişen dosyalar listelenir; SSD'de TRIM ile silinmiş dosyalar bile burada sağlam olabilir."
+        } else {
+            "Dated snapshots Windows took of the drive. Scanning one lists the files deleted or changed since then; even files TRIM wiped on an SSD can be intact here."
+        }
+    }
+
+    pub fn opt_free_space_only(self) -> &'static str {
+        if self.is_tr() {
+            "Derin taramada yalnızca boş alanı tara"
+        } else {
+            "Deep scan only the free space"
+        }
+    }
+
+    pub fn opt_free_space_only_hint(self) -> &'static str {
+        if self.is_tr() {
+            "Silinmemiş dosyaların kapladığı alanı atlar: tarama hızlanır, mevcut dosyaların kopyaları sonuçlara karışmaz. Dosya sistemi okunamazsa tüm disk taranır."
+        } else {
+            "Skips the space used by files that are not deleted: faster, and no copies of existing files in the results. If the file system can't be read, the whole disk is scanned."
+        }
+    }
+
     pub fn carve_types_label(self) -> &'static str {
         if self.is_tr() {
             "Derin taramada aranacak türler:"
@@ -264,6 +296,14 @@ impl Lang {
             "Sonuçlara Dön →"
         } else {
             "Back to Results →"
+        }
+    }
+
+    pub fn btn_thumbnails(self) -> &'static str {
+        if self.is_tr() {
+            "Küçük Resimler"
+        } else {
+            "Thumbnails"
         }
     }
 
@@ -396,6 +436,22 @@ impl Lang {
         }
     }
 
+    pub fn verify_opt(self) -> &'static str {
+        if self.is_tr() {
+            "Doğrula"
+        } else {
+            "Verify"
+        }
+    }
+
+    pub fn verify_opt_hint(self) -> &'static str {
+        if self.is_tr() {
+            "Kurtarılan her dosyayı açıp dener: fotoğraf çözülüyor mu, ZIP/Office içindeki CRC'ler tutuyor mu, PDF ve MP4 yapısı tam mı. Sonuç ve her dosyanın SHA-256 özeti rapora yazılır."
+        } else {
+            "Opens every recovered file to test it: does the photo decode, do the ZIP/Office CRCs match, is the PDF / MP4 structure whole. The result and each file's SHA-256 go into the report."
+        }
+    }
+
     pub fn btn_recover(self) -> &'static str {
         if self.is_tr() {
             "Kurtar"
@@ -486,6 +542,7 @@ impl Lang {
                 "FAT32" => "Scanning FAT32".to_string(),
                 "Lost Partition Search" => "Searching for Lost Partitions".to_string(),
                 "Imaging" => "Creating Disk Image".to_string(),
+                "Comparing" => "Comparing with the drive today".to_string(),
                 _ => stage.to_string(),
             };
         }
@@ -497,6 +554,7 @@ impl Lang {
             "FAT32" => "FAT32 Dizinleri Taranıyor".to_string(),
             "Lost Partition Search" => "Kayıp Bölümler Aranıyor".to_string(),
             "Imaging" => "Disk İmajı Alınıyor".to_string(),
+            "Comparing" => "Sürücünün Bugünkü Haliyle Karşılaştırılıyor".to_string(),
             _ => stage.to_string(),
         }
     }
@@ -540,6 +598,14 @@ impl Lang {
                 } else if let Some(rest) = warning.strip_prefix("Carved duplicates hidden: ") {
                     let count = rest.split(' ').next().unwrap_or(rest);
                     format!("Adıyla zaten bulunan {} dosyanın derin tarama kopyası gizlendi", count)
+                } else if let Some(rest) = warning.strip_prefix("Shadow copy: ") {
+                    let count = rest.split(' ').next().unwrap_or(rest);
+                    format!(
+                        "Gölge kopya: {} dosya gizlendi (bugün de aynı olanlar, anlık görüntüden önce zaten silinmiş olanlar, Windows/program dosyaları, önbellek ve log dosyaları). Hepsini görmek için \"Silinmemiş dosyaları da listele\" seçeneğini işaretleyin.",
+                        count
+                    )
+                } else if warning.starts_with("Free space map unavailable") {
+                    "Boş alan haritası okunamadı (bilinmeyen ya da bozuk dosya sistemi); diskin tamamı tarandı.".to_string()
                 } else if let Some(rest) = warning.strip_prefix("Unreadable sectors skipped: ") {
                     let count = rest.split(' ').next().unwrap_or(rest);
                     format!("Okunamayan {} sektör atlandı (sıfır olarak okundu)", count)

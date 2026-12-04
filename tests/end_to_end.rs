@@ -216,7 +216,7 @@ fn combined_scan_of_partitioned_disk_finds_named_files() {
     for (name, bytes) in &files {
         let e = entries
             .iter()
-            .find(|e| e.name.ends_with(name.as_str()))
+            .find(|e| e.name().ends_with(name.as_str()))
             .unwrap_or_else(|| panic!("{} not found by name", name));
         let dev = open_device_reader(&whole).unwrap();
         let got = openrecover::core::recover::read_entry_bytes(dev.as_ref(), e, 1 << 20).unwrap();
@@ -280,7 +280,7 @@ fn files_of_a_lost_partition_are_recovered_even_if_never_deleted() {
         entries.len(),
         2,
         "{:?}",
-        entries.iter().map(|e| &e.name).collect::<Vec<_>>()
+        entries.iter().map(|e| e.name()).collect::<Vec<_>>()
     );
     assert!(entries.iter().all(|e| e.health == FileHealth::Existing));
 
@@ -376,5 +376,28 @@ fn deep_scan_carves_files_from_raw_image_and_session_round_trips() {
     assert_eq!(
         fs::read(find_file(&out, "carved_000002.pdf").unwrap()).unwrap(),
         pdf
+    );
+}
+
+#[test]
+fn free_space_map_of_fat32_marks_live_clusters_and_metadata() {
+    use openrecover::core::freespace::AllocMap;
+    let tmp = TempDir::new("freemap");
+    let (vol, _) = fat32_volume_live();
+    let img = tmp.0.join("vol.img");
+    fs::write(&img, &vol).unwrap();
+    let dev_info = inspect_image_file(&img).unwrap().remove(0);
+    let dev = open_device_reader(&dev_info).unwrap();
+    let map = AllocMap::build(&dev, FileSystemKind::Fat32).expect("FAT32 allocation");
+    let cluster = |c: u64| (4 + c - 2) * SECTOR as u64;
+    assert!(map.is_used(0), "boot sector / FAT are metadata");
+    assert!(map.is_used(cluster(2)), "root directory");
+    assert!(
+        map.is_used(cluster(11)) && map.is_used(cluster(21)),
+        "live files"
+    );
+    assert!(
+        !map.is_used(cluster(15)) && !map.is_used(cluster(30)),
+        "free clusters"
     );
 }

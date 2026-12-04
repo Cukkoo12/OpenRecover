@@ -9,6 +9,17 @@ use std::time::Instant;
 use crate::core::device::BlockDevice;
 use crate::core::ntfs::lznt1_decompress;
 use crate::core::types::{FilePayload, RecoverEvent, RecoverSummary, RecoveredEntry};
+use crate::core::verify::{self, Sha256, Verdict};
+
+/// Choices for [`recover_entries_with`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RecoverOptions {
+    /// Files that came back all zeros (TRIM) go to `_TRIM_Zeroed`.
+    pub separate_trimmed: bool,
+    /// Open every recovered file to check it is whole (photos decode, ZIP
+    /// CRCs match, ...) and write its SHA-256 into the report.
+    pub verify: bool,
+}
 
 const RESERVED_WIN_NAMES: &[&str] = &[
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
@@ -51,8 +62,22 @@ fn to_long_path(path: &Path) -> PathBuf {
     };
     let s = abs.to_string_lossy();
     if s.starts_with(r"\\?\") {
-        abs
-    } else if let Some(unc) = s.strip_prefix(r"\\") {
+        return abs;
+    }
+    // Windows skips all path clean-up after `\\?\`: `/` would become part of a
+    // name (`--out C:/Restored` failed every file) and `..` would not go up.
+    let mut clean = PathBuf::new();
+    for c in abs.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                clean.pop();
+            }
+            other => clean.push(other.as_os_str()),
+        }
+    }
+    let s = clean.to_string_lossy().replace('/', "\\");
+    if let Some(unc) = s.strip_prefix(r"\\") {
         PathBuf::from(format!(r"\\?\UNC\{}", unc))
     } else {
         PathBuf::from(format!(r"\\?\{}", s))
@@ -300,6 +325,8 @@ struct ReportRow {
     original: String,
     saved: String,
     error: String,
+    sha256: String,
+    check: String,
 }
 
 fn csv_field(s: &str) -> String {
@@ -325,11 +352,11 @@ fn utc_stamp() -> String {
 fn write_report(dest_dir: &Path, rows: &[ReportRow]) -> io::Result<PathBuf> {
     let path = dest_dir.join(format!("OpenRecover_Report_{}.csv", utc_stamp()));
     let mut out = String::from(
-        "\u{FEFF}status,expected_bytes,written_bytes,source,original_path,saved_to,error\r\n",
+        "\u{FEFF}status,expected_bytes,written_bytes,source,original_path,saved_to,error,check,sha256\r\n",
     );
     for r in rows {
         out.push_str(&format!(
-            "{},{},{},{},{},{},{}\r\n",
+            "{},{},{},{},{},{},{},{},{}\r\n",
             r.status,
             r.expected,
             r.written,
@@ -337,6 +364,8 @@ fn write_report(dest_dir: &Path, rows: &[ReportRow]) -> io::Result<PathBuf> {
             csv_field(&r.original),
             csv_field(&r.saved),
             csv_field(&r.error),
+            csv_field(&r.check),
+            r.sha256,
         ));
     }
     fs::create_dir_all(to_long_path(dest_dir))?;
@@ -357,6 +386,24 @@ pub fn recover_entries(
     cancel: &AtomicBool,
     progress_cb: &mut dyn FnMut(RecoverEvent),
 ) -> RecoverSummary {
+    let opts = RecoverOptions {
+        separate_trimmed,
+        verify: false,
+    };
+    recover_entries_with(dev, entries, dest_dir, &opts, cancel, progress_cb)
+}
+
+/// [`recover_entries`] with [`RecoverOptions`] (verification, SHA-256).
+pub fn recover_entries_with(
+    dev: &Arc<dyn BlockDevice>,
+    entries: &[RecoveredEntry],
+    dest_dir: &Path,
+    opts: &RecoverOptions,
+    cancel: &AtomicBool,
+    progress_cb: &mut dyn FnMut(RecoverEvent),
+) -> RecoverSummary {
+    crate::core::background_priority();
+    let separate_trimmed = opts.separate_trimmed;
     let started = Instant::now();
     let mut summary = RecoverSummary {
         dest_dir: dest_dir.to_string_lossy().to_string(),
@@ -378,11 +425,14 @@ pub fn recover_entries(
             status: "error",
             expected: entry.size,
             written: 0,
-            source: entry.source_desc.clone(),
+            source: entry.source.to_string(),
             original: entry.rel_path.clone(),
             saved: String::new(),
             error: String::new(),
+            sha256: String::new(),
+            check: String::new(),
         };
+        let mut hasher = opts.verify.then(Sha256::new);
 
         if entry.size == 0 || matches!(entry.payload, FilePayload::Empty) {
             let lp = to_long_path(&dest);
@@ -425,6 +475,9 @@ pub fn recover_entries(
                         }
                         let mut f = File::create(&lp)?;
                         f.write_all(data)?;
+                        if let Some(h) = hasher.as_mut() {
+                            h.update(data);
+                        }
                         restore_mtime(&f, entry);
                         wrote_bytes = data.len() as u64;
                         Ok(())
@@ -454,6 +507,9 @@ pub fn recover_entries(
                                     has_nonzero = true;
                                 }
                                 f.write_all(chunk)?;
+                                if let Some(h) = hasher.as_mut() {
+                                    h.update(chunk);
+                                }
                                 wrote_bytes += chunk.len() as u64;
                                 Ok(())
                             },
@@ -510,6 +566,24 @@ pub fn recover_entries(
                     row.error = e.to_string();
                 }
             }
+            if let Some(h) = hasher.take() {
+                if matches!(row.status, "recovered" | "partial") {
+                    row.sha256 = h.finish_hex();
+                    if verify::can_verify(&entry.ext) {
+                        match verify::verify_file(&to_long_path(&saved_at), &entry.ext) {
+                            Verdict::Ok => {
+                                summary.verified_ok += 1;
+                                row.check = "ok".to_string();
+                            }
+                            Verdict::Bad(why) => {
+                                summary.verified_bad += 1;
+                                row.check = format!("corrupt: {}", why);
+                            }
+                            Verdict::Unchecked => {}
+                        }
+                    }
+                }
+            }
             rows.push(row);
         }
 
@@ -518,7 +592,7 @@ pub fn recover_entries(
                 done_files: idx + 1,
                 total_files: total,
                 bytes_written: summary.bytes_written,
-                current_file: entry.name.clone(),
+                current_file: entry.name().to_string(),
             });
         }
     }
@@ -562,17 +636,14 @@ mod tests {
     fn entry(id: u64, rel_path: &str, offset: u64, size: u64) -> RecoveredEntry {
         RecoveredEntry {
             id,
-            name: rel_path.rsplit('/').next().unwrap().to_string(),
             rel_path: rel_path.to_string(),
-            rel_path_lower: rel_path.to_ascii_lowercase(),
-            folder_path: String::new(),
             ext: "bin".into(),
             size,
             modified_unix: 0,
             fs_kind: FileSystemKind::RawCarved,
             health: FileHealth::Intact,
             category: FileCategory::Other,
-            source_desc: format!("test @ {}", offset),
+            source: Default::default(),
             payload: FilePayload::Extents {
                 runs: vec![(Some(offset), size)],
                 unit_bytes: 1,
@@ -766,5 +837,114 @@ mod tests {
         assert_eq!(s.len(), 15);
         assert_eq!(&s[8..9], "-");
         assert!(s.starts_with("20"));
+    }
+}
+
+#[cfg(test)]
+mod verify_tests {
+    use super::*;
+    use crate::core::types::{FileCategory, FileHealth, FileSystemKind};
+
+    struct Mem(Vec<u8>);
+    impl BlockDevice for Mem {
+        fn read_at(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+            let o = (offset as usize).min(self.0.len());
+            Ok(self.0[o..(o + len).min(self.0.len())].to_vec())
+        }
+        fn total_size(&self) -> u64 {
+            self.0.len() as u64
+        }
+        fn sector_size(&self) -> u32 {
+            512
+        }
+    }
+
+    fn at(id: u64, name: &str, offset: u64, size: u64) -> RecoveredEntry {
+        RecoveredEntry {
+            id,
+            rel_path: format!("x/{}", name),
+            ext: name.rsplit('.').next().unwrap().into(),
+            size,
+            modified_unix: 0,
+            fs_kind: FileSystemKind::RawCarved,
+            health: FileHealth::Intact,
+            category: FileCategory::Images,
+            source: Default::default(),
+            payload: FilePayload::Extents {
+                runs: vec![(Some(offset), size)],
+                unit_bytes: 1,
+                file_size: size,
+                compressed: false,
+                compression_unit_bytes: 0,
+            },
+        }
+    }
+
+    #[test]
+    fn verification_flags_damaged_files_and_writes_hashes() {
+        let mut png = Vec::new();
+        image::DynamicImage::new_rgb8(4, 4)
+            .write_to(&mut io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let mut disk = png.clone();
+        disk.resize(4096, 0);
+        disk.extend_from_slice(&[0x11; 2048]); // "photo" whose clusters were reused
+        let dev: Arc<dyn BlockDevice> = Arc::new(Mem(disk));
+        let dest =
+            std::env::temp_dir().join(format!("openrecover_verify_rec_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dest);
+        let opts = RecoverOptions {
+            separate_trimmed: true,
+            verify: true,
+        };
+        let sum = recover_entries_with(
+            &dev,
+            &[
+                at(1, "good.png", 0, png.len() as u64),
+                at(2, "bad.jpg", 4096, 2048),
+                at(3, "notes.bin", 4096, 100),
+            ],
+            &dest,
+            &opts,
+            &AtomicBool::new(false),
+            &mut |_| {},
+        );
+        assert_eq!(sum.recovered_intact, 3);
+        assert_eq!((sum.verified_ok, sum.verified_bad), (1, 1));
+        let report = fs::read_to_string(sum.report_path.unwrap()).unwrap();
+        let lines: Vec<&str> = report.lines().collect();
+        assert!(lines[0].ends_with("error,check,sha256"));
+        assert!(lines[1].contains(",ok,"), "{}", lines[1]);
+        assert!(
+            lines[2].contains("corrupt: JPEG has no end marker"),
+            "{}",
+            lines[2]
+        );
+        let mut h = Sha256::new();
+        h.update(&png);
+        assert!(lines[1].ends_with(&h.finish_hex()));
+        assert_eq!(
+            lines[3].rsplit(',').next().unwrap().len(),
+            64,
+            "unchecked type still hashed"
+        );
+        let _ = fs::remove_dir_all(&dest);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod long_path_tests {
+    use super::*;
+
+    #[test]
+    fn forward_slashes_and_dot_dot_are_cleaned_before_the_prefix() {
+        assert_eq!(
+            to_long_path(Path::new("C:/Restored/./a/../b.jpg")),
+            PathBuf::from(r"\\?\C:\Restored\b.jpg")
+        );
+        assert_eq!(
+            to_long_path(Path::new(r"\\server\share\x")),
+            PathBuf::from(r"\\?\UNC\server\share\x")
+        );
     }
 }

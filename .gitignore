@@ -9,3 +9,6 @@
 *.pdb
 .DS_Store
 Thumbs.db
+
+# Personal to-do list
+/YAPILACAKLAR.md

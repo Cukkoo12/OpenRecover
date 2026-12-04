@@ -7,9 +7,10 @@ use openrecover::core::device::{
 };
 use openrecover::core::imaging::create_image;
 use openrecover::core::lost_partitions::{as_devices, find_lost_partitions, probe_at};
-use openrecover::core::recover::recover_entries;
+use openrecover::core::recover::{recover_entries_with, RecoverOptions};
 use openrecover::core::run_scan_with;
 use openrecover::core::session::save_session;
+use openrecover::core::shadow;
 use openrecover::core::types::{
     format_bytes, BusKind, DeviceInfo, FileCategory, FileSystemKind, RecoverEvent, ScanEvent,
     ScanMode, ScanOptions,
@@ -22,8 +23,13 @@ fn print_usage() {
     println!("  openrecover-cli scan <source> [--mode quick|carve|combined] [--at <offset>] [--filter <substr>] [--out <dest_dir>] [--save <scan.orscan>]");
     println!("        [--include-existing]  also list files that are not deleted (lost / RAW partitions)");
     println!("        [--types photos,docs,media,archives,code,other]  deep scan only these kinds");
+    println!("        [--free-space]  deep scan skips space used by existing files");
+    println!("        [--verify]  open each recovered file to check it, SHA-256 in the report");
     println!(
         r"  (<source> can also be a folder such as C:\Users\me\Desktop: its drive is scanned, results limited to it)"
+    );
+    println!(
+        r"  (shadow copies are listed by their device path, e.g. \\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy3)"
     );
     println!("  openrecover-cli find-partitions <source>");
     println!("  openrecover-cli image <source> <output.img>");
@@ -87,7 +93,8 @@ fn resolve_source(src: &str, whole: bool) -> DeviceInfo {
             .unwrap_or_else(|| fail("No partitions or volume in image", 1));
     }
     let norm = src.trim_end_matches(['\\', '/']).to_ascii_lowercase();
-    enumerate_devices()
+    let wants_shadow = norm.starts_with("vss:") || norm.contains("shadowcopy");
+    all_devices(wants_shadow)
         .into_iter()
         .find(|d| {
             d.id.to_ascii_lowercase() == norm
@@ -179,6 +186,7 @@ fn scan_cmd(args: &[String]) {
     let mut at: Option<u64> = None;
     let mut save_to: Option<PathBuf> = None;
     let mut opts = ScanOptions::default();
+    let mut verify = false;
 
     let mut i = 3;
     while i < args.len() {
@@ -193,6 +201,14 @@ fn scan_cmd(args: &[String]) {
             }
             "--include-existing" => {
                 opts.include_existing = true;
+                i += 1;
+            }
+            "--free-space" => {
+                opts.free_space_only = true;
+                i += 1;
+            }
+            "--verify" => {
+                verify = true;
                 i += 1;
             }
             "--types" if i + 1 < args.len() => {
@@ -306,7 +322,7 @@ fn scan_cmd(args: &[String]) {
         .into_iter()
         .filter(|e| match &filter {
             None => true,
-            Some(f) => e.rel_path_lower.contains(f),
+            Some(f) => e.path_contains(f),
         })
         .collect();
     let total_bytes: u64 = matched.iter().map(|e| e.size).sum();
@@ -323,7 +339,7 @@ fn scan_cmd(args: &[String]) {
                 "  [{}] {:>10} | {} | {}",
                 e.health.label(false),
                 format_bytes(e.size),
-                e.source_desc,
+                e.source,
                 e.rel_path
             );
         }
@@ -343,7 +359,11 @@ fn scan_cmd(args: &[String]) {
         );
     }
     let dev = open_device_reader(&device).unwrap_or_else(|e| fail(&e.to_string(), 2));
-    let sum = recover_entries(&dev, &matched, &dest, true, &cancel, &mut |ev| {
+    let rec_opts = RecoverOptions {
+        separate_trimmed: true,
+        verify,
+    };
+    let sum = recover_entries_with(&dev, &matched, &dest, &rec_opts, &cancel, &mut |ev| {
         if let RecoverEvent::Progress {
             done_files,
             total_files,
@@ -369,19 +389,41 @@ fn scan_cmd(args: &[String]) {
         format_bytes(sum.bytes_written),
         sum.dest_dir
     );
+    if verify {
+        println!(
+            "Verified: ok={}, corrupt={} (details and SHA-256 in the report)",
+            sum.verified_ok, sum.verified_bad
+        );
+    }
     if let Some(report) = &sum.report_path {
         println!("Report: {}", report);
     }
+}
+
+/// Volumes and disks, plus shadow copies when `shadows` (listing them takes
+/// a second or two, so only when asked for).
+fn all_devices(shadows: bool) -> Vec<DeviceInfo> {
+    let mut devs = enumerate_devices();
+    if shadows {
+        let found = shadow::list_shadow_copies();
+        let extra = shadow::as_devices(&found, &devs);
+        devs.extend(extra);
+    }
+    devs
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("list") => {
-            for d in enumerate_devices() {
+            for d in all_devices(true) {
+                let id = match shadow::origin_root(&d) {
+                    Some(_) => d.raw_device_path.clone(),
+                    None => d.id.clone(),
+                };
                 println!(
                     "{:<18} | {:<18} | {:<7} | {}",
-                    d.id,
+                    id,
                     d.bus_kind.label(false),
                     d.fs_kind,
                     d.display_name

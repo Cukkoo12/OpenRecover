@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::core::device::BlockDevice;
 use crate::core::types::{
-    FileCategory, FileHealth, FilePayload, FileSystemKind, RecoveredEntry, ScanEvent,
+    EntrySource, FileCategory, FileHealth, FilePayload, FileSystemKind, RecoveredEntry, ScanEvent,
 };
 
 const ATTR_STANDARD_INFO: u32 = 0x10;
@@ -41,6 +41,9 @@ struct CompactRecord {
     parent_seq: u16,
     modified_unix: i64,
     has_data: bool,
+    /// Only the 8.3 DOS name (`REPORT~1.DOC`) was in this record; the long
+    /// name may be in an extension record.
+    dos_name_only: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -329,7 +332,7 @@ fn parse_compact_record(buf: &[u8]) -> Option<(u64, CompactRecord)> {
         off += rec_len;
     }
 
-    let (_, name, parent_seg, parent_seq) = best_name?;
+    let (rank, name, parent_seg, parent_seq) = best_name?;
     Some((
         base_ref,
         CompactRecord {
@@ -341,6 +344,7 @@ fn parse_compact_record(buf: &[u8]) -> Option<(u64, CompactRecord)> {
             parent_seq,
             modified_unix,
             has_data,
+            dos_name_only: rank == 2,
         },
     ))
 }
@@ -567,6 +571,79 @@ pub fn lznt1_decompress(input: &[u8], expected_len: usize) -> Option<Vec<u8>> {
 }
 
 /// Reconstruct relative path for a deleted NTFS MFT record, handling deleted parents (`seq + 1`).
+/// Folder paths already built, by (directory record, expected sequence
+/// number): the path and how many folders it has below the root.
+type FolderCache = HashMap<(u64, u16), (String, usize)>;
+
+/// `reconstruct_path` for many files: each folder's path is built once and
+/// remembered, instead of walking up to the root again for every file in it.
+/// Same result as `reconstruct_path`; the rare cases where its 64-level limit
+/// or a folder loop decide the answer are handed to it.
+fn reconstruct_path_cached(
+    seg: u64,
+    records: &HashMap<u64, CompactRecord>,
+    cache: &mut FolderCache,
+) -> String {
+    // `reconstruct_path` follows at most 64 parents, so it reaches the root
+    // (or a broken parent) only through at most 63 valid folders.
+    const MAX_FOLDERS: usize = 63;
+    let Some(rec) = records.get(&seg) else {
+        return String::new();
+    };
+    // Bounded per worker: big volumes have hundreds of thousands of folders.
+    if cache.len() > 50_000 {
+        cache.clear();
+    }
+    let mut chain: Vec<(u64, u16)> = Vec::new();
+    let mut seen = HashSet::new();
+    seen.insert(seg);
+    let mut cur = (rec.parent_seg, rec.parent_seq);
+    let (base, base_depth) = loop {
+        if cur.0 == FILE_NUMBER_ROOT {
+            break (String::new(), 0);
+        }
+        if let Some((p, depth)) = cache.get(&cur) {
+            break (p.clone(), *depth);
+        }
+        if chain.len() > MAX_FOLDERS || !seen.insert(cur.0) {
+            return reconstruct_path(seg, records); // too deep, or a loop
+        }
+        let Some(dir) = records.get(&cur.0) else {
+            break ("_Orphaned".to_string(), 0);
+        };
+        let seq_ok = if dir.in_use {
+            dir.seq == cur.1
+        } else {
+            dir.seq == cur.1 || dir.seq == cur.1.wrapping_add(1)
+        };
+        if !dir.is_dir || !seq_ok {
+            break ("_Orphaned".to_string(), 0);
+        }
+        chain.push(cur);
+        cur = (dir.parent_seg, dir.parent_seq);
+    };
+    if base_depth + chain.len() > MAX_FOLDERS {
+        return reconstruct_path(seg, records);
+    }
+    let mut path = base;
+    for (i, key) in chain.iter().rev().enumerate() {
+        let name = &records[&key.0].name;
+        path = if path.is_empty() {
+            name.clone()
+        } else {
+            format!("{}/{}", path, name)
+        };
+        cache.insert(*key, (path.clone(), base_depth + i + 1));
+    }
+    if path.is_empty() {
+        rec.name.clone()
+    } else {
+        format!("{}/{}", path, rec.name)
+    }
+}
+
+/// Full path of record `seg`, walking up its parents. See
+/// [`reconstruct_path_cached`] for scanning many files.
 fn reconstruct_path(seg: u64, records: &HashMap<u64, CompactRecord>) -> String {
     let Some(rec) = records.get(&seg) else {
         return String::new();
@@ -649,6 +726,20 @@ fn read_volume_bitmap(
     }
     let bytes = read_runs_bytes(dev, &spec.runs, info.cluster_size, 0, spec.size as usize).ok()?;
     (!bytes.is_empty()).then_some(bytes)
+}
+
+/// Cluster size and `$Bitmap` (bit `n` = cluster `n` in use) of an NTFS
+/// volume, for a deep scan limited to free space.
+pub(crate) fn volume_allocation(dev: &dyn BlockDevice) -> Option<(u64, Vec<u8>)> {
+    let (boot, _) = crate::core::device::read_boot_sector(dev, FileSystemKind::Ntfs, &|b| {
+        parse_boot_sector(b).is_ok()
+    })
+    .ok()?;
+    let info = parse_boot_sector(&boot).ok()?;
+    let (_, spec) = read_mft_record0(dev, &info, info.mft_start_lcn)
+        .or_else(|| read_mft_record0(dev, &info, info.mft_mirr_lcn))?;
+    let bitmap = read_volume_bitmap(dev, &spec.runs, &info)?;
+    Some((info.cluster_size, bitmap))
 }
 
 /// Scan an NTFS volume for deleted files.
@@ -777,63 +868,124 @@ pub fn scan_ntfs_ex(
     let total_segments = mft_size / info.record_size as u64;
     let mut records: HashMap<u64, CompactRecord> =
         HashMap::with_capacity((total_segments as usize).min(2_000_000));
-    let mut candidate_segs: Vec<u64> = Vec::new();
+    let mut candidates: Vec<u64> = Vec::new();
+    let mut long_names: HashMap<u64, CompactRecord> = HashMap::new();
 
-    // Sequential 2 MB buffered MFT pass
+    // MFT pass: one thread reads the $MFT front to back in 2 MB batches (keeps
+    // HDD access sequential), worker threads fix up and parse the records.
     let batch_records = 2048usize;
     let batch_bytes = batch_records * info.record_size;
-    let mut seg = 0u64;
-
-    while seg < total_segments {
-        if cancel.load(Ordering::Relaxed) {
-            break;
-        }
-        let byte_off = seg * info.record_size as u64;
-        let to_read = batch_bytes.min((mft_size - byte_off) as usize);
-        let chunk = read_runs_bytes(
-            dev.as_ref(),
-            &mft_runs,
-            info.cluster_size,
-            byte_off,
-            to_read,
-        )?;
-        if chunk.is_empty() {
-            break;
-        }
-        let count = chunk.len() / info.record_size;
-        if count == 0 {
-            // The $MFT runs end inside a record: nothing more can be read.
-            break;
-        }
-        for i in 0..count {
-            let cur_seg = seg + i as u64;
-            let mut rec_buf = chunk[i * info.record_size..(i + 1) * info.record_size].to_vec();
-            if !apply_usa_fixup(&mut rec_buf, info.sector_size as usize) {
-                continue;
-            }
-            if let Some((base_ref, compact)) = parse_compact_record(&rec_buf) {
-                if base_ref != 0 {
-                    continue;
+    let workers = scan_workers();
+    let read_error: std::sync::Mutex<Option<io::Error>> = std::sync::Mutex::new(None);
+    {
+        let (batch_tx, batch_rx) = std::sync::mpsc::sync_channel::<(u64, Vec<u8>)>(workers);
+        let batch_rx = std::sync::Mutex::new(batch_rx);
+        // Bounded too: parsed batches must not pile up if merging falls behind.
+        let (out_tx, out_rx) =
+            std::sync::mpsc::sync_channel::<(usize, Vec<ParsedRecord>)>(workers * 2);
+        let (dev_ref, mft_runs_ref, info_ref, read_error_ref) =
+            (dev.as_ref(), &mft_runs, &info, &read_error);
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                crate::core::background_priority();
+                let mut seg = 0u64;
+                while seg < total_segments && !cancel.load(Ordering::Relaxed) {
+                    let byte_off = seg * info_ref.record_size as u64;
+                    let to_read = batch_bytes.min((mft_size - byte_off) as usize);
+                    match read_runs_bytes(
+                        dev_ref,
+                        mft_runs_ref,
+                        info_ref.cluster_size,
+                        byte_off,
+                        to_read,
+                    ) {
+                        Ok(chunk) => {
+                            let count = chunk.len() / info_ref.record_size;
+                            // Empty, or the $MFT runs end inside a record.
+                            if count == 0 || batch_tx.send((seg, chunk)).is_err() {
+                                break;
+                            }
+                            seg += count as u64;
+                        }
+                        Err(e) => {
+                            *read_error_ref
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(e);
+                            break;
+                        }
+                    }
                 }
-                // Records 0-15 are NTFS's own metadata ($MFT, $Bitmap, ...).
-                let wanted = (!compact.in_use || (include_existing && cur_seg >= 16))
-                    && !compact.is_dir
-                    && compact.has_data;
-                if wanted {
-                    candidate_segs.push(cur_seg);
-                }
-                records.insert(cur_seg, compact);
-            }
-        }
-        seg += count as u64;
-        if seg.is_multiple_of(65536) || seg >= total_segments {
-            let frac = (seg as f32 / total_segments.max(1) as f32) * 0.6;
-            progress_cb(ScanEvent::Progress {
-                stage: "MFT".to_string(),
-                fraction: frac,
-                found_count: candidate_segs.len(),
-                detail: format!("{}/{}", seg, total_segments),
             });
+            for _ in 0..workers {
+                let (batch_rx, out_tx) = (&batch_rx, out_tx.clone());
+                s.spawn(move || {
+                    crate::core::background_priority();
+                    loop {
+                        let msg = batch_rx
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .recv();
+                        let Ok((seg, chunk)) = msg else { break };
+                        let parsed = parse_mft_batch(&chunk, seg, info_ref);
+                        let count = chunk.len() / info_ref.record_size;
+                        if out_tx.send((count, parsed)).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            drop(out_tx);
+
+            let mut done = 0u64;
+            let mut last_report = 0u64;
+            for (count, parsed) in out_rx {
+                for (cur_seg, base_ref, compact) in parsed {
+                    if base_ref != 0 {
+                        // A file with many attributes keeps its long name in an
+                        // extension record and only the 8.3 name in the base one.
+                        if !compact.dos_name_only {
+                            long_names.insert(base_ref, compact);
+                        }
+                        continue;
+                    }
+                    // Records 0-15 are NTFS's own metadata ($MFT, $Bitmap, ...).
+                    let wanted = (!compact.in_use || (include_existing && cur_seg >= 16))
+                        && !compact.is_dir
+                        && compact.has_data;
+                    if wanted {
+                        candidates.push(cur_seg);
+                    }
+                    records.insert(cur_seg, compact);
+                }
+                done += count as u64;
+                if done - last_report >= 65536 || done >= total_segments {
+                    last_report = done;
+                    let frac = (done as f32 / total_segments.max(1) as f32) * 0.6;
+                    progress_cb(ScanEvent::Progress {
+                        stage: "MFT".to_string(),
+                        fraction: frac,
+                        found_count: candidates.len(),
+                        detail: format!("{}/{}", done, total_segments),
+                    });
+                }
+            }
+        });
+    }
+    if let Some(e) = read_error
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    {
+        return Err(e);
+    }
+    // Workers finish batches out of order; keep results in record order.
+    candidates.sort_unstable();
+
+    for (base, ext) in long_names {
+        if let Some(r) = records.get_mut(&base).filter(|r| r.dos_name_only) {
+            r.name = ext.name;
+            r.parent_seg = ext.parent_seg;
+            r.parent_seq = ext.parent_seq;
+            r.dos_name_only = false;
         }
     }
 
@@ -862,139 +1014,226 @@ pub fn scan_ntfs_ex(
         }
     };
 
-    let mut entries = Vec::with_capacity(candidate_segs.len());
     let max_sane_size = dev
         .total_size()
         .max(info.total_clusters * info.cluster_size);
-    let total_cands = candidate_segs.len().max(1);
+    let total_cands = candidates.len();
 
-    for (idx, &s_id) in candidate_segs.iter().enumerate() {
-        if cancel.load(Ordering::Relaxed) {
-            break;
-        }
-        let Some(rec_buf) = read_mft_seg(s_id) else {
-            continue;
-        };
-        let Some(spec) =
-            parse_unnamed_data_spec(&rec_buf, s_id, info.total_clusters, Some(&read_mft_seg))
-        else {
-            continue;
-        };
-        if spec.size > max_sane_size {
-            continue;
-        }
+    // Each candidate needs its path rebuilt and (when deleted) its first 4 KB
+    // peeked: independent work, spread over threads in chunks. Chunks are put
+    // back in order so the result matches a serial scan.
+    const CHUNK: usize = 512;
+    let next_chunk = std::sync::atomic::AtomicUsize::new(0);
+    let finished = std::sync::atomic::AtomicUsize::new(0);
+    let mut chunks: Vec<(usize, Vec<RecoveredEntry>)> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let (next_chunk, finished, candidates, records, bitmap, read_mft_seg) = (
+                    &next_chunk,
+                    &finished,
+                    &candidates,
+                    &records,
+                    &bitmap,
+                    &read_mft_seg,
+                );
+                let dev = dev.as_ref();
+                let info = &info;
+                s.spawn(move || {
+                    crate::core::background_priority();
+                    let mut out = Vec::new();
+                    let mut folders = FolderCache::new();
+                    loop {
+                        if cancel.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let c = next_chunk.fetch_add(1, Ordering::Relaxed);
+                        let start = c * CHUNK;
+                        if start >= candidates.len() {
+                            break;
+                        }
+                        let part = &candidates[start..(start + CHUNK).min(candidates.len())];
+                        let n = part.len();
+                        let built: Vec<RecoveredEntry> = part
+                            .iter()
+                            .filter_map(|&s_id| {
+                                build_entry(
+                                    dev,
+                                    info,
+                                    s_id,
+                                    records,
+                                    &mut folders,
+                                    bitmap.as_deref(),
+                                    read_mft_seg,
+                                    max_sane_size,
+                                )
+                            })
+                            .collect();
+                        finished.fetch_add(n, Ordering::Relaxed);
+                        out.push((c, built));
+                    }
+                    out
+                })
+            })
+            .collect();
 
-        let rel_path = reconstruct_path(s_id, &records);
-        if rel_path.is_empty() {
-            continue;
-        }
-        let meta = &records[&s_id];
-        if meta.in_use && rel_path.starts_with("$Extend/") {
-            continue; // change journal, quotas, ... (metadata, not user files)
-        }
-        let ext = rel_path
-            .rsplit('.')
-            .next()
-            .filter(|e| !e.contains('/'))
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let folder_path = rel_path
-            .rsplit_once('/')
-            .map(|(p, _)| p.to_string())
-            .unwrap_or_default();
-
-        let (health, payload) = if spec.size == 0 {
-            (FileHealth::ZeroByte, FilePayload::Empty)
-        } else if meta.in_use {
-            // A live file owns its clusters: no reuse / TRIM guessing needed.
-            let payload = match spec.resident {
-                Some(inline) => FilePayload::Inline(inline),
-                None => FilePayload::Extents {
-                    runs: spec.runs,
-                    unit_bytes: info.cluster_size,
-                    file_size: spec.size,
-                    compressed: spec.compressed,
-                    compression_unit_bytes: spec.compression_unit_clusters * info.cluster_size,
-                },
-            };
-            (FileHealth::Existing, payload)
-        } else if let Some(inline) = spec.resident {
-            let h = if inline.iter().all(|&b| b == 0) {
-                FileHealth::LikelyTrimmedZero
-            } else {
-                FileHealth::Resident
-            };
-            (h, FilePayload::Inline(inline))
-        } else {
-            // Fast 4 KB header check to detect SSD TRIM-zeroed files upfront
-            let health = if spec.runs.is_empty() {
-                FileHealth::PartialOrCorrupted
-            } else {
-                let peek_len = (spec.size as usize).min(4096);
-                let first_bytes = if spec.compressed {
-                    Vec::new()
-                } else {
-                    read_runs_bytes(dev.as_ref(), &spec.runs, info.cluster_size, 0, peek_len)
-                        .unwrap_or_default()
-                };
-                let reused = bitmap
-                    .as_deref()
-                    .is_some_and(|bm| allocated_clusters(bm, &spec.runs) > 0);
-                if reused {
-                    FileHealth::Overwritten
-                } else if !spec.compressed
-                    && !first_bytes.is_empty()
-                    && first_bytes.iter().all(|&b| b == 0)
-                {
-                    FileHealth::LikelyTrimmedZero
-                } else {
-                    FileHealth::Intact
-                }
-            };
-            (
-                health,
-                FilePayload::Extents {
-                    runs: spec.runs,
-                    unit_bytes: info.cluster_size,
-                    file_size: spec.size,
-                    compressed: spec.compressed,
-                    compression_unit_bytes: spec.compression_unit_clusters * info.cluster_size,
-                },
-            )
-        };
-
-        entries.push(RecoveredEntry {
-            id: s_id,
-            name: meta.name.clone(),
-            rel_path_lower: rel_path.to_ascii_lowercase(),
-            rel_path,
-            folder_path,
-            category: FileCategory::from_ext(&ext),
-            ext,
-            size: spec.size,
-            modified_unix: meta.modified_unix,
-            fs_kind: FileSystemKind::Ntfs,
-            health,
-            source_desc: format!("MFT #{}", s_id),
-            payload,
-        });
-
-        if (idx + 1) % 2000 == 0 || idx + 1 == candidate_segs.len() {
-            let frac = 0.6 + ((idx + 1) as f32 / total_cands as f32) * 0.4;
-            progress_cb(ScanEvent::Progress {
+        let report = |cb: &mut dyn FnMut(ScanEvent)| {
+            let done = finished.load(Ordering::Relaxed);
+            cb(ScanEvent::Progress {
                 stage: "NTFS Tree".to_string(),
-                fraction: frac,
-                found_count: entries.len(),
-                detail: format!("{}/{}", idx + 1, candidate_segs.len()),
+                fraction: 0.6 + (done as f32 / total_cands.max(1) as f32) * 0.4,
+                found_count: done,
+                detail: format!("{}/{}", done, total_cands),
             });
+        };
+        while !handles.iter().all(|h| h.is_finished()) {
+            report(progress_cb);
+            std::thread::sleep(std::time::Duration::from_millis(50));
         }
-    }
+        report(progress_cb);
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap_or_default())
+            .collect()
+    });
+    chunks.sort_unstable_by_key(|(c, _)| *c);
+    let entries: Vec<RecoveredEntry> = chunks.into_iter().flat_map(|(_, e)| e).collect();
 
     if entries.is_empty() {
         warnings.push("No deleted $MFT records with intact data streams were found.".to_string());
     }
 
     Ok((entries, warnings))
+}
+
+/// Records parsed from one batch: (record number, base record reference, metadata).
+type ParsedRecord = (u64, u64, CompactRecord);
+
+fn parse_mft_batch(chunk: &[u8], first_seg: u64, info: &NtfsVolumeInfo) -> Vec<ParsedRecord> {
+    chunk
+        .chunks_exact(info.record_size)
+        .enumerate()
+        .filter_map(|(i, raw)| {
+            let mut rec = raw.to_vec();
+            if !apply_usa_fixup(&mut rec, info.sector_size as usize) {
+                return None;
+            }
+            let (base_ref, compact) = parse_compact_record(&rec)?;
+            Some((first_seg + i as u64, base_ref, compact))
+        })
+        .collect()
+}
+
+/// Threads for the NTFS scan: one is left for the UI.
+fn scan_workers() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .saturating_sub(1)
+        .clamp(1, 8)
+}
+
+/// The listing entry for candidate record `s_id`, or `None` when it has no
+/// usable data stream or path.
+#[allow(clippy::too_many_arguments)]
+fn build_entry(
+    dev: &dyn BlockDevice,
+    info: &NtfsVolumeInfo,
+    s_id: u64,
+    records: &HashMap<u64, CompactRecord>,
+    folders: &mut FolderCache,
+    bitmap: Option<&[u8]>,
+    read_mft_seg: &(dyn Fn(u64) -> Option<Vec<u8>> + Sync),
+    max_sane_size: u64,
+) -> Option<RecoveredEntry> {
+    let rec_buf = read_mft_seg(s_id)?;
+    let spec = parse_unnamed_data_spec(&rec_buf, s_id, info.total_clusters, Some(read_mft_seg))?;
+    if spec.size > max_sane_size {
+        return None;
+    }
+
+    let rel_path = reconstruct_path_cached(s_id, records, folders);
+    if rel_path.is_empty() {
+        return None;
+    }
+    let meta = &records[&s_id];
+    if meta.in_use && rel_path.starts_with("$Extend/") {
+        return None; // change journal, quotas, ... (metadata, not user files)
+    }
+    let ext = rel_path
+        .rsplit('.')
+        .next()
+        .filter(|e| !e.contains('/'))
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let (health, payload) = if spec.size == 0 {
+        (FileHealth::ZeroByte, FilePayload::Empty)
+    } else if meta.in_use {
+        // A live file owns its clusters: no reuse / TRIM guessing needed.
+        let payload = match spec.resident {
+            Some(inline) => FilePayload::Inline(inline),
+            None => FilePayload::Extents {
+                runs: spec.runs,
+                unit_bytes: info.cluster_size,
+                file_size: spec.size,
+                compressed: spec.compressed,
+                compression_unit_bytes: spec.compression_unit_clusters * info.cluster_size,
+            },
+        };
+        (FileHealth::Existing, payload)
+    } else if let Some(inline) = spec.resident {
+        let h = if inline.iter().all(|&b| b == 0) {
+            FileHealth::LikelyTrimmedZero
+        } else {
+            FileHealth::Resident
+        };
+        (h, FilePayload::Inline(inline))
+    } else {
+        // Fast 4 KB header check to detect SSD TRIM-zeroed files upfront
+        let health = if spec.runs.is_empty() {
+            FileHealth::PartialOrCorrupted
+        } else {
+            let peek_len = (spec.size as usize).min(4096);
+            let first_bytes = if spec.compressed {
+                Vec::new()
+            } else {
+                read_runs_bytes(dev, &spec.runs, info.cluster_size, 0, peek_len).unwrap_or_default()
+            };
+            let reused = bitmap.is_some_and(|bm| allocated_clusters(bm, &spec.runs) > 0);
+            if reused {
+                FileHealth::Overwritten
+            } else if !spec.compressed
+                && !first_bytes.is_empty()
+                && first_bytes.iter().all(|&b| b == 0)
+            {
+                FileHealth::LikelyTrimmedZero
+            } else {
+                FileHealth::Intact
+            }
+        };
+        (
+            health,
+            FilePayload::Extents {
+                runs: spec.runs,
+                unit_bytes: info.cluster_size,
+                file_size: spec.size,
+                compressed: spec.compressed,
+                compression_unit_bytes: spec.compression_unit_clusters * info.cluster_size,
+            },
+        )
+    };
+
+    Some(RecoveredEntry {
+        id: s_id,
+        rel_path,
+        category: FileCategory::from_ext(&ext),
+        ext,
+        size: spec.size,
+        modified_unix: meta.modified_unix,
+        fs_kind: FileSystemKind::Ntfs,
+        health,
+        source: EntrySource::Mft(s_id),
+        payload,
+    })
 }
 
 #[cfg(test)]
@@ -1198,6 +1437,17 @@ mod tests {
     }
 
     #[test]
+    fn volume_allocation_reads_the_bitmap() {
+        for in_use in [false, true] {
+            let img = ntfs_with_bitmap(in_use);
+            let (cluster, bm) = volume_allocation(&MemDevice(img)).expect("bitmap");
+            assert!(cluster > 0);
+            assert_eq!((bm[1] >> 2) & 1 == 1, in_use, "cluster 10");
+            assert_eq!(bm[0], 0b0001_1111);
+        }
+    }
+
+    #[test]
     fn test_bitmap_marks_reused_clusters_as_overwritten() {
         for (in_use, expected) in [(false, FileHealth::Intact), (true, FileHealth::Overwritten)] {
             let dev: Arc<dyn BlockDevice> = Arc::new(MemDevice(ntfs_with_bitmap(in_use)));
@@ -1214,6 +1464,89 @@ mod tests {
             // "Modified", not "MFT record changed" (which the delete itself bumps).
             assert_eq!(entries[0].modified_unix, 1_600_000_000);
         }
+    }
+
+    #[test]
+    fn cached_paths_match_the_uncached_walk() {
+        let rec =
+            |seq: u16, in_use: bool, is_dir: bool, name: &str, parent: (u64, u16)| CompactRecord {
+                seq,
+                in_use,
+                is_dir,
+                name: name.into(),
+                parent_seg: parent.0,
+                parent_seq: parent.1,
+                modified_unix: 0,
+                has_data: !is_dir,
+                dos_name_only: false,
+            };
+        let mut r: HashMap<u64, CompactRecord> = HashMap::new();
+        r.insert(5, rec(5, true, true, ".", (5, 5)));
+        r.insert(20, rec(1, true, true, "Users", (5, 5)));
+        r.insert(21, rec(3, true, true, "me", (20, 1)));
+        r.insert(22, rec(4, false, true, "deleted dir", (21, 3))); // seq+1 after delete
+        r.insert(30, rec(1, false, false, "a.jpg", (21, 3)));
+        r.insert(31, rec(1, false, false, "b.jpg", (22, 3)));
+        r.insert(32, rec(1, false, false, "stale.jpg", (21, 9))); // folder reused
+        r.insert(33, rec(1, false, false, "lost.jpg", (999, 1))); // folder gone
+        r.insert(40, rec(1, true, true, "loopA", (41, 1)));
+        r.insert(41, rec(1, true, true, "loopB", (40, 1)));
+        r.insert(42, rec(1, false, false, "in loop.txt", (40, 1)));
+        r.insert(43, rec(1, false, false, "root.txt", (5, 5)));
+        // 70 nested folders: deeper than the 64-level limit.
+        let mut parent = (5u64, 5u16);
+        for d in 0..70u64 {
+            r.insert(100 + d, rec(1, true, true, &format!("d{}", d), parent));
+            parent = (100 + d, 1);
+        }
+        r.insert(300, rec(1, false, false, "deep.txt", parent));
+        r.insert(301, rec(1, false, false, "shallow.txt", (110, 1)));
+
+        let mut cache = FolderCache::new();
+        // Twice, so the second round is served from the cache.
+        for _ in 0..2 {
+            for seg in [30, 31, 32, 33, 42, 43, 300, 301, 21, 777] {
+                assert_eq!(
+                    reconstruct_path_cached(seg, &r, &mut cache),
+                    reconstruct_path(seg, &r),
+                    "record {}",
+                    seg
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn long_name_in_an_extension_record_replaces_the_8_3_name() {
+        // Real volumes: a file with many attributes keeps only "WHATIF~2.MP4" in
+        // its base record; the long name sits in an extension record.
+        let mut img = ntfs_with_bitmap(false);
+        let mft_base = 2 * 4096;
+        let rec9 = &mut img[mft_base + 9 * 1024..mft_base + 10 * 1024];
+        let name_at = rec9
+            .windows(18)
+            .position(|w| {
+                w == "photo.jpg"
+                    .encode_utf16()
+                    .flat_map(u16::to_le_bytes)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap();
+        rec9[name_at - 1] = FILE_NAME_DOS; // namespace byte
+        rec9[name_at..name_at + 18].copy_from_slice(
+            &"PHOTO~1.J"
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>(),
+        );
+        let mut ext = make_mft_record(1, FLAG_IN_USE, &make_fn_attr("holiday photo.jpg", 5, 5));
+        ext[32..40].copy_from_slice(&9u64.to_le_bytes()); // base record reference
+        img[mft_base + 10 * 1024..mft_base + 11 * 1024].copy_from_slice(&ext);
+
+        let dev: Arc<dyn BlockDevice> = Arc::new(MemDevice(img));
+        let (entries, _) = scan_ntfs(&dev, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].rel_path, "holiday photo.jpg");
     }
 
     #[test]
@@ -1339,12 +1672,12 @@ mod tests {
     fn existing_files_are_listed_only_when_asked() {
         let (deleted_only, _) = scan_img(ntfs_with_live_file(), false);
         assert_eq!(deleted_only.len(), 1);
-        assert_eq!(deleted_only[0].name, "photo.jpg");
+        assert_eq!(deleted_only[0].name(), "photo.jpg");
 
         let (all, _) = scan_img(ntfs_with_live_file(), true);
         let live = all
             .iter()
-            .find(|e| e.name == "live.txt")
+            .find(|e| e.name() == "live.txt")
             .expect("live file");
         assert_eq!(all.len(), 2, "system records ($MFT, $Bitmap) stay hidden");
         assert_eq!(live.health, FileHealth::Existing);

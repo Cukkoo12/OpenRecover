@@ -3,8 +3,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 
 use crate::core::device::BlockDevice;
+use crate::core::freespace::AllocMap;
 use crate::core::types::{
-    FileCategory, FileHealth, FilePayload, FileSystemKind, RecoveredEntry, ScanEvent, ScanOptions,
+    EntrySource, FileCategory, FileHealth, FilePayload, FileSystemKind, RecoveredEntry, ScanEvent,
+    ScanOptions,
 };
 
 const SCAN_BLOCK: usize = 2 * 1024 * 1024; // 2 MB aligned read chunks
@@ -1496,6 +1498,7 @@ fn scan_block(
     total: u64,
     cancel: &AtomicBool,
     allow: &dyn Fn(&str) -> bool,
+    alloc: Option<&AllocMap>,
     hits: &mut Vec<Hit>,
     hit_count: &AtomicUsize,
 ) {
@@ -1505,8 +1508,10 @@ fn scan_block(
             return;
         }
         let sec = &buf[in_buf..];
-        if !is_sector_zero(&sec[..sec.len().min(step)]) {
-            let abs_off = block_off + in_buf as u64;
+        let abs_off = block_off + in_buf as u64;
+        if !is_sector_zero(&sec[..sec.len().min(step)])
+            && !alloc.is_some_and(|m| m.is_used(abs_off))
+        {
             if let Some((ext, folder, size)) = detect_at(dev, sec, abs_off, total, allow) {
                 hits.push((abs_off, ext, folder, size));
                 hit_count.fetch_add(1, Ordering::Relaxed);
@@ -1625,21 +1630,16 @@ fn hit_to_entry(
         Some(n) => carved_name(seq, &format!(".part{}.{}", n, ext)),
         None => carved_name(seq, &format!(".{}", ext)),
     };
-    let rel_path = format!("_DeepCarve/{}/{}", folder, name);
-    let folder_path = format!("_DeepCarve/{}", folder);
     RecoveredEntry {
         id: 1_000_000_000u64 + (seq as u64 - 1),
-        name,
-        rel_path_lower: rel_path.to_ascii_lowercase(),
-        rel_path,
-        folder_path,
+        rel_path: format!("_DeepCarve/{}/{}", folder, name),
         ext: ext.to_string(),
         size,
         modified_unix: 0,
         fs_kind: FileSystemKind::RawCarved,
         health: FileHealth::Intact,
         category: FileCategory::from_ext(ext),
-        source_desc: format!("Carved @ 0x{:X}", abs_off),
+        source: EntrySource::Carved(abs_off),
         payload: FilePayload::Extents {
             runs: vec![(Some(abs_off), size)],
             unit_bytes: 1,
@@ -1680,6 +1680,18 @@ pub fn scan_carve_with(
     cancel: &AtomicBool,
     progress_cb: &mut dyn FnMut(ScanEvent),
 ) -> io::Result<(Vec<RecoveredEntry>, Vec<String>)> {
+    scan_carve_masked(dev, opts, None, cancel, progress_cb)
+}
+
+/// [`scan_carve_with`] that, given an allocation map, only looks for files
+/// starting in free space and skips reading areas that are entirely in use.
+pub fn scan_carve_masked(
+    dev: &Arc<dyn BlockDevice>,
+    opts: &ScanOptions,
+    alloc: Option<&AllocMap>,
+    cancel: &AtomicBool,
+    progress_cb: &mut dyn FnMut(ScanEvent),
+) -> io::Result<(Vec<RecoveredEntry>, Vec<String>)> {
     let allow = |ext: &str| opts.carves_ext(ext);
     let allow: &(dyn Fn(&str) -> bool + Sync) = &allow;
     let total = dev.total_size();
@@ -1696,10 +1708,18 @@ pub fn scan_carve_with(
 
     let mut hits: Vec<Hit> = std::thread::scope(|s| {
         let read_error = &read_error;
+        let scanned_ref = &scanned;
         s.spawn(move || {
+            crate::core::background_priority();
             let mut offset = 0u64;
             while offset < total && !cancel.load(Ordering::Relaxed) {
                 let read_len = SCAN_BLOCK.min((total - offset) as usize);
+                // A block holding only live files has nothing to find: skip the read.
+                if alloc.is_some_and(|m| m.all_used(offset, read_len as u64)) {
+                    scanned_ref.fetch_add(read_len as u64, Ordering::Relaxed);
+                    offset += read_len as u64;
+                    continue;
+                }
                 match dev_ref.read_at(offset, read_len) {
                     Ok(buf) if !buf.is_empty() => {
                         let n = buf.len() as u64;
@@ -1724,6 +1744,7 @@ pub fn scan_carve_with(
             .map(|_| {
                 let (block_rx, scanned, hit_count) = (&block_rx, &scanned, &hit_count);
                 s.spawn(move || {
+                    crate::core::background_priority();
                     let mut local = Vec::new();
                     loop {
                         // A poisoned lock still holds a usable receiver.
@@ -1745,6 +1766,7 @@ pub fn scan_carve_with(
                                 total,
                                 cancel,
                                 allow,
+                                alloc,
                                 &mut block_hits,
                                 hit_count,
                             )
@@ -1907,7 +1929,7 @@ mod tests {
         let dev: Arc<dyn BlockDevice> = Arc::new(MemDev(disk));
         let (entries, _) = scan_carve(&dev, &AtomicBool::new(false), &mut |_| {}).unwrap();
         for (i, e) in entries.iter().enumerate() {
-            assert_eq!(e.name, format!("carved_{:06}.{}", i + 1, e.ext));
+            assert_eq!(e.name(), format!("carved_{:06}.{}", i + 1, e.ext));
         }
         entries
             .iter()
@@ -2317,8 +2339,8 @@ mod tests {
         let (disk, expected) = disk_with(&[("pdf", pdf), ("png", png)]);
         let dev: Arc<dyn BlockDevice> = Arc::new(MemDev(disk));
         let opts = ScanOptions {
-            include_existing: false,
             carve_categories: Some(vec![FileCategory::Images]),
+            ..Default::default()
         };
         let (entries, _) =
             scan_carve_with(&dev, &opts, &AtomicBool::new(false), &mut |_| {}).unwrap();
@@ -2429,14 +2451,14 @@ mod tests {
         disk[8192..8192 + second.len()].copy_from_slice(&second);
         let dev: Arc<dyn BlockDevice> = Arc::new(MemDev(disk));
         let (entries, _) = scan_carve(&dev, &AtomicBool::new(false), &mut |_| {}).unwrap();
-        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        let names: Vec<&str> = entries.iter().map(|e| e.name()).collect();
         assert_eq!(
             names,
             ["carved_000001.part1.rar", "carved_000002.part2.rar"]
         );
         assert_eq!(entries[0].size, first.len() as u64);
         assert_eq!(entries[1].size, second.len() as u64);
-        assert_eq!(carved_tail(&entries[1].name), ".part2.rar");
+        assert_eq!(carved_tail(entries[1].name()), ".part2.rar");
     }
 
     /// Large virtual device: `head` at offset 0, zeros everywhere else.

@@ -11,14 +11,16 @@ use crate::core::device::{
 };
 use crate::core::imaging::{create_image, ImageSummary};
 use crate::core::lost_partitions::{as_devices, find_lost_partitions, FoundPartition};
-use crate::core::recover::{read_entry_bytes, recover_entries};
+use crate::core::recover::{read_entry_bytes, recover_entries_with, RecoverOptions};
 use crate::core::session::{load_session, save_session};
+use crate::core::shadow::{self, ShadowCopy};
 use crate::core::types::{
     format_bytes, format_date, local_utc_offset_secs, BusKind, DeviceInfo, FileCategory,
     FileHealth, RecoverEvent, RecoverSummary, RecoveredEntry, ScanEvent, ScanMode, ScanOptions,
 };
 use crate::core::{run_scan_with, FolderNode};
 use crate::i18n::Lang;
+use crate::ui::thumbs::{self, Thumb, ThumbLoader};
 
 // Warm Orange + Crisp White Design System
 const BG_CANVAS: Color32 = Color32::from_rgb(250, 249, 247);
@@ -202,6 +204,9 @@ pub struct OpenRecoverApp {
     elevate_failed: bool,
     show_home: bool,
     show_folder_tree: bool,
+    /// Results as a grid of thumbnails instead of the table.
+    grid_view: bool,
+    thumbs: Option<ThumbLoader>,
     pending_auto_scan: bool,
     pending_preview_first: bool,
 
@@ -213,6 +218,7 @@ pub struct OpenRecoverApp {
     include_existing: bool,
     /// Kinds of files the deep scan looks for (never empty).
     carve_categories: Vec<FileCategory>,
+    free_space_only: bool,
 
     // Scan state
     scanning: bool,
@@ -252,6 +258,7 @@ pub struct OpenRecoverApp {
     // Recovery state
     dest_dir: String,
     separate_trimmed: bool,
+    verify_recovered: bool,
     recovering: bool,
     recover_cancel: Arc<AtomicBool>,
     recover_rx: Option<mpsc::Receiver<RecoverEvent>>,
@@ -293,6 +300,8 @@ pub struct OpenRecoverApp {
     sort: Option<(SortKey, bool)>,
     // Local time offset for the "Modified" column
     utc_offset: i64,
+    /// Shadow copy listing running in the background (it starts PowerShell).
+    shadow_rx: Option<mpsc::Receiver<Vec<ShadowCopy>>>,
 }
 
 impl OpenRecoverApp {
@@ -341,6 +350,8 @@ impl OpenRecoverApp {
             elevate_failed: false,
             show_home: true,
             show_folder_tree: true,
+            grid_view: false,
+            thumbs: None,
             pending_auto_scan,
             pending_preview_first,
 
@@ -350,6 +361,7 @@ impl OpenRecoverApp {
             scan_mode: initial_mode,
             include_existing: false,
             carve_categories: FileCategory::CARVABLE.to_vec(),
+            free_space_only: false,
 
             scanning: false,
             scan_cancel: Arc::new(AtomicBool::new(false)),
@@ -383,6 +395,7 @@ impl OpenRecoverApp {
 
             dest_dir: String::new(),
             separate_trimmed: true,
+            verify_recovered: true,
             recovering: false,
             recover_cancel: Arc::new(AtomicBool::new(false)),
             recover_rx: None,
@@ -410,10 +423,37 @@ impl OpenRecoverApp {
             img_out: None,
             busy_task: BusyTask::Scan,
             utc_offset: local_utc_offset_secs(),
+            shadow_rx: list_shadows_in_background(&cc.egui_ctx),
         }
     }
 
-    fn refresh_devices(&mut self) {
+    /// Adds the shadow copies once the background listing is done, keeping the
+    /// selected source selected.
+    fn poll_shadows(&mut self) {
+        let Some(rx) = &self.shadow_rx else {
+            return;
+        };
+        let Ok(found) = rx.try_recv() else {
+            return;
+        };
+        self.shadow_rx = None;
+        let selected_id = self
+            .selected_device_idx
+            .and_then(|i| self.devices.get(i))
+            .map(|d| d.id.clone());
+        self.devices.retain(|d| shadow::origin_root(d).is_none());
+        let extra = shadow::as_devices(&found, &self.devices);
+        self.devices.extend(extra);
+        if let Some(id) = selected_id {
+            self.selected_device_idx = self
+                .devices
+                .iter()
+                .position(|d| d.id == id)
+                .or((!self.devices.is_empty()).then_some(0));
+        }
+    }
+
+    fn refresh_devices(&mut self, ctx: &egui::Context) {
         let images: Vec<DeviceInfo> = self
             .devices
             .iter()
@@ -422,6 +462,9 @@ impl OpenRecoverApp {
             .collect();
         self.devices = enumerate_devices();
         self.devices.extend(images);
+        if self.shadow_rx.is_none() {
+            self.shadow_rx = list_shadows_in_background(ctx);
+        }
         if self
             .selected_device_idx
             .is_none_or(|i| i >= self.devices.len())
@@ -456,6 +499,7 @@ impl OpenRecoverApp {
             include_existing: self.include_existing,
             carve_categories: (self.carve_categories.len() < FileCategory::CARVABLE.len())
                 .then(|| self.carve_categories.clone()),
+            free_space_only: self.free_space_only && self.scan_mode != ScanMode::QuickTree,
         };
 
         self.show_home = false;
@@ -474,6 +518,7 @@ impl OpenRecoverApp {
         self.scan_found = 0;
         self.scan_detail.clear();
         self.entries.clear();
+        self.thumbs = None;
         self.selected.clear();
         self.filtered_indices.clear();
         self.selected_count = 0;
@@ -797,6 +842,7 @@ impl OpenRecoverApp {
         self.selected = vec![false; session.entries.len()];
         self.folder_tree = FolderNode::build(&session.entries);
         self.entries = session.entries;
+        self.thumbs = None;
         self.scan_elapsed = Some(session.elapsed_secs);
         self.scan_found = self.entries.len();
         self.scan_error = None;
@@ -874,6 +920,7 @@ impl OpenRecoverApp {
                         self.selected = vec![false; entries.len()];
                         self.folder_tree = FolderNode::build(&entries);
                         self.entries = entries;
+                        self.thumbs = None;
                         if let Some(folder) = self.pending_folder.take() {
                             self.active_folder_filter = (!folder.is_empty()).then_some(folder);
                         }
@@ -956,7 +1003,10 @@ impl OpenRecoverApp {
 
         let cancel = Arc::new(AtomicBool::new(false));
         self.recover_cancel = Arc::clone(&cancel);
-        let sep = self.separate_trimmed;
+        let opts = RecoverOptions {
+            separate_trimmed: self.separate_trimmed,
+            verify: self.verify_recovered,
+        };
         let (tx, rx) = mpsc::channel();
         self.recover_rx = Some(rx);
         let ctx_clone = ctx.clone();
@@ -964,9 +1014,10 @@ impl OpenRecoverApp {
         std::thread::spawn(move || {
             // Progress is picked up by the UI's own capped busy-frame loop; waking the
             // UI per file would make it redraw far more often than the eye can see.
-            let summary = recover_entries(&reader, &chosen, &dest, sep, &cancel, &mut |ev| {
-                let _ = tx.send(ev);
-            });
+            let summary =
+                recover_entries_with(&reader, &chosen, &dest, &opts, &cancel, &mut |ev| {
+                    let _ = tx.send(ev);
+                });
             let _ = tx.send(RecoverEvent::Finished(summary));
             ctx_clone.request_repaint();
         });
@@ -1030,11 +1081,11 @@ impl OpenRecoverApp {
             }
             if let Some(fp) = folder {
                 // Case-insensitive like Windows: a picked folder may differ in case.
-                if !fp.is_empty() && !in_folder(&e.folder_path, fp) {
+                if !fp.is_empty() && !in_folder(e.folder_path(), fp) {
                     continue;
                 }
             }
-            if !q.is_empty() && !e.rel_path_lower.contains(&q) {
+            if !q.is_empty() && !e.path_contains(&q) {
                 continue;
             }
             self.filtered_indices.push(i);
@@ -1052,7 +1103,7 @@ impl OpenRecoverApp {
             if key == SortKey::Name {
                 // Lower-case each name once instead of twice per comparison.
                 self.filtered_indices
-                    .sort_by_cached_key(|&i| entries[i].name.to_lowercase());
+                    .sort_by_cached_key(|&i| entries[i].name().to_lowercase());
                 if desc {
                     self.filtered_indices.reverse();
                 }
@@ -1065,8 +1116,12 @@ impl OpenRecoverApp {
                     SortKey::Size => x.size.cmp(&y.size),
                     SortKey::Date => x.modified_unix.cmp(&y.modified_unix),
                     SortKey::Health => health_rank(x.health).cmp(&health_rank(y.health)),
-                    SortKey::Source => x.source_desc.cmp(&y.source_desc),
-                    SortKey::Path => x.rel_path_lower.cmp(&y.rel_path_lower),
+                    SortKey::Source => x.source.cmp(&y.source),
+                    SortKey::Path => x
+                        .rel_path
+                        .bytes()
+                        .map(|b| b.to_ascii_lowercase())
+                        .cmp(y.rel_path.bytes().map(|b| b.to_ascii_lowercase())),
                 };
                 if desc {
                     ord.reverse()
@@ -1238,6 +1293,7 @@ impl eframe::App for OpenRecoverApp {
         self.poll_partition_search();
         self.poll_imaging();
         self.poll_preview(ctx);
+        self.poll_shadows();
         if self.scanning || self.recovering {
             // Single, capped heartbeat that drives progress polling and all busy animations.
             ctx.request_repaint_after(BUSY_FRAME);
@@ -1433,7 +1489,7 @@ impl OpenRecoverApp {
                                 if self.show_home
                                     && subtle_button(ui, self.lang.btn_refresh()).clicked()
                                 {
-                                    self.refresh_devices();
+                                    self.refresh_devices(ctx);
                                 }
                             }
 
@@ -1546,7 +1602,11 @@ impl OpenRecoverApp {
                                 .devices
                                 .iter()
                                 .enumerate()
-                                .filter(|(_, d)| !d.is_removable && !d.is_physical_partition)
+                                .filter(|(_, d)| {
+                                    !d.is_removable
+                                        && !d.is_physical_partition
+                                        && shadow::origin_root(d).is_none()
+                                })
                                 .map(|(i, _)| i)
                                 .collect();
                             section_header_with_right(ui, self.lang.sec_fixed(), |ui| {
@@ -1558,6 +1618,25 @@ impl OpenRecoverApp {
                                 );
                             });
                             self.render_device_grid_with_image_card(ui, &fixed_indices, max_w);
+
+                            let shadow_indices: Vec<usize> = self
+                                .devices
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, d)| shadow::origin_root(d).is_some())
+                                .map(|(i, _)| i)
+                                .collect();
+                            if !shadow_indices.is_empty() {
+                                ui.add_space(12.0);
+                                section_header(ui, self.lang.sec_shadow_copies());
+                                ui.label(
+                                    RichText::new(self.lang.shadow_copies_hint())
+                                        .size(11.5)
+                                        .color(TEXT_MUTED),
+                                );
+                                ui.add_space(6.0);
+                                self.render_device_grid(ui, &shadow_indices);
+                            }
 
                             if self.show_physical_disks {
                                 let phys_indices: Vec<usize> = self
@@ -1684,6 +1763,16 @@ impl OpenRecoverApp {
                                                         }
                                                     }
                                                 });
+                                                ui.add_space(4.0);
+                                                ui.checkbox(
+                                                    &mut self.free_space_only,
+                                                    RichText::new(self.lang.opt_free_space_only())
+                                                        .size(12.0)
+                                                        .color(TEXT_SEC),
+                                                )
+                                                .on_hover_text(
+                                                    self.lang.opt_free_space_only_hint(),
+                                                );
                                             }
                                         });
 
@@ -2264,6 +2353,9 @@ impl OpenRecoverApp {
                 if pill_button(ui, self.show_folder_tree, self.lang.btn_folders()).clicked() {
                     self.show_folder_tree = !self.show_folder_tree;
                 }
+                if pill_button(ui, self.grid_view, self.lang.btn_thumbnails()).clicked() {
+                    self.grid_view = !self.grid_view;
+                }
             });
         });
 
@@ -2394,6 +2486,10 @@ impl OpenRecoverApp {
                         ui.style_mut().interaction.selectable_labels = false;
                         ui.set_width((ui.available_width() - 16.0).max(200.0));
                         ui.set_height((avail_h - 18.0).max(140.0));
+                        if self.grid_view {
+                            self.render_thumb_grid(ui, ctx);
+                            return;
+                        }
 
                         let mut clicked_row: Option<usize> = None;
                         let mut toggled_selection = false;
@@ -2483,7 +2579,9 @@ impl OpenRecoverApp {
                                         }
                                     });
                                     row.col(|ui| {
-                                        ui.label(RichText::new(&e.name).size(12.5).color(TEXT_PRI));
+                                        ui.label(
+                                            RichText::new(e.name()).size(12.5).color(TEXT_PRI),
+                                        );
                                     });
                                     row.col(|ui| {
                                         ui.label(
@@ -2514,14 +2612,14 @@ impl OpenRecoverApp {
                                     });
                                     row.col(|ui| {
                                         let src_txt =
-                                            self.lang.localize_source_desc(&e.source_desc);
+                                            self.lang.localize_source_desc(&e.source.to_string());
                                         ui.label(
                                             RichText::new(&src_txt).size(11.5).color(TEXT_SEC),
                                         );
                                     });
                                     row.col(|ui| {
                                         ui.label(
-                                            RichText::new(&e.folder_path)
+                                            RichText::new(e.folder_path())
                                                 .size(11.5)
                                                 .color(TEXT_MUTED),
                                         );
@@ -2550,6 +2648,193 @@ impl OpenRecoverApp {
                     });
                 });
         });
+    }
+
+    /// The filtered results as a grid of cards: a thumbnail for photos, the
+    /// extension for everything else. Only visible cards are laid out.
+    fn render_thumb_grid(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        const CELL_W: f32 = 148.0;
+        const CELL_H: f32 = 184.0;
+        const GAP: f32 = 8.0;
+        if self.thumbs.is_none() {
+            if let Some(reader) = &self.active_reader {
+                self.thumbs = Some(ThumbLoader::new(Arc::clone(reader), ctx));
+            }
+        }
+        if let Some(t) = self.thumbs.as_mut() {
+            t.poll(ctx);
+        }
+
+        let cols = (((ui.available_width() + GAP) / (CELL_W + GAP)).floor() as usize).max(1);
+        let n = self.filtered_indices.len();
+        let mut visible: Vec<usize> = Vec::new();
+        let mut clicked: Option<usize> = None;
+        let mut toggled = false;
+        let tr = self.lang.is_tr();
+        let (entries, filtered, thumbs, selected, focused) = (
+            &self.entries,
+            &self.filtered_indices,
+            self.thumbs.as_ref(),
+            &mut self.selected,
+            self.focused_entry_idx,
+        );
+
+        ui.spacing_mut().item_spacing = Vec2::new(GAP, GAP);
+        egui::ScrollArea::vertical()
+            .id_salt("thumb_grid")
+            .auto_shrink([false, false])
+            .show_rows(ui, CELL_H, n.div_ceil(cols), |ui, rows| {
+                for r in rows {
+                    ui.horizontal(|ui| {
+                        for idx in filtered.iter().skip(r * cols).take(cols).copied() {
+                            visible.push(idx);
+                            let e = &entries[idx];
+                            let (rect, resp) = ui.allocate_exact_size(
+                                Vec2::new(CELL_W, CELL_H),
+                                egui::Sense::click(),
+                            );
+                            let is_sel = selected.get(idx).copied().unwrap_or(false);
+                            let is_focus = focused == Some(idx);
+                            let painter = ui.painter_at(rect);
+                            let fill = if is_focus {
+                                ACCENT_SOFT
+                            } else if resp.hovered() {
+                                BG_CARD_HOVER
+                            } else {
+                                BG_SUBTLE
+                            };
+                            let stroke = if is_sel || is_focus {
+                                Stroke::new(1.5, ACCENT)
+                            } else {
+                                Stroke::new(1.0, BORDER_SUBTLE)
+                            };
+                            painter.rect(rect, 8.0, fill, stroke, egui::StrokeKind::Inside);
+
+                            let img_rect = egui::Rect::from_min_size(
+                                rect.min + Vec2::splat(6.0),
+                                Vec2::splat(CELL_W - 12.0),
+                            );
+                            let center_text = |txt: &str, color: Color32| {
+                                painter.text(
+                                    img_rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    txt,
+                                    egui::FontId::proportional(20.0),
+                                    color,
+                                );
+                            };
+                            let ext = e.ext.to_uppercase();
+                            match thumbs.and_then(|t| t.get(e.id)) {
+                                Some(Thumb::Ready(tex)) => {
+                                    let size = tex.size_vec2();
+                                    let scale = (img_rect.width() / size.x)
+                                        .min(img_rect.height() / size.y)
+                                        .min(1.0);
+                                    let fit = egui::Rect::from_center_size(
+                                        img_rect.center(),
+                                        size * scale,
+                                    );
+                                    painter.image(
+                                        tex.id(),
+                                        fit,
+                                        egui::Rect::from_min_max(
+                                            egui::pos2(0.0, 0.0),
+                                            egui::pos2(1.0, 1.0),
+                                        ),
+                                        Color32::WHITE,
+                                    );
+                                }
+                                Some(Thumb::Failed) => {
+                                    center_text(&format!("{} ✕", ext), RED);
+                                }
+                                None if thumbs::has_thumbnail(&e.ext) => {
+                                    center_text("…", TEXT_MUTED);
+                                }
+                                None => center_text(&ext, TEXT_MUTED),
+                            }
+                            painter.circle_filled(
+                                egui::pos2(rect.right() - 12.0, rect.top() + 12.0),
+                                4.5,
+                                health_color(e.health),
+                            );
+                            let name: String = if e.name().chars().count() > 20 {
+                                let mut s: String = e.name().chars().take(19).collect();
+                                s.push('…');
+                                s
+                            } else {
+                                e.name().to_string()
+                            };
+                            painter.text(
+                                egui::pos2(rect.center().x, img_rect.bottom() + 5.0),
+                                egui::Align2::CENTER_TOP,
+                                name,
+                                egui::FontId::proportional(11.5),
+                                TEXT_PRI,
+                            );
+                            painter.text(
+                                egui::pos2(rect.center().x, img_rect.bottom() + 20.0),
+                                egui::Align2::CENTER_TOP,
+                                format!("{} · {}", format_bytes(e.size), e.health.label(tr)),
+                                egui::FontId::proportional(10.5),
+                                TEXT_MUTED,
+                            );
+
+                            // Painted by hand: placing a real checkbox widget at a
+                            // fixed spot would move the row's layout cursor.
+                            let cb = egui::Rect::from_min_size(
+                                rect.min + Vec2::splat(9.0),
+                                Vec2::splat(18.0),
+                            );
+                            let cb_resp = ui.interact(
+                                cb.expand(3.0),
+                                egui::Id::unique(("thumb_check", e.id)),
+                                egui::Sense::click(),
+                            );
+                            let (cb_fill, cb_line) = if is_sel {
+                                (ACCENT, ACCENT)
+                            } else if cb_resp.hovered() {
+                                (BG_SURFACE, ACCENT_BORDER)
+                            } else {
+                                (BG_SURFACE, BORDER_SUBTLE)
+                            };
+                            painter.rect(
+                                cb,
+                                4.0,
+                                cb_fill,
+                                Stroke::new(1.2, cb_line),
+                                egui::StrokeKind::Inside,
+                            );
+                            if is_sel {
+                                let p = |x: f32, y: f32| cb.min + Vec2::new(x, y);
+                                let tick = Stroke::new(2.0, Color32::WHITE);
+                                painter.line_segment([p(4.5, 9.5), p(7.5, 12.5)], tick);
+                                painter.line_segment([p(7.5, 12.5), p(13.5, 5.5)], tick);
+                            }
+                            if cb_resp.clicked() {
+                                if let Some(slot) = selected.get_mut(idx) {
+                                    *slot = !is_sel;
+                                }
+                                toggled = true;
+                            } else if resp.clicked() {
+                                clicked = Some(idx);
+                            }
+                            resp.on_hover_text(&e.rel_path);
+                        }
+                    });
+                }
+            });
+
+        if let Some(t) = self.thumbs.as_mut() {
+            let on_screen: Vec<&RecoveredEntry> =
+                visible.iter().map(|&i| &self.entries[i]).collect();
+            t.request_visible(&on_screen);
+        }
+        if toggled {
+            self.recompute_selection_stats();
+        }
+        if let Some(idx) = clicked {
+            self.load_preview(ctx, idx);
+        }
     }
 
     fn render_preview_drawer(&mut self, ui: &mut egui::Ui, open: &mut bool) {
@@ -2600,7 +2885,7 @@ impl OpenRecoverApp {
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.label(
-                                    RichText::new(&entry.name)
+                                    RichText::new(entry.name())
                                         .size(13.5)
                                         .strong()
                                         .color(TEXT_PRI),
@@ -2637,7 +2922,7 @@ impl OpenRecoverApp {
                                         ),
                                     );
                                     let src_txt =
-                                        self.lang.localize_source_desc(&entry.source_desc);
+                                        self.lang.localize_source_desc(&entry.source.to_string());
                                     pill_badge(ui, &src_txt, TEXT_SEC, BG_SURFACE, BORDER_SUBTLE);
                                 });
                             });
@@ -2731,6 +3016,19 @@ impl OpenRecoverApp {
                     ui.horizontal(|ui| {
                         ui.multiply_opacity(done_t);
                         success_check(ui, done_t);
+                        let checked = if sum.verified_ok + sum.verified_bad == 0 {
+                            String::new()
+                        } else if self.lang.is_tr() {
+                            format!(
+                                " · doğrulama: {} sağlam, {} bozuk",
+                                sum.verified_ok, sum.verified_bad
+                            )
+                        } else {
+                            format!(
+                                " · check: {} OK, {} corrupt",
+                                sum.verified_ok, sum.verified_bad
+                            )
+                        };
                         let msg = if self.lang.is_tr() {
                             format!(
                                 "Kurtarıldı: {} sağlam ({}) · {} eksik · {} sıfır bayt · {} TRIM ayrıldı · {} hata ({:.1} sn)",
@@ -2754,7 +3052,9 @@ impl OpenRecoverApp {
                                 sum.elapsed_secs
                             )
                         };
-                        let problems = sum.recovered_partial + sum.skipped_errors;
+                        let msg = msg + &checked;
+                        let problems =
+                            sum.recovered_partial + sum.skipped_errors + sum.verified_bad;
                         let color = if problems > 0 { AMBER } else { EMERALD };
                         ui.colored_label(color, RichText::new(msg).size(12.5).strong());
                         if subtle_button(ui, self.lang.btn_open_dest()).clicked() {
@@ -2808,6 +3108,11 @@ impl OpenRecoverApp {
                         }
                     }
                     ui.checkbox(&mut self.separate_trimmed, RichText::new(self.lang.separate_trim_opt()).size(12.0).color(TEXT_SEC));
+                    ui.checkbox(
+                        &mut self.verify_recovered,
+                        RichText::new(self.lang.verify_opt()).size(12.0).color(TEXT_SEC),
+                    )
+                    .on_hover_text(self.lang.verify_opt_hint());
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if self.recovering {
@@ -2866,6 +3171,21 @@ impl OpenRecoverApp {
                 });
             });
     }
+}
+
+/// Lists shadow copies on a worker thread (PowerShell takes a second or two).
+/// Needs administrator rights; without them there is nothing to list.
+fn list_shadows_in_background(ctx: &egui::Context) -> Option<mpsc::Receiver<Vec<ShadowCopy>>> {
+    if !is_elevated() {
+        return None;
+    }
+    let (tx, rx) = mpsc::channel();
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(shadow::list_shadow_copies());
+        ctx.request_repaint();
+    });
+    Some(rx)
 }
 
 fn short_device_title(dev: &DeviceInfo) -> String {

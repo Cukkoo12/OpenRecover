@@ -143,8 +143,14 @@ pub struct ImageFileDevice {
 
 impl ImageFileDevice {
     pub fn open(path: &Path) -> io::Result<Self> {
-        let file = File::open(path)?;
-        let size = file.metadata()?.len();
+        let mut file = File::open(path)?;
+        let mut size = file.metadata()?.len();
+        if size == 0 {
+            // A Linux block device (`/dev/sdb`) has no length in its metadata;
+            // seeking to the end gives it.
+            size = file.seek(SeekFrom::End(0))?;
+            file.seek(SeekFrom::Start(0))?;
+        }
         Ok(Self {
             file: Mutex::new(file),
             size,
@@ -766,18 +772,26 @@ pub fn is_same_volume(source: &DeviceInfo, dest_dir: &Path) -> bool {
     if source.bus_kind == BusKind::ImageFile {
         return false;
     }
+    if let Some(root) = crate::core::shadow::origin_root(source) {
+        // Writing onto the snapshotted volume can make Windows delete old
+        // shadow copies to free room: treat it as the source volume.
+        let mut live = source.clone();
+        live.id = String::new();
+        live.mount_point = Some(root.to_string());
+        return is_same_volume(&live, dest_dir);
+    }
     let dest = volume_identity(dest_dir);
 
     if let Some(mount) = source.mount_point.as_deref() {
-        if mount_prefix_matches(mount, dest_dir) {
-            return true;
-        }
+        // Same volume by identity (volume GUID on Windows, device number on
+        // Linux), so folder mount points are told apart. The path prefix is a
+        // fallback only: on Linux "/" is a prefix of every path.
         if let (Some((dest_vol, _)), Some((src_vol, _))) =
             (dest.as_ref(), volume_identity(Path::new(mount)))
         {
             return *dest_vol == src_vol;
         }
-        return false;
+        return mount_prefix_matches(mount, dest_dir);
     }
 
     match (source.physical_disk_number, dest) {
@@ -1331,7 +1345,19 @@ pub use win::{
     enumerate_devices, is_elevated, relaunch_as_admin, volume_identity, WindowsRawDevice,
 };
 
-#[cfg(not(windows))]
+/// (device `major:minor`, whole-disk number) of the volume holding `path`;
+/// a path that does not exist yet is looked up through its nearest parent.
+#[cfg(unix)]
+pub fn volume_identity(path: &Path) -> Option<(String, Option<u32>)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = path.ancestors().find_map(|p| std::fs::metadata(p).ok())?;
+    let dev = crate::core::linux::dev_of_st_dev(meta.dev());
+    let disk = crate::core::linux::disk_of(Path::new("/sys/dev/block"), dev)
+        .map(crate::core::linux::disk_number);
+    Some((format!("{}:{}", dev.0, dev.1), disk))
+}
+
+#[cfg(not(any(windows, unix)))]
 pub fn volume_identity(_path: &Path) -> Option<(String, Option<u32>)> {
     None
 }
@@ -1356,62 +1382,48 @@ fn libc_geteuid() -> u32 {
     1000
 }
 
+/// Starts the app again as root through `pkexec` (the desktop's password
+/// prompt). pkexec clears the environment, so the display variables the GUI
+/// needs are passed along. Inside an AppImage the mounted image is not
+/// readable by root, so the AppImage file itself is started, extracted.
 #[cfg(not(windows))]
 pub fn relaunch_as_admin() -> io::Result<()> {
-    Err(io::Error::other("Run with sudo on Linux/macOS"))
-}
-
-#[cfg(not(windows))]
-pub fn enumerate_devices() -> Vec<DeviceInfo> {
-    let mut devices = Vec::new();
-    if let Ok(entries) = std::fs::read_dir("/sys/block") {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with("loop") || name.starts_with("ram") {
-                continue;
-            }
-            let dev_path = format!("/dev/{}", name);
-            let sectors = std::fs::read_to_string(entry.path().join("size"))
-                .ok()
-                .and_then(|s| s.trim().parse::<u64>().ok())
-                .unwrap_or(0);
-            let total = sectors * 512;
-            if total == 0 {
-                continue;
-            }
-            let removable = std::fs::read_to_string(entry.path().join("removable"))
-                .ok()
-                .map(|s| s.trim() == "1")
-                .unwrap_or(false);
-            let bus_kind = if name.starts_with("nvme") {
-                BusKind::Nvme
-            } else if name.starts_with("mmc") {
-                BusKind::SdMmc
-            } else if removable {
-                BusKind::Usb
-            } else {
-                BusKind::Sata
-            };
-            devices.push(DeviceInfo {
-                id: dev_path.clone(),
-                display_name: format!("{} ({})", dev_path, format_bytes(total)),
-                mount_point: None,
-                volume_label: name,
-                fs_kind: FileSystemKind::Unknown,
-                bus_kind,
-                is_removable: removable,
-                is_physical_partition: true,
-                total_bytes: total,
-                free_bytes: 0,
-                sector_size: 512,
-                base_offset: 0,
-                part_length: total,
-                raw_device_path: dev_path,
-                physical_disk_number: None,
-            });
+    let mut cmd = std::process::Command::new("pkexec");
+    cmd.arg("env");
+    for var in [
+        "DISPLAY",
+        "XAUTHORITY",
+        "WAYLAND_DISPLAY",
+        "XDG_RUNTIME_DIR",
+        "XDG_SESSION_TYPE",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "LANG",
+    ] {
+        if let Ok(v) = std::env::var(var) {
+            cmd.arg(format!("{}={}", var, v));
         }
     }
-    devices
+    match std::env::var_os("APPIMAGE") {
+        Some(appimage) => {
+            cmd.arg(appimage).arg("--appimage-extract-and-run");
+        }
+        None => {
+            cmd.arg(std::env::current_exe()?);
+        }
+    }
+    cmd.args(std::env::args_os().skip(1));
+    cmd.spawn().map(|_| ())
+}
+
+/// Disks and partitions of this Linux machine (see [`crate::core::linux`]).
+#[cfg(not(windows))]
+pub fn enumerate_devices() -> Vec<DeviceInfo> {
+    use crate::core::linux;
+    let mounts = std::fs::read_to_string("/proc/self/mountinfo")
+        .map(|t| linux::parse_mountinfo(&t))
+        .unwrap_or_default();
+    let labels = linux::read_labels(Path::new("/dev/disk/by-label"));
+    linux::list_devices(Path::new("/sys/block"), &mounts, &labels)
 }
 
 #[cfg(all(test, windows))]

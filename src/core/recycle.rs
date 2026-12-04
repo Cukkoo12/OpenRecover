@@ -70,8 +70,7 @@ pub fn restore_recycle_bin_names(
     // (bin folder, lowercase "XXXXXX.ext") -> original path, from every $I file.
     let mut originals: HashMap<(String, String), String> = HashMap::new();
     for e in entries.iter() {
-        let lower = e.rel_path_lower.as_str();
-        if !lower.contains("$recycle.bin/") || !e.name.starts_with("$I") {
+        if !e.path_contains("$recycle.bin/") || !e.name().starts_with("$I") {
             continue;
         }
         let Some((folder, _, rest)) = split_recycle_path(&e.rel_path.replacen("/$I", "/$R", 1))
@@ -85,7 +84,7 @@ pub fn restore_recycle_bin_names(
             continue;
         };
         if let Some(original) = parse_index_file(&data) {
-            let key = e.name[2..].to_ascii_lowercase();
+            let key = e.name()[2..].to_ascii_lowercase();
             originals.insert((folder.to_ascii_lowercase(), key), original);
         }
     }
@@ -95,13 +94,13 @@ pub fn restore_recycle_bin_names(
 
     let mut renamed = 0;
     entries.retain_mut(|e| {
-        if !e.rel_path_lower.contains("$recycle.bin/") {
+        if !e.path_contains("$recycle.bin/") {
             return true;
         }
-        if e.name.starts_with("$I")
+        if e.name().starts_with("$I")
             && originals
                 .keys()
-                .any(|(_, k)| *k == e.name[2..].to_ascii_lowercase())
+                .any(|(_, k)| *k == e.name()[2..].to_ascii_lowercase())
         {
             return false; // metadata only
         }
@@ -115,19 +114,15 @@ pub fn restore_recycle_bin_names(
         if !rest.is_empty() {
             new_path = format!("{}/{}", new_path, rest);
         }
-        let (folder_path, name) = match new_path.rsplit_once('/') {
-            Some((f, n)) => (f.to_string(), n.to_string()),
-            None => (String::new(), new_path.clone()),
-        };
+        let name = new_path
+            .rsplit_once('/')
+            .map_or(new_path.as_str(), |(_, n)| n);
         let ext = name
             .rsplit_once('.')
             .map(|(_, x)| x.to_ascii_lowercase())
             .unwrap_or_default();
         e.category = FileCategory::from_ext(&ext);
         e.ext = ext;
-        e.name = name;
-        e.folder_path = folder_path;
-        e.rel_path_lower = new_path.to_ascii_lowercase();
         e.rel_path = new_path;
         renamed += 1;
         true
@@ -166,20 +161,16 @@ mod tests {
     }
 
     fn entry(rel_path: &str, payload: FilePayload) -> RecoveredEntry {
-        let (folder, name) = rel_path.rsplit_once('/').unwrap();
         RecoveredEntry {
             id: 1,
-            name: name.into(),
             rel_path: rel_path.into(),
-            rel_path_lower: rel_path.to_ascii_lowercase(),
-            folder_path: folder.into(),
             ext: String::new(),
             size: 10,
             modified_unix: 0,
             fs_kind: FileSystemKind::Ntfs,
             health: FileHealth::Intact,
             category: FileCategory::Other,
-            source_desc: String::new(),
+            source: Default::default(),
             payload,
         }
     }
@@ -219,9 +210,7 @@ mod tests {
             entry("Users/me/other.txt", FilePayload::Empty),
         ];
         // Folder item: $RXY9 has no extension, its $I does (".zip" here is just a key).
-        entries[2].name = "$IXY9".into();
         entries[2].rel_path = format!("{}/$IXY9", bin);
-        entries[2].rel_path_lower = entries[2].rel_path.to_ascii_lowercase();
 
         let renamed = restore_recycle_bin_names(&NoDev, &mut entries);
         assert_eq!(renamed, 2);
@@ -234,7 +223,7 @@ mod tests {
                 "Users/me/other.txt",
             ]
         );
-        assert_eq!(entries[0].name, "holiday.jpg");
+        assert_eq!(entries[0].name(), "holiday.jpg");
         assert_eq!(entries[0].ext, "jpg");
         assert_eq!(entries[0].category, FileCategory::Images);
     }

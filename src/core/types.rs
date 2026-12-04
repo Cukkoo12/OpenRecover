@@ -281,6 +281,9 @@ pub struct ScanOptions {
     pub include_existing: bool,
     /// Deep scan only looks for these kinds of files; `None` = all of them.
     pub carve_categories: Option<Vec<FileCategory>>,
+    /// Deep scan skips space the file system says is in use (live files),
+    /// like PhotoRec's "Free" mode. Ignored when the allocation can't be read.
+    pub free_space_only: bool,
 }
 
 impl ScanOptions {
@@ -308,22 +311,102 @@ pub enum FilePayload {
     },
 }
 
+/// Where on the device an entry was found; shown in the "Source" column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum EntrySource {
+    #[default]
+    None,
+    /// NTFS `$MFT` record number.
+    Mft(u64),
+    /// First cluster of an exFAT / FAT32 directory entry.
+    ExFat(u32),
+    Fat32(u32),
+    /// Byte offset of a signature found by the deep scan.
+    Carved(u64),
+}
+
+impl fmt::Display for EntrySource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::None => Ok(()),
+            Self::Mft(n) => write!(f, "MFT #{}", n),
+            Self::ExFat(c) => write!(f, "exFAT clus #{}", c),
+            Self::Fat32(c) => write!(f, "FAT32 clus #{}", c),
+            Self::Carved(off) => write!(f, "Carved @ 0x{:X}", off),
+        }
+    }
+}
+
+impl EntrySource {
+    /// Reads back the [`Display`](fmt::Display) form (saved scans store it).
+    pub fn parse(s: &str) -> Self {
+        let num = |rest: &str| rest.trim().parse::<u64>().ok();
+        if let Some(n) = s.strip_prefix("MFT #").and_then(num) {
+            Self::Mft(n)
+        } else if let Some(c) = s.strip_prefix("exFAT clus #").and_then(num) {
+            Self::ExFat(c as u32)
+        } else if let Some(c) = s.strip_prefix("FAT32 clus #").and_then(num) {
+            Self::Fat32(c as u32)
+        } else if let Some(off) = s
+            .strip_prefix("Carved @ 0x")
+            .and_then(|h| u64::from_str_radix(h.trim(), 16).ok())
+        {
+            Self::Carved(off)
+        } else {
+            Self::None
+        }
+    }
+}
+
 /// A single recoverable file discovered during scanning.
+///
+/// Scans of system drives produce millions of these, so only the full path is
+/// stored; the name and folder are slices of it (`folder/name`).
 #[derive(Debug, Clone)]
 pub struct RecoveredEntry {
     pub id: u64,
-    pub name: String,
+    /// `folder/sub/name.ext`, `/`-separated, no leading slash.
     pub rel_path: String,
-    pub rel_path_lower: String,
-    pub folder_path: String,
     pub ext: String,
     pub size: u64,
     pub modified_unix: i64,
     pub fs_kind: FileSystemKind,
     pub health: FileHealth,
     pub category: FileCategory,
-    pub source_desc: String,
+    pub source: EntrySource,
     pub payload: FilePayload,
+}
+
+impl RecoveredEntry {
+    /// File name: the last component of `rel_path`.
+    pub fn name(&self) -> &str {
+        self.rel_path
+            .rsplit_once('/')
+            .map_or(self.rel_path.as_str(), |(_, n)| n)
+    }
+
+    /// Folder part of `rel_path`; empty for a file at the root.
+    pub fn folder_path(&self) -> &str {
+        self.rel_path.rsplit_once('/').map_or("", |(f, _)| f)
+    }
+
+    /// Case-insensitive (ASCII) substring test on the path, without allocating:
+    /// the search box runs it over millions of entries per keystroke.
+    /// `needle_lower` must already be ASCII lower-case.
+    pub fn path_contains(&self, needle_lower: &str) -> bool {
+        contains_ignore_ascii_case(&self.rel_path, needle_lower)
+    }
+}
+
+/// `hay` contains `needle_lower` (ASCII lower-case), ignoring ASCII case.
+pub fn contains_ignore_ascii_case(hay: &str, needle_lower: &str) -> bool {
+    let (h, n) = (hay.as_bytes(), needle_lower.as_bytes());
+    if n.is_empty() {
+        return true;
+    }
+    h.len() >= n.len()
+        && h.windows(n.len())
+            .any(|w| w.iter().zip(n).all(|(a, b)| a.to_ascii_lowercase() == *b))
 }
 
 /// Live progress update emitted by background scan or recovery threads.
@@ -364,6 +447,10 @@ pub struct RecoverSummary {
     pub recovered_zero_size: usize,
     pub separated_trimmed: usize,
     pub skipped_errors: usize,
+    /// With verification on: files that opened and passed every check...
+    pub verified_ok: usize,
+    /// ...and files that are damaged inside although fully written.
+    pub verified_bad: usize,
     /// CSV listing every file's outcome, written into the destination folder.
     pub report_path: Option<String>,
     pub bytes_written: u64,

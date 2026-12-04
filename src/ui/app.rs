@@ -2248,6 +2248,20 @@ impl OpenRecoverApp {
 
     fn render_results_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         if self.entries.is_empty() {
+            // A shadow copy lists what changed since it was taken; a deep scan
+            // of the snapshot would find nothing a scan of the drive doesn't.
+            let from_shadow = self
+                .selected_device_idx
+                .and_then(|i| self.devices.get(i))
+                .is_some_and(|d| shadow::origin_root(d).is_some());
+            let (title, hint) = if from_shadow {
+                (
+                    self.lang.empty_shadow_title(),
+                    self.lang.empty_shadow_hint(),
+                )
+            } else {
+                (self.lang.empty_title(), self.lang.empty_hint())
+            };
             let avail = ui.available_size();
             ui.add_space((avail.y * 0.16).max(20.0));
             ui.vertical_centered(|ui| {
@@ -2263,18 +2277,9 @@ impl OpenRecoverApp {
                             ui.colored_label(RED, RichText::new(err).size(13.5).strong());
                             ui.add_space(10.0);
                         } else {
-                            ui.label(
-                                RichText::new(self.lang.empty_title())
-                                    .size(18.0)
-                                    .strong()
-                                    .color(TEXT_PRI),
-                            );
+                            ui.label(RichText::new(title).size(18.0).strong().color(TEXT_PRI));
                             ui.add_space(6.0);
-                            ui.label(
-                                RichText::new(self.lang.empty_hint())
-                                    .size(12.5)
-                                    .color(TEXT_SEC),
-                            );
+                            ui.label(RichText::new(hint).size(12.5).color(TEXT_SEC));
                         }
                         for w in &self.scan_warnings {
                             ui.add_space(6.0);
@@ -2290,6 +2295,7 @@ impl OpenRecoverApp {
                                 self.show_home = true;
                             }
                             if self.scan_mode == ScanMode::QuickTree
+                                && !from_shadow
                                 && primary_cta_button(
                                     ui,
                                     true,

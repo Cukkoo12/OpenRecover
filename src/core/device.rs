@@ -1479,6 +1479,20 @@ mod same_volume_tests {
     }
 
     #[test]
+    fn shadow_copy_source_blocks_its_live_volume() {
+        // Writing onto the snapshotted drive can make Windows drop old
+        // snapshots to free room, so recovering onto C: is refused.
+        let shadows = crate::core::shadow::parse_listing(
+            r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy1|C:|2026-12-04 23:50",
+        );
+        let live = source(Some(r"C:\"), None, BusKind::Nvme);
+        let snap = crate::core::shadow::as_devices(&shadows, &[live]).remove(0);
+        assert!(snap.mount_point.is_none());
+        assert!(is_same_volume(&snap, Path::new(r"C:\OpenRecover_Restored")));
+        assert!(!is_same_volume(&snap, Path::new(r"Z:\Restored")));
+    }
+
+    #[test]
     fn mounted_volume_and_image_sources() {
         let dest = Path::new(r"C:\OpenRecover_Restored\sub");
         assert!(is_same_volume(

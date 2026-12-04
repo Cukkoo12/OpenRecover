@@ -82,7 +82,7 @@ pub fn as_devices(shadows: &[ShadowCopy], volumes: &[DeviceInfo]) -> Vec<DeviceI
                 .find(|d| d.mount_point.as_deref() == Some(root.as_str()))?;
             Some(DeviceInfo {
                 id: format!("{}{}|{}", ID_PREFIX, root, s.device_path),
-                display_name: format!("{} {} ({})", s.volume, s.created, orig.fs_kind),
+                display_name: format!("{}  {}", s.volume, s.created),
                 mount_point: None,
                 volume_label: s.created.clone(),
                 fs_kind: orig.fs_kind,

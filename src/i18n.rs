@@ -500,6 +500,22 @@ impl Lang {
         }
     }
 
+    pub fn empty_shadow_title(self) -> &'static str {
+        if self.is_tr() {
+            "Bu anlık görüntüden sonra değişen dosya yok"
+        } else {
+            "Nothing changed since this snapshot"
+        }
+    }
+
+    pub fn empty_shadow_hint(self) -> &'static str {
+        if self.is_tr() {
+            "Anlık görüntüdeki dosyalar bugün de aynı. Aradığınız dosya bu tarihten önce silindiyse daha eski bir gölge kopyayı ya da sürücünün kendisini tarayın."
+        } else {
+            "Its files are the same on the drive today. If the file you need was deleted before this date, scan an older shadow copy or the drive itself."
+        }
+    }
+
     pub fn empty_hint(self) -> &'static str {
         if self.is_tr() {
             "Dosya sistemi kaydı silinmişse 'Derin Tarama' modunu deneyebilir veya başka bir kaynak seçebilirsiniz."

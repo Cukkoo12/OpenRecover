@@ -38,11 +38,12 @@ Geliştirirken yapay zekâ desteği (Claude) kullandım ve bunu saklamıyorum. K
 </a>
 
 - **Microsoft Store:** Tek tıkla kurulum ve otomatik güncellemeler için **[Microsoft Store sayfasından](https://apps.microsoft.com/detail/9p7107gzt7rv)** yükleyebilirsiniz.
-- **Taşınabilir Sürüm (Kurulum Gerektirmez):** **[GitHub Releases (v0.1.5)](https://github.com/Cukkoo12/OpenRecover/releases/latest)** sayfasından tek başına çalışan **[openrecover.exe](https://github.com/Cukkoo12/OpenRecover/releases/latest/download/openrecover.exe)** (`~5.9 MB`) dosyasını veya `OpenRecover-v0.1.5-windows-x64.zip` paketini indirebilirsiniz.
+- **Taşınabilir Sürüm (Kurulum Gerektirmez):** **[GitHub Releases (v0.1.6)](https://github.com/Cukkoo12/OpenRecover/releases/latest)** sayfasından tek başına çalışan **[openrecover.exe](https://github.com/Cukkoo12/OpenRecover/releases/latest/download/openrecover.exe)** (`~6 MB`) dosyasını veya `OpenRecover-v0.1.6-windows-x64.zip` paketini indirebilirsiniz.
+- **Linux (ilk sürüm, deneysel):** Aynı sayfada `OpenRecover-v0.1.6-x86_64.AppImage` ve `OpenRecover-v0.1.6-linux-x86_64.tar.gz` var. AppImage'ı çalıştırılabilir yapıp açın (`chmod +x`); diskleri okumak için uygulamadaki **"Yönetici Olarak Aç"** düğmesi `pkexec` ile şifre ister. Sorun görürseniz lütfen bir issue açın.
 
 ### Özellikler
 
-- **Çoklu Cihaz & İmaj Desteği:** Dahili SSD/HDD (`NVMe`, `SATA`), çıkarılabilir `USB` bellekler, `SD/microSD` kartlar, ham `PhysicalDrive` bölümleri (MBR & GPT) ve `.img` / `.dd` / `.raw` / `.bin` disk imajları.
+- **Çoklu Cihaz & İmaj Desteği:** Dahili SSD/HDD (`NVMe`, `SATA`), çıkarılabilir `USB` bellekler, `SD/microSD` kartlar, ham `PhysicalDrive` bölümleri (MBR & GPT) ve `.img` / `.dd` / `.raw` / `.bin` disk imajları. Windows ve (deneysel olarak) Linux.
 - **Saf Rust Dosya Sistemi Motoru:**
   - **NTFS:** Tamponlu hızlı `$MFT` tarayıcı, USA fixup, `$ATTRIBUTE_LIST`, yerleşik (resident) dosyalar, işaretli datarun ve sparse/LZNT1 sıkıştırılmış akışlar, silinen klasörlerde `SequenceNumber + 1` ile ağaç kurma.
   - **exFAT:** `0x05 / 0x40 / 0x41` silinmiş dizin kayıtları, UTF-16LE dosya adları ve alt klasör taraması.
@@ -54,14 +55,18 @@ Geliştirirken yapay zekâ desteği (Claude) kullandım ve bunu saklamıyorum. K
 - **Kayıp / RAW Bölümdeki Dosyalar:** Bulunan kayıp bölümlerde silinmemiş dosyalar da listelenir. Önyükleme sektörü bozuksa yedeği (NTFS: son sektör, FAT32: 6. sektör, exFAT: 12. sektör), `$MFT` bozuksa `$MFTMirr` kullanılır.
 - **Disk İmajı Alma:** Arızalı diskin önce birebir kopyasını (`.img`) alıp kopyayı taramanızı sağlar; okunamayan sektörler ayrı bir listeye kaydedilir.
 - **Geri Dönüşüm Kutusu:** Boşaltılmış Geri Dönüşüm Kutusundaki `$R…` dosyalarına orijinal adları ve klasörleri geri verilir.
-- **Kurtarma Raporu:** Her kurtarmada hedef klasöre dosya dosya durum, boyut ve hata nedenini içeren bir CSV rapor yazılır. Önceki kurtarmaların üzerine asla yazılmaz.
+- **Gölge Kopyalar (Önceki Sürümler):** Windows'un C: için aldığı tarihli anlık görüntüler ana ekranda listelenir. Birini taradığınızda o tarihten sonra silinen ya da değişen dosyalar gösterilir; SSD'de TRIM ile silinmiş dosyalar bile burada sağlam durabilir. (Yönetici yetkisi gerekir.)
+- **Kurtarma Raporu ve Doğrulama:** Her kurtarmada hedef klasöre dosya dosya durum, boyut ve hata nedenini içeren bir CSV rapor yazılır. "Doğrula" açıkken her dosya açılıp denenir (fotoğraf çözülüyor mu, ZIP/Office CRC'leri tutuyor mu, PDF ve MP4 yapısı tam mı) ve SHA-256 özeti rapora yazılır. Önceki kurtarmaların üzerine asla yazılmaz.
+- **Küçük Resim Görünümü:** Sonuçlar fotoğraf ızgarası olarak da görüntülenebilir; binlerce `carved_…jpg` arasında aradığınızı bulmak kolaylaşır.
+- **Yalnızca Boş Alanı Tara:** Derin tarama, silinmemiş dosyaların kapladığı alanı atlayabilir (NTFS, FAT32, exFAT): daha hızlıdır ve mevcut dosyaların kopyaları sonuçlara karışmaz.
+- **Hafif ve Arka Plan Dostu:** Milyonlarca dosyalı sürücülerde daha az bellek kullanır; tarama ve kurtarma düşük öncelikle çalışır, böylece arka planda çalışırken oyun ya da video takılmaz.
 - **Tarihler ve Sıralama:** "Değiştirilme" sütunu, tüm sütunlara göre sıralama; kurtarılan dosyalar orijinal tarihlerini korur.
 - **Klasör Tara:** Bir klasör seçin (ör. Masaüstü); klasörün sürücüsü hızlı taranır ve sonuçlar doğrudan o klasör ve alt klasörleriyle açılır. Sonuç ekranındaki klasör ağacında da klasör klasör gezinebilirsiniz.
 - **Taramayı Kaydet / Aç:** Uzun taramalar `.orscan` dosyasına kaydedilip sonra yeniden açılabilir.
 - **Kurtarma Öncesi Canlı Önizleme:** Fotoğraflar (`PNG`, `JPG`, `GIF`, `BMP`, `WEBP`), UTF-8 metin/JSON/kod dosyaları ve Hex dökümü uygulama içinden canlı görüntülenir.
 - **Aynı Disk Koruması:** Taranan diskin (harf atanmamış fiziksel diskler dahil) üzerine kurtarma veya imaj yazmayı engeller.
 - **Modern Turuncu-Beyaz Arayüz & Çift Dil (`TR | EN`):** Uygulama içinden anlık Türkçe / İngilizce geçiş.
-- **Otomasyon İçin CLI (`openrecover-cli`):** Tarama, kurtarma, kayıp bölüm arama ve imaj alma için komut satırı aracı.
+- **Otomasyon İçin CLI (`openrecover-cli`):** Tarama, kurtarma, kayıp bölüm arama ve imaj alma için komut satırı aracı (`--verify`, `--free-space`, `--types`, `--include-existing`).
 
 ### Kaynaktan Derleme
 
@@ -124,11 +129,12 @@ I built it with AI assistance (Claude) and I don't hide that. The code is open, 
 </a>
 
 - **Microsoft Store:** Install with one click and automatic updates from the **[Microsoft Store](https://apps.microsoft.com/detail/9p7107gzt7rv)**.
-- **Portable (No Installer):** Grab the standalone **[openrecover.exe](https://github.com/Cukkoo12/OpenRecover/releases/latest/download/openrecover.exe)** (`~5.9 MB`) or the full archive from **[GitHub Releases](https://github.com/Cukkoo12/OpenRecover/releases/latest)**.
+- **Portable (No Installer):** Grab the standalone **[openrecover.exe](https://github.com/Cukkoo12/OpenRecover/releases/latest/download/openrecover.exe)** (`~6 MB`) or the full archive from **[GitHub Releases](https://github.com/Cukkoo12/OpenRecover/releases/latest)**.
+- **Linux (first release, experimental):** The same page has `OpenRecover-v0.1.6-x86_64.AppImage` and `OpenRecover-v0.1.6-linux-x86_64.tar.gz`. Make the AppImage executable (`chmod +x`) and run it; reading disks needs root, and the **"Run as Admin"** button asks for your password through `pkexec`. Please open an issue if something doesn't work.
 
 ### Features
 
-- **Multi-Device Support:** Internal SSD/HDD (`NVMe`, `SATA`), removable `USB` flash drives, `SD/microSD` memory cards, raw unmounted `PhysicalDrive` partitions (MBR & GPT), and `.img` / `.dd` / `.raw` / `.bin` disk images.
+- **Multi-Device Support:** Internal SSD/HDD (`NVMe`, `SATA`), removable `USB` flash drives, `SD/microSD` memory cards, raw unmounted `PhysicalDrive` partitions (MBR & GPT), and `.img` / `.dd` / `.raw` / `.bin` disk images. Windows and (experimentally) Linux.
 - **Multi-Filesystem Engine (Pure Rust):**
   - **NTFS:** High-speed buffered `$MFT` parser with USA fixup, `$ATTRIBUTE_LIST`, resident inline data, variable-length signed dataruns, sparse & LZNT1 compressed streams, and deleted directory `SequenceNumber + 1` folder-tree reconstruction.
   - **exFAT:** Deleted `0x05 / 0x40 / 0x41` directory entries with UTF-16LE filenames and recursive deleted-subfolder traversal.
@@ -140,14 +146,18 @@ I built it with AI assistance (Claude) and I don't hide that. The code is open, 
 - **Files on Lost / RAW Partitions:** Found partitions also list files that were never deleted. A damaged boot sector is read from its backup (NTFS: last sector, FAT32: sector 6, exFAT: sector 12) and a damaged `$MFT` through `$MFTMirr`.
 - **Disk Imaging:** Make an exact copy (`.img`) of a failing disk first and scan the copy; unreadable sectors are listed in a separate file.
 - **Recycle Bin:** Files from an emptied Recycle Bin (`$R…`) get their original names and folders back.
-- **Recovery Report:** Every recovery writes a CSV to the destination with per-file status, size and error reason. Earlier recoveries are never overwritten.
+- **Shadow Copies (Previous Versions):** The dated snapshots Windows takes of C: are listed on the home screen. Scanning one lists the files deleted or changed since it was taken; even files TRIM wiped on an SSD can be intact there. (Needs Administrator.)
+- **Recovery Report & Verification:** Every recovery writes a CSV to the destination with per-file status, size and error reason. With "Verify" on, each file is opened and tested (does the photo decode, do the ZIP/Office CRCs match, is the PDF / MP4 structure whole) and its SHA-256 goes into the report. Earlier recoveries are never overwritten.
+- **Thumbnail View:** Results can be shown as a photo grid, which makes finding the right one among thousands of `carved_…jpg` files much easier.
+- **Free-Space-Only Deep Scan:** The deep scan can skip space used by files that aren't deleted (NTFS, FAT32, exFAT): faster, and no copies of existing files in the results.
+- **Light on Your PC:** Uses about half the memory on drives with millions of files, and scans/recoveries run at low priority so a game or video in the foreground doesn't stutter.
 - **Dates & Sorting:** "Modified" column, sort by any column; recovered files keep their original modified time.
 - **Scan a Folder:** Pick a folder (e.g. Desktop); its drive gets a quick scan and the results open filtered to that folder and its subfolders. You can also browse folder by folder in the results' folder tree.
 - **Save / Open Scans:** Long scans can be saved as `.orscan` and reopened later.
 - **Live Preview Before Recovery:** Renders recovered photos (`PNG`, `JPG`, `GIF`, `BMP`, `WEBP`), UTF-8 text/JSON/code files, and Hex/ASCII headers inside the UI.
 - **Same-Disk Safety Guard:** Blocks recovering or imaging onto the disk being scanned, including physical disks without a drive letter.
 - **Bilingual UI:** Switch live between **TR** and **EN** inside the app.
-- **CLI (`openrecover-cli`):** Scan, recover, find lost partitions and create images from scripts.
+- **CLI (`openrecover-cli`):** Scan, recover, find lost partitions and create images from scripts (`--verify`, `--free-space`, `--types`, `--include-existing`).
 
 ### Building from Source
 

@@ -144,8 +144,7 @@ for p in sorted(glob.glob(os.path.join(rep, "*_result.json"))):
 PY
 cat "$SUMMARY" >> "${GITHUB_STEP_SUMMARY:-/dev/null}" 2>/dev/null || true
 
-printf '%s
-' "${ROWS[@]:-}"
+for row in "${ROWS[@]:-}"; do echo "$row"; done
 bad=$(python3 -I - "$REPORT" <<'PY'
 import glob, json, os, sys
 print(sum(1 for p in glob.glob(os.path.join(sys.argv[1], "*_result.json")) if not json.load(open(p))["summary"]["ok"]))

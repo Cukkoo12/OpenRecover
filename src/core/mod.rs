@@ -6,6 +6,7 @@ pub mod imaging;
 pub mod linux;
 pub mod lost_partitions;
 pub mod ntfs;
+pub mod ptbackup;
 pub mod recover;
 pub mod recycle;
 pub mod session;
@@ -118,11 +119,14 @@ fn scan_filesystem(
     dev: &Arc<dyn device::BlockDevice>,
     kind: FileSystemKind,
     include_existing: bool,
+    index_names: bool,
     cancel: &AtomicBool,
     progress_cb: &mut dyn FnMut(ScanEvent),
 ) -> Option<FsScanResult> {
     Some(match kind {
-        FileSystemKind::Ntfs => ntfs::scan_ntfs_ex(dev, include_existing, cancel, progress_cb),
+        FileSystemKind::Ntfs => {
+            ntfs::scan_ntfs_full(dev, include_existing, index_names, cancel, progress_cb)
+        }
         FileSystemKind::ExFat => fat::scan_exfat_ex(dev, include_existing, cancel, progress_cb),
         FileSystemKind::Fat32 => fat::scan_fat32_ex(dev, include_existing, cancel, progress_cb),
         _ => return None,
@@ -178,7 +182,14 @@ pub fn run_scan_with(
     let mut warnings: Vec<String> = Vec::new();
 
     if matches!(mode, ScanMode::QuickTree | ScanMode::Combined) {
-        if let Some(res) = scan_filesystem(&dev, fs_kind, include_existing, cancel, progress_cb) {
+        if let Some(res) = scan_filesystem(
+            &dev,
+            fs_kind,
+            include_existing,
+            opts.index_names,
+            cancel,
+            progress_cb,
+        ) {
             push_result(res, fs_kind.as_str(), &mut all_entries, &mut warnings);
         } else {
             // A raw disk (PhysicalDrive / whole-disk image): scan every partition in
@@ -191,7 +202,14 @@ pub fn run_scan_with(
             } else {
                 FileSystemKind::Unknown
             };
-            if let Some(res) = scan_filesystem(&dev, backup_kind, true, cancel, progress_cb) {
+            if let Some(res) = scan_filesystem(
+                &dev,
+                backup_kind,
+                true,
+                opts.index_names,
+                cancel,
+                progress_cb,
+            ) {
                 push_result(res, backup_kind.as_str(), &mut all_entries, &mut warnings);
             } else if parts.is_empty() && mode == ScanMode::QuickTree {
                 warnings.push(
@@ -205,9 +223,14 @@ pub fn run_scan_with(
                     part.offset_bytes,
                     part.size_bytes,
                 ));
-                let Some(res) =
-                    scan_filesystem(&slice, part.fs_kind, include_existing, cancel, progress_cb)
-                else {
+                let Some(res) = scan_filesystem(
+                    &slice,
+                    part.fs_kind,
+                    include_existing,
+                    opts.index_names,
+                    cancel,
+                    progress_cb,
+                ) else {
                     continue;
                 };
                 let label = format!("Partition {} ({})", part.index, part.fs_kind);
@@ -317,6 +340,7 @@ fn drop_carved_duplicates(named: &[RecoveredEntry], carved: &mut Vec<RecoveredEn
         let name = carver::carved_name(i + 1, carver::carved_tail(e.name()));
         e.rel_path = format!("{}/{}", e.folder_path(), name);
     }
+    carver::name_rar_sets(carved);
     before - carved.len()
 }
 

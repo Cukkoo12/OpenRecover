@@ -115,6 +115,9 @@ pub enum FileHealth {
     /// Not deleted: a live file of a lost, damaged or RAW partition that the
     /// system can no longer open. Its data is where the file system says.
     Existing,
+    /// Only the name, size and date are left (found in a folder index); the
+    /// file's record and data now belong to other files. Not recoverable.
+    NameOnly,
 }
 
 impl FileHealth {
@@ -167,6 +170,13 @@ impl FileHealth {
                     "Mevcut (Silinmemiş)"
                 } else {
                     "Existing (Not Deleted)"
+                }
+            }
+            Self::NameOnly => {
+                if tr {
+                    "Yalnızca Ad"
+                } else {
+                    "Name Only"
                 }
             }
         }
@@ -284,6 +294,8 @@ pub struct ScanOptions {
     /// Deep scan skips space the file system says is in use (live files),
     /// like PhotoRec's "Free" mode. Ignored when the allocation can't be read.
     pub free_space_only: bool,
+    /// NTFS: also list names left in folder indexes whose data is gone.
+    pub index_names: bool,
 }
 
 impl ScanOptions {
@@ -323,6 +335,9 @@ pub enum EntrySource {
     Fat32(u32),
     /// Byte offset of a signature found by the deep scan.
     Carved(u64),
+    /// Leftover entry in a folder index; the number is the MFT record it
+    /// pointed to.
+    Index(u64),
 }
 
 impl fmt::Display for EntrySource {
@@ -333,6 +348,7 @@ impl fmt::Display for EntrySource {
             Self::ExFat(c) => write!(f, "exFAT clus #{}", c),
             Self::Fat32(c) => write!(f, "FAT32 clus #{}", c),
             Self::Carved(off) => write!(f, "Carved @ 0x{:X}", off),
+            Self::Index(n) => write!(f, "Index -> MFT #{}", n),
         }
     }
 }
@@ -343,6 +359,8 @@ impl EntrySource {
         let num = |rest: &str| rest.trim().parse::<u64>().ok();
         if let Some(n) = s.strip_prefix("MFT #").and_then(num) {
             Self::Mft(n)
+        } else if let Some(n) = s.strip_prefix("Index -> MFT #").and_then(num) {
+            Self::Index(n)
         } else if let Some(c) = s.strip_prefix("exFAT clus #").and_then(num) {
             Self::ExFat(c as u32)
         } else if let Some(c) = s.strip_prefix("FAT32 clus #").and_then(num) {

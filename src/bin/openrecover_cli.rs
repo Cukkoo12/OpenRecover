@@ -4,9 +4,11 @@ use std::sync::Arc;
 
 use openrecover::core::device::{
     enumerate_devices, inspect_image_file, is_same_volume, locate_folder, open_device_reader,
+    volume_read_blocked,
 };
 use openrecover::core::imaging::create_image;
 use openrecover::core::lost_partitions::{as_devices, find_lost_partitions, probe_at};
+use openrecover::core::ptbackup::backup_partition_table;
 use openrecover::core::recover::{recover_entries_with, RecoverOptions};
 use openrecover::core::run_scan_with;
 use openrecover::core::session::save_session;
@@ -24,6 +26,8 @@ fn print_usage() {
     println!("        [--include-existing]  also list files that are not deleted (lost / RAW partitions)");
     println!("        [--types photos,docs,media,archives,code,other]  deep scan only these kinds");
     println!("        [--free-space]  deep scan skips space used by existing files");
+    println!("        [--names]  NTFS: also list names left in folder indexes (data gone)");
+    println!("        [--snapshot]  read a drive Windows won't read raw (BitLocker) through a temporary shadow copy");
     println!("        [--verify]  open each recovered file to check it, SHA-256 in the report");
     println!(
         r"  (<source> can also be a folder such as C:\Users\me\Desktop: its drive is scanned, results limited to it)"
@@ -32,6 +36,10 @@ fn print_usage() {
         r"  (shadow copies are listed by their device path, e.g. \\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy3)"
     );
     println!("  openrecover-cli find-partitions <source>");
+    println!("  openrecover-cli backup-table <source> <out.txt> [--search]");
+    println!(
+        "        saves the partition table (+ .bin of the raw sectors); never writes to the disk"
+    );
     println!("  openrecover-cli image <source> <output.img>");
     println!("Examples:");
     println!("  openrecover-cli list");
@@ -45,6 +53,7 @@ fn print_usage() {
 
 fn fail(msg: &str, code: i32) -> ! {
     eprintln!("Error: {}", msg);
+    shadow::delete_temp_snapshots();
     std::process::exit(code);
 }
 
@@ -139,6 +148,38 @@ fn find_partitions_cmd(src: &str) {
     println!("Scan one with: openrecover-cli scan {} --at <offset>", src);
 }
 
+/// Saves the disk's partition layout; with `--search` also runs a lost
+/// partition search and lists what it finds in the report.
+fn backup_table_cmd(src: &str, out: &str, search: bool) {
+    let parent = resolve_source(src, true);
+    let dev = open_device_reader(&parent).unwrap_or_else(|e| fail(&e.to_string(), 2));
+    let lost = if search {
+        eprintln!("Searching {} for lost partitions...", parent.display_name);
+        let found = find_lost_partitions(dev.as_ref(), &AtomicBool::new(false), &mut |frac, n| {
+            eprint!("\r  {:>5.1}% | found={}   ", frac * 100.0, n);
+        })
+        .unwrap_or_else(|e| fail(&e.to_string(), 2));
+        eprintln!();
+        found
+    } else {
+        Vec::new()
+    };
+    let b = backup_partition_table(dev.as_ref(), &parent.display_name, &lost, Path::new(out))
+        .unwrap_or_else(|e| fail(&e.to_string(), 2));
+    println!(
+        "Partition table: {} ({} partitions{})",
+        b.table,
+        b.partitions,
+        if lost.is_empty() {
+            String::new()
+        } else {
+            format!(", {} lost partitions found", lost.len())
+        }
+    );
+    println!("Report:  {}", b.report.display());
+    println!("Sectors: {}", b.sectors.display());
+}
+
 fn image_cmd(src: &str, out: &str) {
     let source = resolve_source(src, true);
     let out = PathBuf::from(out);
@@ -187,6 +228,7 @@ fn scan_cmd(args: &[String]) {
     let mut save_to: Option<PathBuf> = None;
     let mut opts = ScanOptions::default();
     let mut verify = false;
+    let mut snapshot = false;
 
     let mut i = 3;
     while i < args.len() {
@@ -205,6 +247,14 @@ fn scan_cmd(args: &[String]) {
             }
             "--free-space" => {
                 opts.free_space_only = true;
+                i += 1;
+            }
+            "--names" => {
+                opts.index_names = true;
+                i += 1;
+            }
+            "--snapshot" => {
+                snapshot = true;
                 i += 1;
             }
             "--verify" => {
@@ -277,6 +327,25 @@ fn scan_cmd(args: &[String]) {
         }
     };
 
+    // Windows refuses raw reads of BitLocker volumes on some builds; a shadow
+    // copy of the volume still reads.
+    let device = if volume_read_blocked(&device) {
+        if !snapshot {
+            fail(
+                "Windows won't read this drive raw (it is most likely encrypted with BitLocker). \
+                 Add --snapshot to scan it through a temporary shadow copy (deleted afterwards).",
+                2,
+            );
+        }
+        eprintln!(
+            "Taking a temporary shadow copy of {}...",
+            device.display_name
+        );
+        shadow::snapshot_for_scan(&device).unwrap_or_else(|e| fail(&e.to_string(), 2))
+    } else {
+        device
+    };
+
     println!("Scanning {} ({:?})...", device.display_name, mode);
     let cancel = Arc::new(AtomicBool::new(false));
     let res = run_scan_with(&device, mode, &opts, &cancel, &mut |ev| {
@@ -346,6 +415,7 @@ fn scan_cmd(args: &[String]) {
         if matched.len() > 30 {
             println!("  ... and {} more", matched.len() - 30);
         }
+        shadow::delete_temp_snapshots();
         return;
     };
 
@@ -362,6 +432,9 @@ fn scan_cmd(args: &[String]) {
     let rec_opts = RecoverOptions {
         separate_trimmed: true,
         verify,
+        // Photos get structural checks only: full decoders would double
+        // the size of the CLI.
+        image_decoder: None,
     };
     let sum = recover_entries_with(&dev, &matched, &dest, &rec_opts, &cancel, &mut |ev| {
         if let RecoverEvent::Progress {
@@ -398,6 +471,7 @@ fn scan_cmd(args: &[String]) {
     if let Some(report) = &sum.report_path {
         println!("Report: {}", report);
     }
+    shadow::delete_temp_snapshots();
 }
 
 /// Volumes and disks, plus shadow copies when `shadows` (listing them takes
@@ -432,6 +506,9 @@ fn main() {
         }
         Some("scan") if args.len() >= 3 => scan_cmd(&args),
         Some("find-partitions") if args.len() >= 3 => find_partitions_cmd(&args[2]),
+        Some("backup-table") if args.len() >= 4 => {
+            backup_table_cmd(&args[2], &args[3], args.iter().any(|a| a == "--search"))
+        }
         Some("image") if args.len() >= 4 => image_cmd(&args[2], &args[3]),
         _ => print_usage(),
     }

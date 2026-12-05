@@ -1614,6 +1614,42 @@ pub(crate) fn carved_name(seq: usize, tail: &str) -> String {
     format!("carved_{:06}{}", seq, tail)
 }
 
+/// Gives the volumes of one split RAR the same base name, so WinRAR / 7-Zip
+/// can open the set without renaming: `carved_000004.part1.rar` followed on
+/// disk by `carved_000005.part2.rar` becomes `carved_000004.part2.rar`.
+/// Entries must be in disk order (as carved); a part that doesn't continue the
+/// previous set keeps its own number.
+pub(crate) fn name_rar_sets(entries: &mut [RecoveredEntry]) {
+    let part_of = |name: &str| -> Option<(usize, u32)> {
+        let rest = name.strip_prefix("carved_")?;
+        let digits = rest.find(|c: char| !c.is_ascii_digit())?;
+        let seq = rest[..digits].parse().ok()?;
+        let part = rest[digits..]
+            .strip_prefix(".part")?
+            .strip_suffix(".rar")?
+            .parse()
+            .ok()?;
+        Some((seq, part))
+    };
+    // (base number of the current set, last part number seen in it)
+    let mut set: Option<(usize, u32)> = None;
+    for e in entries.iter_mut() {
+        let Some((seq, part)) = part_of(e.name()) else {
+            continue;
+        };
+        set = match set {
+            Some((base, last)) if part == last + 1 => {
+                let name = carved_name(base, &format!(".part{}.rar", part));
+                let folder = e.folder_path().to_string();
+                e.rel_path = format!("{}/{}", folder, name);
+                Some((base, part))
+            }
+            _ if part == 1 => Some((seq, 1)),
+            _ => None,
+        };
+    }
+}
+
 /// The part of a carved name after its number, e.g. `.jpg` or `.part2.rar`.
 pub(crate) fn carved_tail(name: &str) -> &str {
     name.strip_prefix("carved_")
@@ -1810,7 +1846,7 @@ pub fn scan_carve_masked(
         return Err(e);
     }
     hits = select_hits(hits, step);
-    let entries = hits
+    let mut entries = hits
         .into_iter()
         .enumerate()
         .map(|(i, h)| {
@@ -1819,7 +1855,8 @@ pub fn scan_carve_masked(
                 .flatten();
             hit_to_entry(i + 1, h, part)
         })
-        .collect();
+        .collect::<Vec<_>>();
+    name_rar_sets(&mut entries);
     Ok((entries, Vec::new()))
 }
 
@@ -2443,18 +2480,42 @@ mod tests {
     }
 
     #[test]
-    fn split_rar_volumes_keep_their_part_number() {
+    fn split_rar_volumes_share_one_name() {
+        // Two sets back to back, a stray part 3 with no part 2 before it, and
+        // a PNG in between that must keep its own number.
+        let mut disk = vec![0u8; 64 * 1024];
         let first = rar5_volume(None);
         let second = rar5_volume(Some(1));
-        let mut disk = vec![0u8; 16 * 1024];
-        disk[4096..4096 + first.len()].copy_from_slice(&first);
-        disk[8192..8192 + second.len()].copy_from_slice(&second);
+        let third = rar5_volume(Some(2));
+        let png = make_png(10);
+        for (at, data) in [
+            (4096, &first),
+            (8192, &second),
+            (12288, &third),
+            (16384, &png),
+            (20480, &first),
+            (24576, &second),
+            (32768, &third),
+        ] {
+            disk[at..at + data.len()].copy_from_slice(data);
+        }
+        // Break the second set: its part 2 becomes a PNG, so part 3 is stray.
+        disk[24576..24576 + second.len()].fill(0);
+        disk[24576..24576 + png.len()].copy_from_slice(&png);
         let dev: Arc<dyn BlockDevice> = Arc::new(MemDev(disk));
         let (entries, _) = scan_carve(&dev, &AtomicBool::new(false), &mut |_| {}).unwrap();
         let names: Vec<&str> = entries.iter().map(|e| e.name()).collect();
         assert_eq!(
             names,
-            ["carved_000001.part1.rar", "carved_000002.part2.rar"]
+            [
+                "carved_000001.part1.rar",
+                "carved_000001.part2.rar",
+                "carved_000001.part3.rar",
+                "carved_000004.png",
+                "carved_000005.part1.rar",
+                "carved_000006.png",
+                "carved_000007.part3.rar",
+            ]
         );
         assert_eq!(entries[0].size, first.len() as u64);
         assert_eq!(entries[1].size, second.len() as u64);

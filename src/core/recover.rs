@@ -19,6 +19,9 @@ pub struct RecoverOptions {
     /// Open every recovered file to check it is whole (photos decode, ZIP
     /// CRCs match, ...) and write its SHA-256 into the report.
     pub verify: bool,
+    /// Full photo decoder for `verify`; without it photos get structural
+    /// checks only (see [`verify::ImageDecoder`]).
+    pub image_decoder: Option<verify::ImageDecoder>,
 }
 
 const RESERVED_WIN_NAMES: &[&str] = &[
@@ -338,7 +341,7 @@ fn csv_field(s: &str) -> String {
 }
 
 /// `YYYYMMDD-HHMMSS` (UTC) for report file names, without a date crate.
-fn utc_stamp() -> String {
+pub(crate) fn utc_stamp() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -388,7 +391,7 @@ pub fn recover_entries(
 ) -> RecoverSummary {
     let opts = RecoverOptions {
         separate_trimmed,
-        verify: false,
+        ..Default::default()
     };
     recover_entries_with(dev, entries, dest_dir, &opts, cancel, progress_cb)
 }
@@ -434,7 +437,13 @@ pub fn recover_entries_with(
         };
         let mut hasher = opts.verify.then(Sha256::new);
 
-        if entry.size == 0 || matches!(entry.payload, FilePayload::Empty) {
+        if entry.health == crate::core::types::FileHealth::NameOnly {
+            // Only the name survived; writing an empty file would look like a
+            // recovered one.
+            row.status = "name_only";
+            row.error = "only the name is left; the data belongs to other files now".to_string();
+            rows.push(row);
+        } else if entry.size == 0 || matches!(entry.payload, FilePayload::Empty) {
             let lp = to_long_path(&dest);
             if let Some(parent) = lp.parent() {
                 let _ = fs::create_dir_all(parent);
@@ -570,7 +579,11 @@ pub fn recover_entries_with(
                 if matches!(row.status, "recovered" | "partial") {
                     row.sha256 = h.finish_hex();
                     if verify::can_verify(&entry.ext) {
-                        match verify::verify_file(&to_long_path(&saved_at), &entry.ext) {
+                        match verify::verify_file_with(
+                            &to_long_path(&saved_at),
+                            &entry.ext,
+                            opts.image_decoder,
+                        ) {
                             Verdict::Ok => {
                                 summary.verified_ok += 1;
                                 row.check = "ok".to_string();
@@ -881,6 +894,37 @@ mod verify_tests {
     }
 
     #[test]
+    fn name_only_entries_are_reported_not_written() {
+        let dev: Arc<dyn BlockDevice> = Arc::new(Mem(vec![0u8; 4096]));
+        let dest =
+            std::env::temp_dir().join(format!("openrecover_nameonly_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dest);
+        let mut e = at(1, "old report.docx", 0, 12_345);
+        e.health = FileHealth::NameOnly;
+        e.payload = FilePayload::Empty;
+        let sum = recover_entries(
+            &dev,
+            &[e],
+            &dest,
+            true,
+            &AtomicBool::new(false),
+            &mut |_| {},
+        );
+        assert_eq!(
+            (
+                sum.recovered_intact,
+                sum.recovered_zero_size,
+                sum.skipped_errors
+            ),
+            (0, 0, 0)
+        );
+        assert!(!dest.join("x").join("old report.docx").exists());
+        let report = fs::read_to_string(sum.report_path.unwrap()).unwrap();
+        assert!(report.lines().nth(1).unwrap().starts_with("name_only,"));
+        let _ = fs::remove_dir_all(&dest);
+    }
+
+    #[test]
     fn verification_flags_damaged_files_and_writes_hashes() {
         let mut png = Vec::new();
         image::DynamicImage::new_rgb8(4, 4)
@@ -896,6 +940,7 @@ mod verify_tests {
         let opts = RecoverOptions {
             separate_trimmed: true,
             verify: true,
+            image_decoder: None,
         };
         let sum = recover_entries_with(
             &dev,
@@ -915,11 +960,7 @@ mod verify_tests {
         let lines: Vec<&str> = report.lines().collect();
         assert!(lines[0].ends_with("error,check,sha256"));
         assert!(lines[1].contains(",ok,"), "{}", lines[1]);
-        assert!(
-            lines[2].contains("corrupt: JPEG has no end marker"),
-            "{}",
-            lines[2]
-        );
+        assert!(lines[2].contains("corrupt: not a JPEG"), "{}", lines[2]);
         let mut h = Sha256::new();
         h.update(&png);
         assert!(lines[1].ends_with(&h.finish_hex()));

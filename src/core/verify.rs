@@ -169,10 +169,20 @@ pub fn can_verify(ext: &str) -> bool {
     )
 }
 
+/// Fully decodes a picture; `Err` with the reason when it doesn't decode.
+/// Supplied by the GUI, which links image decoders anyway. Without it photos
+/// get structural checks only, which keeps the CLI small.
+pub type ImageDecoder = fn(&Path) -> Result<(), String>;
+
 /// Opens the file at `path` as type `ext` and checks that it is whole.
 pub fn verify_file(path: &Path, ext: &str) -> Verdict {
+    verify_file_with(path, ext, None)
+}
+
+/// [`verify_file`] that also fully decodes photos with `decoder`.
+pub fn verify_file_with(path: &Path, ext: &str, decoder: Option<ImageDecoder>) -> Verdict {
     let res = match ext {
-        "jpg" | "jpeg" | "png" | "gif" | "bmp" | "webp" => check_image(path, ext),
+        "jpg" | "jpeg" | "png" | "gif" | "bmp" | "webp" => check_image(path, ext, decoder),
         "pdf" => check_pdf(path),
         "zip" | "docx" | "xlsx" | "pptx" | "odt" | "ods" | "odp" | "epub" | "apk" | "jar" => {
             check_zip(path)
@@ -208,28 +218,98 @@ fn read_at(f: &mut File, off: u64, n: usize) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
-fn check_image(path: &Path, ext: &str) -> Result<bool, String> {
+fn check_image(path: &Path, ext: &str, decoder: Option<ImageDecoder>) -> Result<bool, String> {
     let mut f = File::open(path).map_err(io_err)?;
     let len = f.metadata().map_err(io_err)?.len();
-    if matches!(ext, "jpg" | "jpeg") {
-        // Decoders fill a cut-off JPEG with grey instead of failing: look for
-        // the end-of-image marker (a few cameras add trailing data after it).
-        let tail = read_tail(&mut f, len, 256 * 1024)?;
-        if !tail.windows(2).any(|w| w == [0xFF, 0xD9]) {
-            return bad("JPEG has no end marker (cut off)");
+    let head = read_at(&mut f, 0, len.min(16) as usize)?;
+    match ext {
+        "jpg" | "jpeg" => {
+            if !head.starts_with(&[0xFF, 0xD8, 0xFF]) {
+                return bad("not a JPEG (no start marker)");
+            }
+            // Decoders fill a cut-off JPEG with grey instead of failing: look
+            // for the end marker (a few cameras add trailing data after it).
+            let tail = read_tail(&mut f, len, 256 * 1024)?;
+            if !tail.windows(2).any(|w| w == [0xFF, 0xD9]) {
+                return bad("JPEG has no end marker (cut off)");
+            }
         }
+        "png" => check_png_chunks(&mut f, len)?,
+        "gif" => {
+            if !(head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a")) {
+                return bad("not a GIF");
+            }
+            let tail = read_tail(&mut f, len, 64)?;
+            if tail.iter().rev().find(|&&b| b != 0) != Some(&0x3B) {
+                return bad("GIF has no trailer (cut off)");
+            }
+        }
+        "bmp" => {
+            if head.len() < 6 || &head[..2] != b"BM" {
+                return bad("not a BMP");
+            }
+            let declared = le32(&head, 2);
+            if declared > len {
+                return bad("BMP is shorter than its header says (cut off)");
+            }
+        }
+        "webp" => {
+            if head.len() < 12 || &head[..4] != b"RIFF" || &head[8..12] != b"WEBP" {
+                return bad("not a WebP");
+            }
+            if le32(&head, 4) + 8 > len {
+                return bad("WebP is shorter than its header says (cut off)");
+            }
+        }
+        _ => {}
     }
-    let reader = image::ImageReader::open(path)
-        .map_err(io_err)?
-        .with_guessed_format()
-        .map_err(io_err)?;
-    if reader.format().is_none() {
-        return bad("not an image of this type");
+    if let Some(decode) = decoder {
+        decode(path).map_err(|e| format!("image does not decode: {}", e))?;
     }
-    reader
-        .decode()
-        .map(|_| true)
-        .map_err(|e| format!("image does not decode: {}", e))
+    Ok(true)
+}
+
+/// Walks every PNG chunk and checks its CRC, up to `IEND`: a reused cluster
+/// in the middle of the file breaks a CRC even when the size still matches.
+fn check_png_chunks(f: &mut File, len: u64) -> Result<(), String> {
+    let sig = read_at(f, 0, len.min(8) as usize)?;
+    if sig != b"\x89PNG\r\n\x1a\n" {
+        return bad("not a PNG");
+    }
+    let mut pos = 8u64;
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        if pos + 12 > len {
+            return bad("PNG has no IEND chunk (cut off)");
+        }
+        let h = read_at(f, pos, 8)?;
+        let size = u32::from_be_bytes(h[..4].try_into().unwrap()) as u64;
+        let kind = [h[4], h[5], h[6], h[7]];
+        if !kind.iter().all(u8::is_ascii_alphabetic) || pos + 12 + size > len {
+            return bad(format!("damaged PNG chunk at offset {}", pos));
+        }
+        let mut crc = crc32fast::Hasher::new();
+        crc.update(&kind);
+        let mut left = size;
+        while left > 0 {
+            let n = left.min(buf.len() as u64) as usize;
+            f.read_exact(&mut buf[..n]).map_err(io_err)?;
+            crc.update(&buf[..n]);
+            left -= n as u64;
+        }
+        let mut stored = [0u8; 4];
+        f.read_exact(&mut stored).map_err(io_err)?;
+        if crc.finalize() != u32::from_be_bytes(stored) {
+            return bad(format!(
+                "PNG chunk '{}' CRC mismatch (damaged)",
+                String::from_utf8_lossy(&kind)
+            ));
+        }
+        if &kind == b"IEND" {
+            return Ok(());
+        }
+        pos += 12 + size;
+    }
 }
 
 fn find_last(hay: &[u8], needle: &[u8]) -> Option<usize> {
@@ -589,6 +669,22 @@ mod tests {
         assert_eq!(verify_file(&t.0, "png"), Verdict::Ok);
         let t = tmp("cut.png", &png[..png.len() / 2]);
         assert!(matches!(verify_file(&t.0, "png"), Verdict::Bad(_)));
+        // Same size, one byte of pixel data changed: only the chunk CRC shows it.
+        let mut flipped = png.clone();
+        let idat = flipped.windows(4).position(|w| w == b"IDAT").unwrap();
+        flipped[idat + 6] ^= 0xFF;
+        let t = tmp("flip.png", &flipped);
+        assert!(
+            matches!(verify_file(&t.0, "png"), Verdict::Bad(ref why) if why.contains("CRC")),
+            "{:?}",
+            verify_file(&t.0, "png")
+        );
+        // The GUI's full decoder is called on top of the structural checks.
+        let t = tmp("ok2.png", &png);
+        assert!(matches!(
+            verify_file_with(&t.0, "png", Some(|_| Err("decoder says no".into()))),
+            Verdict::Bad(ref why) if why.contains("decoder says no")
+        ));
         let t = tmp("zero.jpg", &[0u8; 4096]);
         assert!(matches!(verify_file(&t.0, "jpg"), Verdict::Bad(_)));
 

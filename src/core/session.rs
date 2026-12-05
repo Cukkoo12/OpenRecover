@@ -157,6 +157,7 @@ fn health_code(v: FileHealth) -> u8 {
         FileHealth::PartialOrCorrupted => 4,
         FileHealth::Overwritten => 5,
         FileHealth::Existing => 6,
+        FileHealth::NameOnly => 7,
     }
 }
 fn health_from(c: u8) -> io::Result<FileHealth> {
@@ -168,6 +169,7 @@ fn health_from(c: u8) -> io::Result<FileHealth> {
         4 => FileHealth::PartialOrCorrupted,
         5 => FileHealth::Overwritten,
         6 => FileHealth::Existing,
+        7 => FileHealth::NameOnly,
         _ => return Err(bad("unknown health code")),
     })
 }

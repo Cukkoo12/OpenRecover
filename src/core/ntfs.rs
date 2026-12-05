@@ -12,6 +12,7 @@ const ATTR_STANDARD_INFO: u32 = 0x10;
 const ATTR_ATTRIBUTE_LIST: u32 = 0x20;
 const ATTR_FILE_NAME: u32 = 0x30;
 const ATTR_DATA: u32 = 0x80;
+const ATTR_INDEX_ALLOCATION: u32 = 0xA0;
 const ATTR_END: u32 = 0xFFFF_FFFF;
 
 const FLAG_IN_USE: u16 = 0x0001;
@@ -66,7 +67,13 @@ pub fn filetime_to_unix(ft: u64) -> i64 {
 
 /// Apply NTFS Multi-Sector Update Sequence Array (USA) fixup in place.
 pub fn apply_usa_fixup(buf: &mut [u8], sector_size: usize) -> bool {
-    if buf.len() < 48 || &buf[0..4] != b"FILE" || sector_size < 512 {
+    fixup_with_signature(buf, sector_size, b"FILE")
+}
+
+/// Update-sequence fixup for any multi-sector NTFS structure (`FILE`
+/// records, `INDX` index blocks).
+fn fixup_with_signature(buf: &mut [u8], sector_size: usize, sig: &[u8; 4]) -> bool {
+    if buf.len() < 48 || &buf[0..4] != sig || sector_size < 512 {
         return false;
     }
     let usa_off = u16::from_le_bytes([buf[4], buf[5]]) as usize;
@@ -777,6 +784,18 @@ pub fn scan_ntfs_ex(
     cancel: &AtomicBool,
     progress_cb: &mut dyn FnMut(ScanEvent),
 ) -> io::Result<(Vec<RecoveredEntry>, Vec<String>)> {
+    scan_ntfs_full(dev, include_existing, false, cancel, progress_cb)
+}
+
+/// [`scan_ntfs_ex`] that with `index_names` also lists files known only from
+/// leftovers in folder indexes (see [`index_remnants`]).
+pub fn scan_ntfs_full(
+    dev: &Arc<dyn BlockDevice>,
+    include_existing: bool,
+    index_names: bool,
+    cancel: &AtomicBool,
+    progress_cb: &mut dyn FnMut(ScanEvent),
+) -> io::Result<(Vec<RecoveredEntry>, Vec<String>)> {
     let mut warnings = Vec::new();
     let mut include_existing = include_existing;
     let (boot, boot_from_backup) =
@@ -1096,7 +1115,26 @@ pub fn scan_ntfs_ex(
             .collect()
     });
     chunks.sort_unstable_by_key(|(c, _)| *c);
-    let entries: Vec<RecoveredEntry> = chunks.into_iter().flat_map(|(_, e)| e).collect();
+    let mut entries: Vec<RecoveredEntry> = chunks.into_iter().flat_map(|(_, e)| e).collect();
+
+    if index_names && !cancel.load(Ordering::Relaxed) {
+        let names = index_remnants(
+            dev.as_ref(),
+            &info,
+            &records,
+            &read_mft_seg,
+            workers,
+            cancel,
+            progress_cb,
+        );
+        if !names.is_empty() {
+            warnings.push(format!(
+                "Name-only entries from folder indexes: {} (their data is gone)",
+                names.len()
+            ));
+        }
+        entries.extend(names);
+    }
 
     if entries.is_empty() {
         warnings.push("No deleted $MFT records with intact data streams were found.".to_string());
@@ -1234,6 +1272,233 @@ fn build_entry(
         source: EntrySource::Mft(s_id),
         payload,
     })
+}
+
+/// Runs of a directory record's `$I30` index allocation (where the B-tree
+/// blocks of a folder's file list live), when they are in the base record.
+fn index_allocation_runs(rec: &[u8], total_clusters: u64) -> Option<Vec<(Option<u64>, u64)>> {
+    let mut off = u16::from_le_bytes([rec[20], rec[21]]) as usize;
+    while off + 16 <= rec.len() {
+        let kind = u32::from_le_bytes(rec[off..off + 4].try_into().ok()?);
+        if kind == ATTR_END {
+            break;
+        }
+        let len = u32::from_le_bytes(rec[off + 4..off + 8].try_into().ok()?) as usize;
+        if len < 16 || off + len > rec.len() {
+            break;
+        }
+        if kind == ATTR_INDEX_ALLOCATION && rec[off + 8] == 1 && off + 64 <= rec.len() {
+            let name_len = rec[off + 9] as usize;
+            let name_off = u16::from_le_bytes([rec[off + 10], rec[off + 11]]) as usize;
+            let name: Vec<u16> = rec
+                .get(off + name_off..off + name_off + name_len * 2)?
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
+                .collect();
+            if String::from_utf16_lossy(&name) == "$I30" {
+                let mp = u16::from_le_bytes([rec[off + 32], rec[off + 33]]) as usize;
+                let runs = parse_dataruns(rec.get(off + mp..off + len)?);
+                let sane = runs
+                    .iter()
+                    .all(|&(l, n)| l.is_none_or(|l| l.saturating_add(n) <= total_clusters));
+                return sane.then_some(runs);
+            }
+        }
+        off += len;
+    }
+    None
+}
+
+/// A file name found in the unused part ("slack") of an index block.
+#[derive(Debug, Clone, PartialEq)]
+struct SlackName {
+    file_seg: u64,
+    name: String,
+    size: u64,
+    modified_unix: i64,
+}
+
+/// Index entries left in the slack of one `INDX` block of folder `dir_seg`:
+/// a `$FILE_NAME` key whose parent is this folder, found at any 8-byte step
+/// past the block's used length. The parent check is what keeps random bytes
+/// out. DOS 8.3 names are skipped (the long name is in its own entry).
+fn slack_names(block: &[u8], dir_seg: u64) -> Vec<SlackName> {
+    let mut out = Vec::new();
+    if block.len() < 0x28 || &block[0..4] != b"INDX" {
+        return out;
+    }
+    let u32_at = |o: usize| u32::from_le_bytes(block[o..o + 4].try_into().unwrap()) as usize;
+    let used_end = 0x18 + u32_at(0x1C);
+    let alloc_end = (0x18 + u32_at(0x20)).min(block.len());
+    let mut p = used_end.div_ceil(8) * 8;
+    while p + 16 + 66 <= alloc_end {
+        let k = p + 16;
+        let parent = u64::from_le_bytes(block[k..k + 8].try_into().unwrap()) & 0xFFFF_FFFF_FFFF;
+        let name_len = block[k + 64] as usize;
+        let ns = block[k + 65];
+        if parent == dir_seg
+            && name_len > 0
+            && ns <= 3
+            && ns != FILE_NAME_DOS
+            && k + 66 + name_len * 2 <= alloc_end
+        {
+            let units: Vec<u16> = block[k + 66..k + 66 + name_len * 2]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
+                .collect();
+            let printable = units
+                .iter()
+                .all(|&u| u >= 0x20 && !(0xFFFE..=0xFFFF).contains(&u));
+            let modified = filetime_to_unix(u64::from_le_bytes(
+                block[k + 16..k + 24].try_into().unwrap(),
+            ));
+            if printable && modified > 0 {
+                let file_ref = u64::from_le_bytes(block[p..p + 8].try_into().unwrap());
+                out.push(SlackName {
+                    file_seg: file_ref & 0xFFFF_FFFF_FFFF,
+                    name: String::from_utf16_lossy(&units),
+                    size: u64::from_le_bytes(block[k + 48..k + 56].try_into().unwrap()),
+                    modified_unix: modified,
+                });
+            }
+        }
+        p += 8;
+    }
+    out
+}
+
+/// Files known only from folder indexes: when a file is deleted its entry is
+/// cut out of the folder's index, but the bytes often stay in the block's
+/// unused tail. Listed when their MFT record now belongs to another file (or
+/// is gone): the data cannot be recovered, but the name, size and date show
+/// that the file existed. Reads every live folder's index blocks, so it is
+/// an option.
+fn index_remnants(
+    dev: &dyn BlockDevice,
+    info: &NtfsVolumeInfo,
+    records: &HashMap<u64, CompactRecord>,
+    read_mft_seg: &(dyn Fn(u64) -> Option<Vec<u8>> + Sync),
+    workers: usize,
+    cancel: &AtomicBool,
+    progress_cb: &mut dyn FnMut(ScanEvent),
+) -> Vec<RecoveredEntry> {
+    // Index blocks of one folder read at most (a huge folder's index is
+    // still far below this).
+    const MAX_INDEX_BYTES: u64 = 64 << 20;
+    let dirs: Vec<u64> = {
+        let mut d: Vec<u64> = records
+            .iter()
+            .filter(|(_, r)| r.is_dir && r.in_use)
+            .map(|(&s, _)| s)
+            .collect();
+        // The root folder's record is named "." and so isn't in `records`.
+        d.push(FILE_NUMBER_ROOT);
+        d.sort_unstable();
+        d.dedup();
+        d
+    };
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let done = std::sync::atomic::AtomicUsize::new(0);
+    let found: Vec<(u64, SlackName)> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let (dirs, next, done) = (&dirs, &next, &done);
+                s.spawn(move || {
+                    crate::core::background_priority();
+                    let mut out = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= dirs.len() || cancel.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let dir = dirs[i];
+                        done.fetch_add(1, Ordering::Relaxed);
+                        let Some(rec) = read_mft_seg(dir) else {
+                            continue;
+                        };
+                        let Some(runs) = index_allocation_runs(&rec, info.total_clusters) else {
+                            continue;
+                        };
+                        let clusters: u64 = runs.iter().map(|r| r.1).sum();
+                        let len = (clusters * info.cluster_size).min(MAX_INDEX_BYTES) as usize;
+                        let Ok(mut alloc) = read_runs_bytes(dev, &runs, info.cluster_size, 0, len)
+                        else {
+                            continue;
+                        };
+                        // Index blocks are 4 KB on every NTFS version in use.
+                        for block in alloc.as_chunks_mut::<4096>().0 {
+                            if fixup_with_signature(block, info.sector_size as usize, b"INDX") {
+                                out.extend(slack_names(block, dir).into_iter().map(|n| (dir, n)));
+                            }
+                        }
+                    }
+                    out
+                })
+            })
+            .collect();
+        while !handles.iter().all(|h| h.is_finished()) {
+            let d = done.load(Ordering::Relaxed);
+            progress_cb(ScanEvent::Progress {
+                stage: "NTFS Index".to_string(),
+                fraction: d as f32 / dirs.len().max(1) as f32,
+                found_count: d,
+                detail: format!("{}/{}", d, dirs.len()),
+            });
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap_or_default())
+            .collect()
+    });
+
+    let mut seen = HashSet::new();
+    let mut folders = FolderCache::new();
+    let mut out = Vec::new();
+    for (dir, n) in found {
+        // Same file still described by its MFT record (live, or deleted and
+        // already listed by the normal scan): nothing new to show.
+        if records
+            .get(&n.file_seg)
+            .is_some_and(|r| r.name.eq_ignore_ascii_case(&n.name) && r.parent_seg == dir)
+        {
+            continue;
+        }
+        if !seen.insert((dir, n.name.to_lowercase())) {
+            continue;
+        }
+        let rel_path = if dir == FILE_NUMBER_ROOT {
+            n.name.clone()
+        } else {
+            let folder = reconstruct_path_cached(dir, records, &mut folders);
+            if folder.is_empty() || folder.starts_with("$Extend") {
+                continue;
+            }
+            format!("{}/{}", folder, n.name)
+        };
+        let ext = n
+            .name
+            .rsplit_once('.')
+            .map(|(_, e)| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        out.push(RecoveredEntry {
+            id: 3_000_000_000_000 + out.len() as u64,
+            rel_path,
+            category: FileCategory::from_ext(&ext),
+            ext,
+            size: n.size,
+            modified_unix: n.modified_unix,
+            fs_kind: FileSystemKind::Ntfs,
+            health: FileHealth::NameOnly,
+            source: EntrySource::Index(n.file_seg),
+            payload: FilePayload::Empty,
+        });
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1464,6 +1729,144 @@ mod tests {
             // "Modified", not "MFT record changed" (which the delete itself bumps).
             assert_eq!(entries[0].modified_unix, 1_600_000_000);
         }
+    }
+
+    /// One index entry: file reference, then a `$FILE_NAME` key.
+    fn index_entry(file_seg: u64, file_seq: u16, parent: u64, name: &str, size: u64) -> Vec<u8> {
+        let units: Vec<u16> = name.encode_utf16().collect();
+        let key_len = 66 + units.len() * 2;
+        let len = (16 + key_len + 7) & !7;
+        let mut e = vec![0u8; len];
+        let file_ref = file_seg | ((file_seq as u64) << 48);
+        e[0..8].copy_from_slice(&file_ref.to_le_bytes());
+        e[8..10].copy_from_slice(&(len as u16).to_le_bytes());
+        e[10..12].copy_from_slice(&(key_len as u16).to_le_bytes());
+        let k = 16;
+        e[k..k + 8].copy_from_slice(&(parent | (5u64 << 48)).to_le_bytes());
+        let ft = (1_650_000_000u64 + 11_644_473_600) * 10_000_000;
+        e[k + 16..k + 24].copy_from_slice(&ft.to_le_bytes());
+        e[k + 48..k + 56].copy_from_slice(&size.to_le_bytes());
+        e[k + 64] = units.len() as u8;
+        e[k + 65] = 1; // Win32 name
+        for (i, u) in units.iter().enumerate() {
+            e[k + 66 + i * 2..k + 68 + i * 2].copy_from_slice(&u.to_le_bytes());
+        }
+        e
+    }
+
+    /// 4 KB `INDX` block with `live` entries in use and `slack` past the
+    /// used length (where deleted entries linger), with a valid fixup.
+    fn indx_block(live: &[Vec<u8>], slack: &[Vec<u8>]) -> Vec<u8> {
+        let mut b = vec![0u8; 4096];
+        b[0..4].copy_from_slice(b"INDX");
+        let first = 0x40usize; // entries start, relative to the block
+        let mut p = first;
+        for e in live {
+            b[p..p + e.len()].copy_from_slice(e);
+            p += e.len();
+        }
+        p += 16; // end-of-entries marker
+        let used = p;
+        for e in slack {
+            b[p..p + e.len()].copy_from_slice(e);
+            p += e.len();
+        }
+        b[0x18..0x1C].copy_from_slice(&((first - 0x18) as u32).to_le_bytes());
+        b[0x1C..0x20].copy_from_slice(&((used - 0x18) as u32).to_le_bytes());
+        b[0x20..0x24].copy_from_slice(&((4096 - 0x18) as u32).to_le_bytes());
+        // update sequence array at 0x28: value + 8 saved sector ends
+        b[4..6].copy_from_slice(&0x28u16.to_le_bytes());
+        b[6..8].copy_from_slice(&9u16.to_le_bytes());
+        b[0x28..0x2A].copy_from_slice(&7u16.to_le_bytes());
+        for i in 0..8 {
+            let end = (i + 1) * 512 - 2;
+            let saved = [b[end], b[end + 1]];
+            b[0x2A + i * 2..0x2C + i * 2].copy_from_slice(&saved);
+            b[end..end + 2].copy_from_slice(&7u16.to_le_bytes());
+        }
+        b
+    }
+
+    #[test]
+    fn slack_names_keep_only_entries_of_this_folder() {
+        let live = [index_entry(40, 1, 5, "still-here.txt", 10)];
+        let slack = [
+            index_entry(41, 2, 5, "old report.docx", 12_345),
+            index_entry(42, 1, 99, "other folder.txt", 1), // wrong parent: noise
+        ];
+        let mut block = indx_block(&live, &slack);
+        assert!(fixup_with_signature(&mut block, 512, b"INDX"));
+        let found = slack_names(&block, 5);
+        assert_eq!(found.len(), 1, "{:?}", found);
+        assert_eq!(found[0].name, "old report.docx");
+        assert_eq!(found[0].file_seg, 41);
+        assert_eq!(found[0].size, 12_345);
+        assert_eq!(found[0].modified_unix, 1_650_000_000);
+    }
+
+    #[test]
+    fn folder_index_leftovers_are_listed_as_name_only() {
+        // Root folder (record 5) gets an $I30 index allocation at cluster 20.
+        // Its slack names "old report.docx" as record 9, but record 9 is now
+        // "photo.jpg": the report's data is gone, only its name is left.
+        // A leftover that still matches record 9 adds nothing new.
+        let mut img = ntfs_with_bitmap(false);
+        let mut attrs5 = make_fn_attr(".", 5, 5);
+        let mut alloc = make_nonres_data(&[0x11, 1, 20], 4096);
+        alloc[0..4].copy_from_slice(&ATTR_INDEX_ALLOCATION.to_le_bytes());
+        // name "$I30" right after the 64-byte header; mapping pairs moved behind it
+        let name: Vec<u8> = "$I30".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let runs = alloc[64..].to_vec();
+        alloc.truncate(64);
+        alloc[9] = 4;
+        alloc[10..12].copy_from_slice(&64u16.to_le_bytes());
+        alloc.extend_from_slice(&name);
+        alloc[32..34].copy_from_slice(&72u16.to_le_bytes());
+        alloc.extend_from_slice(&runs);
+        while !alloc.len().is_multiple_of(8) {
+            alloc.push(0);
+        }
+        let total = alloc.len() as u32;
+        alloc[4..8].copy_from_slice(&total.to_le_bytes());
+        attrs5.extend_from_slice(&alloc);
+        let mft_base = 2 * 4096;
+        img[mft_base + 5 * 1024..mft_base + 6 * 1024].copy_from_slice(&make_mft_record(
+            5,
+            FLAG_IN_USE | FLAG_IS_DIR,
+            &attrs5,
+        ));
+        let block = indx_block(
+            &[],
+            &[
+                index_entry(9, 1, 5, "old report.docx", 12_345),
+                index_entry(9, 2, 5, "photo.jpg", 17),
+            ],
+        );
+        img[20 * 4096..21 * 4096].copy_from_slice(&block);
+
+        let dev: Arc<dyn BlockDevice> = Arc::new(MemDevice(img));
+        let (entries, warnings) =
+            scan_ntfs_full(&dev, false, true, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        let names: Vec<_> = entries
+            .iter()
+            .map(|e| (e.rel_path.as_str(), e.health))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("photo.jpg", FileHealth::Intact),
+                ("old report.docx", FileHealth::NameOnly)
+            ],
+            "{:?}",
+            warnings
+        );
+        assert_eq!(entries[1].size, 12_345);
+        assert!(matches!(entries[1].payload, FilePayload::Empty));
+        assert_eq!(entries[1].source, EntrySource::Index(9));
+
+        // Off by default.
+        let (plain, _) = scan_ntfs(&dev, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        assert_eq!(plain.len(), 1);
     }
 
     #[test]

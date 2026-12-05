@@ -7,7 +7,7 @@ use egui_extras::{Column, TableBuilder};
 
 use crate::core::device::{
     enumerate_devices, inspect_image_file, is_elevated, is_same_volume, locate_folder,
-    open_device_reader, relaunch_as_admin, BlockDevice,
+    open_device_reader, relaunch_as_admin, volume_read_blocked, BlockDevice,
 };
 use crate::core::imaging::{create_image, ImageSummary};
 use crate::core::lost_partitions::{as_devices, find_lost_partitions, FoundPartition};
@@ -219,6 +219,7 @@ pub struct OpenRecoverApp {
     /// Kinds of files the deep scan looks for (never empty).
     carve_categories: Vec<FileCategory>,
     free_space_only: bool,
+    index_names: bool,
 
     // Scan state
     scanning: bool,
@@ -302,7 +303,15 @@ pub struct OpenRecoverApp {
     utc_offset: i64,
     /// Shadow copy listing running in the background (it starts PowerShell).
     shadow_rx: Option<mpsc::Receiver<Vec<ShadowCopy>>>,
+    /// A volume Windows won't read directly, waiting for the user to allow a
+    /// temporary shadow copy of it.
+    snapshot_offer: Option<DeviceInfo>,
+    snapshot_rx: Option<SnapshotResult>,
 }
+
+/// Result of taking a temporary shadow copy: the source to scan, or the
+/// volume and why it failed.
+type SnapshotResult = mpsc::Receiver<Result<DeviceInfo, (DeviceInfo, std::io::Error)>>;
 
 impl OpenRecoverApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
@@ -362,6 +371,7 @@ impl OpenRecoverApp {
             include_existing: false,
             carve_categories: FileCategory::CARVABLE.to_vec(),
             free_space_only: false,
+            index_names: false,
 
             scanning: false,
             scan_cancel: Arc::new(AtomicBool::new(false)),
@@ -424,6 +434,8 @@ impl OpenRecoverApp {
             busy_task: BusyTask::Scan,
             utc_offset: local_utc_offset_secs(),
             shadow_rx: list_shadows_in_background(&cc.egui_ctx),
+            snapshot_offer: None,
+            snapshot_rx: None,
         }
     }
 
@@ -494,12 +506,118 @@ impl OpenRecoverApp {
             return;
         };
         let device = self.devices[dev_idx].clone();
+        // Windows may refuse raw reads of a (BitLocker) volume; a shadow copy
+        // of it still reads. Ask before making one.
+        if shadow::origin_root(&device).is_none() && volume_read_blocked(&device) {
+            self.snapshot_offer = Some(device);
+            return;
+        }
+        self.start_scan_on(ctx, device);
+    }
+
+    /// Takes the temporary shadow copy the user agreed to, on a worker
+    /// thread (it takes a few seconds), then scans it.
+    fn accept_snapshot_offer(&mut self, ctx: &egui::Context) {
+        let Some(device) = self.snapshot_offer.take() else {
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        self.snapshot_rx = Some(rx);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(shadow::snapshot_for_scan(&device).map_err(|e| (device, e)));
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_snapshot(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.snapshot_rx else {
+            return;
+        };
+        let Ok(result) = rx.try_recv() else {
+            return;
+        };
+        self.snapshot_rx = None;
+        match result {
+            Ok(snap) => self.start_scan_on(ctx, snap),
+            Err((device, e)) => {
+                self.scan_error = Some(self.lang.volume_blocked_failed(
+                    device.mount_point.as_deref().unwrap_or(""),
+                    &e.to_string(),
+                ));
+            }
+        }
+    }
+
+    /// The question shown when a volume can't be read directly.
+    fn render_snapshot_offer(&mut self, ctx: &egui::Context) {
+        let busy = self.snapshot_rx.is_some();
+        let Some(drive) = self
+            .snapshot_offer
+            .as_ref()
+            .map(|d| d.mount_point.clone().unwrap_or_default())
+            .or_else(|| busy.then(String::new))
+        else {
+            return;
+        };
+        let mut accept = false;
+        let mut cancel = false;
+        egui::Window::new(self.lang.volume_blocked_title())
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_max_width(460.0);
+                if busy {
+                    ui.horizontal(|ui| {
+                        busy_spinner(ui, 16.0, ACCENT);
+                        ui.label(self.lang.volume_blocked_working());
+                    });
+                    return;
+                }
+                ui.label(
+                    RichText::new(self.lang.volume_blocked_body(&drive))
+                        .size(12.5)
+                        .color(TEXT_SEC),
+                );
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if primary_cta_button(
+                        ui,
+                        true,
+                        self.lang.volume_blocked_accept(),
+                        ACCENT,
+                        Vec2::new(250.0, 34.0),
+                    )
+                    .clicked()
+                    {
+                        accept = true;
+                    }
+                    if subtle_button(ui, self.lang.volume_blocked_cancel()).clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if accept {
+            self.accept_snapshot_offer(ctx);
+        } else if cancel {
+            if let Some(d) = self.snapshot_offer.take() {
+                self.scan_error = Some(self.lang.volume_blocked_failed(
+                    d.mount_point.as_deref().unwrap_or(""),
+                    self.lang.volume_blocked_declined(),
+                ));
+            }
+        }
+    }
+
+    fn start_scan_on(&mut self, ctx: &egui::Context, device: DeviceInfo) {
         let mode = self.scan_mode;
         let opts = ScanOptions {
             include_existing: self.include_existing,
             carve_categories: (self.carve_categories.len() < FileCategory::CARVABLE.len())
                 .then(|| self.carve_categories.clone()),
             free_space_only: self.free_space_only && self.scan_mode != ScanMode::QuickTree,
+            index_names: self.index_names && self.scan_mode != ScanMode::DeepCarve,
         };
 
         self.show_home = false;
@@ -635,6 +753,70 @@ impl OpenRecoverApp {
         } else {
             self.part_rx = Some(rx);
         }
+    }
+
+    /// Saves the selected disk's partition layout (and any lost partitions a
+    /// search found on it) to a `.txt` + `.bin` pair the user picks.
+    fn save_partition_table(&mut self) {
+        let Some(device) = self
+            .selected_device_idx
+            .and_then(|i| self.devices.get(i))
+            .cloned()
+        else {
+            return;
+        };
+        let tr = self.lang.is_tr();
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Text", &["txt"])
+            .set_file_name(format!("{}_partition_table.txt", file_stem(&device)))
+            .save_file()
+        else {
+            return;
+        };
+        let prefix = format!("lost:{}:", device.id);
+        let lost: Vec<FoundPartition> = self
+            .devices
+            .iter()
+            .filter(|d| d.id.starts_with(&prefix))
+            .map(|d| FoundPartition {
+                offset: d.base_offset,
+                size: d.part_length,
+                fs_kind: d.fs_kind,
+                from_backup: false,
+            })
+            .collect();
+        let result = open_device_reader(&device).and_then(|dev| {
+            crate::core::ptbackup::backup_partition_table(
+                dev.as_ref(),
+                &device.display_name,
+                &lost,
+                &path,
+            )
+        });
+        self.home_notice = Some(match (result, tr) {
+            (Ok(b), true) => format!(
+                "Bölüm tablosu kaydedildi ({}, {} bölüm): {}  +  {}",
+                b.table,
+                b.partitions,
+                b.report.display(),
+                b.sectors
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            ),
+            (Ok(b), false) => format!(
+                "Partition table saved ({}, {} partitions): {}  +  {}",
+                b.table,
+                b.partitions,
+                b.report.display(),
+                b.sectors
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            ),
+            (Err(e), true) => format!("Bölüm tablosu kaydedilemedi: {}", e),
+            (Err(e), false) => format!("Could not save the partition table: {}", e),
+        });
     }
 
     /// Copies the selected source into a new `.img` the user picks, then adds
@@ -1006,6 +1188,7 @@ impl OpenRecoverApp {
         let opts = RecoverOptions {
             separate_trimmed: self.separate_trimmed,
             verify: self.verify_recovered,
+            image_decoder: Some(decode_image_fully),
         };
         let (tx, rx) = mpsc::channel();
         self.recover_rx = Some(rx);
@@ -1071,7 +1254,7 @@ impl OpenRecoverApp {
             if self.hide_trimmed
                 && matches!(
                     e.health,
-                    FileHealth::LikelyTrimmedZero | FileHealth::Overwritten
+                    FileHealth::LikelyTrimmedZero | FileHealth::Overwritten | FileHealth::NameOnly
                 )
             {
                 continue;
@@ -1099,6 +1282,7 @@ impl OpenRecoverApp {
                 FileHealth::ZeroByte => 2,
                 FileHealth::LikelyTrimmedZero => 3,
                 FileHealth::Overwritten => 4,
+                FileHealth::NameOnly => 5,
             };
             if key == SortKey::Name {
                 // Lower-case each name once instead of twice per comparison.
@@ -1282,6 +1466,11 @@ impl OpenRecoverApp {
 }
 
 impl eframe::App for OpenRecoverApp {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Temporary shadow copies taken for BitLocker volumes are ours to remove.
+        shadow::delete_temp_snapshots();
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = &ui.ctx().clone();
         if self.pending_auto_scan {
@@ -1294,6 +1483,8 @@ impl eframe::App for OpenRecoverApp {
         self.poll_imaging();
         self.poll_preview(ctx);
         self.poll_shadows();
+        self.poll_snapshot(ctx);
+        self.render_snapshot_offer(ctx);
         if self.scanning || self.recovering {
             // Single, capped heartbeat that drives progress polling and all busy animations.
             ctx.request_repaint_after(BUSY_FRAME);
@@ -1735,6 +1926,15 @@ impl OpenRecoverApp {
                                                     .color(TEXT_SEC),
                                             )
                                             .on_hover_text(self.lang.opt_include_existing_hint());
+                                            if self.scan_mode != ScanMode::DeepCarve {
+                                                ui.checkbox(
+                                                    &mut self.index_names,
+                                                    RichText::new(self.lang.opt_index_names())
+                                                        .size(12.0)
+                                                        .color(TEXT_SEC),
+                                                )
+                                                .on_hover_text(self.lang.opt_index_names_hint());
+                                            }
                                             if self.scan_mode != ScanMode::QuickTree {
                                                 ui.add_space(6.0);
                                                 ui.label(
@@ -1792,38 +1992,63 @@ impl OpenRecoverApp {
                                                 {
                                                     self.start_scan(ctx);
                                                 }
-                                                ui.add_space(6.0);
-                                                if subtle_button(ui, self.lang.btn_scan_folder())
-                                                    .on_hover_text(self.lang.scan_folder_hint())
-                                                    .clicked()
-                                                {
-                                                    self.scan_folder_dialog(ctx);
-                                                }
-                                                let search = ui.add_enabled_ui(can_start, |ui| {
-                                                    subtle_button(
-                                                        ui,
-                                                        self.lang.btn_find_partitions(),
-                                                    )
-                                                });
-                                                if search
-                                                    .inner
-                                                    .on_hover_text(self.lang.find_partitions_hint())
-                                                    .clicked()
-                                                {
-                                                    self.start_partition_search(ctx);
-                                                }
-                                                let image = ui.add_enabled_ui(can_start, |ui| {
-                                                    subtle_button(ui, self.lang.btn_create_image())
-                                                });
-                                                if image
-                                                    .inner
-                                                    .on_hover_text(self.lang.create_image_hint())
-                                                    .clicked()
-                                                {
-                                                    self.start_imaging(ctx);
-                                                }
                                             },
                                         );
+                                    });
+                                    // Secondary tools on their own row: four buttons next to
+                                    // the start button ran over the mode description.
+                                    ui.add_space(10.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        let can_start =
+                                            self.selected_device_idx.is_some() && !self.recovering;
+                                        if subtle_button(ui, self.lang.btn_scan_folder())
+                                            .on_hover_text(self.lang.scan_folder_hint())
+                                            .clicked()
+                                        {
+                                            self.scan_folder_dialog(ctx);
+                                        }
+                                        let search = ui.add_enabled_ui(can_start, |ui| {
+                                            subtle_button(ui, self.lang.btn_find_partitions())
+                                        });
+                                        if search
+                                            .inner
+                                            .on_hover_text(self.lang.find_partitions_hint())
+                                            .clicked()
+                                        {
+                                            self.start_partition_search(ctx);
+                                        }
+                                        let whole_disk = self
+                                            .selected_device_idx
+                                            .and_then(|i| self.devices.get(i))
+                                            .is_some_and(is_whole_disk);
+                                        let table =
+                                            ui.add_enabled_ui(can_start && whole_disk, |ui| {
+                                                subtle_button(
+                                                    ui,
+                                                    self.lang.btn_save_partition_table(),
+                                                )
+                                            });
+                                        if table
+                                            .inner
+                                            .on_hover_text(self.lang.save_partition_table_hint())
+                                            .on_disabled_hover_text(
+                                                self.lang.save_partition_table_hint(),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.save_partition_table();
+                                        }
+                                        let image = ui.add_enabled_ui(can_start, |ui| {
+                                            subtle_button(ui, self.lang.btn_create_image())
+                                        });
+                                        if image
+                                            .inner
+                                            .on_hover_text(self.lang.create_image_hint())
+                                            .clicked()
+                                        {
+                                            self.start_imaging(ctx);
+                                        }
                                     });
                                 });
 
@@ -3179,6 +3404,18 @@ impl OpenRecoverApp {
     }
 }
 
+/// Full photo decode for "Verify" (the CLI only checks photo structure, so
+/// it doesn't carry the decoders).
+fn decode_image_fully(path: &std::path::Path) -> Result<(), String> {
+    image::ImageReader::open(path)
+        .map_err(|e| e.to_string())?
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?
+        .decode()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 /// Lists shadow copies on a worker thread (PowerShell takes a second or two).
 /// Needs administrator rights; without them there is nothing to list.
 fn list_shadows_in_background(ctx: &egui::Context) -> Option<mpsc::Receiver<Vec<ShadowCopy>>> {
@@ -3192,6 +3429,15 @@ fn list_shadows_in_background(ctx: &egui::Context) -> Option<mpsc::Receiver<Vec<
         ctx.request_repaint();
     });
     Some(rx)
+}
+
+/// A whole disk (not a volume or partition): the only source whose partition
+/// table means anything.
+fn is_whole_disk(dev: &DeviceInfo) -> bool {
+    dev.is_physical_partition
+        && dev.base_offset == 0
+        && !dev.id.starts_with("lost:")
+        && shadow::origin_root(dev).is_none()
 }
 
 fn short_device_title(dev: &DeviceInfo) -> String {
@@ -3585,6 +3831,7 @@ fn health_color(h: FileHealth) -> Color32 {
         FileHealth::LikelyTrimmedZero => RED,
         FileHealth::PartialOrCorrupted => AMBER,
         FileHealth::Overwritten => RED,
+        FileHealth::NameOnly => TEXT_MUTED,
     }
 }
 

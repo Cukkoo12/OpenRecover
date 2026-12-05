@@ -38,8 +38,8 @@ Geliştirirken yapay zekâ desteği (Claude) kullandım ve bunu saklamıyorum. K
 </a>
 
 - **Microsoft Store:** Tek tıkla kurulum ve otomatik güncellemeler için **[Microsoft Store sayfasından](https://apps.microsoft.com/detail/9p7107gzt7rv)** yükleyebilirsiniz.
-- **Taşınabilir Sürüm (Kurulum Gerektirmez):** **[GitHub Releases (v0.1.6)](https://github.com/Cukkoo12/OpenRecover/releases/latest)** sayfasından tek başına çalışan **[openrecover.exe](https://github.com/Cukkoo12/OpenRecover/releases/latest/download/openrecover.exe)** (`~6 MB`) dosyasını veya `OpenRecover-v0.1.6-windows-x64.zip` paketini indirebilirsiniz.
-- **Linux (ilk sürüm, deneysel):** Aynı sayfada `OpenRecover-v0.1.6-x86_64.AppImage` ve `OpenRecover-v0.1.6-linux-x86_64.tar.gz` var. AppImage'ı çalıştırılabilir yapıp açın (`chmod +x`); diskleri okumak için uygulamadaki **"Yönetici Olarak Aç"** düğmesi `pkexec` ile şifre ister. Sorun görürseniz lütfen bir issue açın.
+- **Taşınabilir Sürüm (Kurulum Gerektirmez):** **[GitHub Releases (v0.1.7)](https://github.com/Cukkoo12/OpenRecover/releases/latest)** sayfasından tek başına çalışan **[openrecover.exe](https://github.com/Cukkoo12/OpenRecover/releases/latest/download/openrecover.exe)** (`~6 MB`) dosyasını veya `OpenRecover-v0.1.7-windows-x64.zip` paketini indirebilirsiniz.
+- **Linux (ilk sürüm, deneysel):** Aynı sayfada `OpenRecover-v0.1.7-x86_64.AppImage` ve `OpenRecover-v0.1.7-linux-x86_64.tar.gz` var. AppImage'ı çalıştırılabilir yapıp açın (`chmod +x`); diskleri okumak için uygulamadaki **"Yönetici Olarak Aç"** düğmesi `pkexec` ile şifre ister. Sorun görürseniz lütfen bir issue açın.
 
 ### Özellikler
 
@@ -48,17 +48,20 @@ Geliştirirken yapay zekâ desteği (Claude) kullandım ve bunu saklamıyorum. K
   - **NTFS:** Tamponlu hızlı `$MFT` tarayıcı, USA fixup, `$ATTRIBUTE_LIST`, yerleşik (resident) dosyalar, işaretli datarun ve sparse/LZNT1 sıkıştırılmış akışlar, silinen klasörlerde `SequenceNumber + 1` ile ağaç kurma.
   - **exFAT:** `0x05 / 0x40 / 0x41` silinmiş dizin kayıtları, UTF-16LE dosya adları ve alt klasör taraması.
   - **FAT32:** `0xE5` silinmiş kayıtlar ve UCS-2 uzun dosya adı (`LFN`) geri yükleme.
-  - **Derin Tarama (Raw Carving, çok çekirdekli):** Fotoğraf `JPG`, `PNG`, `GIF`, `BMP`, `WEBP`, `HEIC/AVIF`, `PSD`, `ICO`, kamera RAW `CR2/CR3/NEF/ARW/DNG`; video/ses `MP4`, `MOV`, `MKV/WebM`, `AVI`, `WMV/WMA`, `FLV`, `WAV`, `MP3`, `FLAC`, `OGG/Opus`, `M4A`, `MIDI`, `3GP`; belge `PDF`, `DOCX/XLSX/PPTX`, `DOC/XLS/PPT`, `ODT/ODS/ODP`, `EPUB`, `RTF`; arşiv `ZIP`, `RAR`, `7z`, `APK`; ayrıca `SQLite`. Her dosyanın boyutu kendi yapısından hesaplanır, dosyalar eksik ya da fazlalıklı çıkmaz. Hangi türlerin aranacağı seçilebilir (ör. yalnızca fotoğraflar). 4 GB'tan büyük videolar ve arşivler de bulunur; bölünmüş RAR parçaları `.part1.rar`, `.part2.rar` diye adlandırılır.
+  - **Derin Tarama (Raw Carving, çok çekirdekli):** Fotoğraf `JPG`, `PNG`, `GIF`, `BMP`, `WEBP`, `HEIC/AVIF`, `PSD`, `ICO`, kamera RAW `CR2/CR3/NEF/ARW/DNG`; video/ses `MP4`, `MOV`, `MKV/WebM`, `AVI`, `WMV/WMA`, `FLV`, `WAV`, `MP3`, `FLAC`, `OGG/Opus`, `M4A`, `MIDI`, `3GP`; belge `PDF`, `DOCX/XLSX/PPTX`, `DOC/XLS/PPT`, `ODT/ODS/ODP`, `EPUB`, `RTF`; arşiv `ZIP`, `RAR`, `7z`, `APK`; ayrıca `SQLite`. Her dosyanın boyutu kendi yapısından hesaplanır, dosyalar eksik ya da fazlalıklı çıkmaz. Hangi türlerin aranacağı seçilebilir (ör. yalnızca fotoğraflar). 4 GB'tan büyük videolar ve arşivler de bulunur; bölünmüş RAR setlerinin tüm parçaları aynı temel adı alır (`carved_000001.part1.rar`, `carved_000001.part2.rar`, ...), böylece WinRAR / 7-Zip seti yeniden adlandırmadan açar.
 - **Dürüst Dosya Durumu:** NTFS `$Bitmap`, FAT tablosu ve exFAT ayırma haritası okunur; silindikten sonra alanı başka dosyaya verilmiş dosyalar **"Üzerine Yazılmış"** olarak işaretlenir. TRIM ile sıfırlanmış dosyalar `_TRIM_Zeroed` altına ayrılır.
 - **Bozuk Sektör Desteği:** Okunamayan sektörler atlanıp sıfırla doldurulur; tarama durmaz, etkilenen dosyalar raporda "eksik" olarak görünür.
 - **Kayıp Bölüm Arama:** Bölüm tablosu silinmiş veya bozulmuş disklerde NTFS, FAT32 ve exFAT bölümlerini önyükleme sektörlerinden (NTFS'te bölüm sonundaki yedekten de) bulur.
 - **Kayıp / RAW Bölümdeki Dosyalar:** Bulunan kayıp bölümlerde silinmemiş dosyalar da listelenir. Önyükleme sektörü bozuksa yedeği (NTFS: son sektör, FAT32: 6. sektör, exFAT: 12. sektör), `$MFT` bozuksa `$MFTMirr` kullanılır.
+- **Bölüm Tablosu Yedeği:** Tüm bir fiziksel disk seçiliyken **"Bölüm Tablosunu Kaydet"** (CLI: `backup-table <kaynak> <çıktı.txt> [--search]`) bir `.txt` rapor yazar: tablo türü (MBR/GPT), bölümler, aramayla bulunan kayıp bölümler ve kaydedilen her parçanın diskte nereden alındığı. Yanına diskin ilk ve son 1 MB'ının ve tüm EBR sektörlerinin ham kopyasını içeren bir `.bin` yazar. Diske hiçbir şey yazmaz; rapor bir parçanın elle nasıl geri konabileceğini anlatır. TestDisk'in "yazma" özelliğinin güvenli yarısıdır.
 - **Disk İmajı Alma:** Arızalı diskin önce birebir kopyasını (`.img`) alıp kopyayı taramanızı sağlar; okunamayan sektörler ayrı bir listeye kaydedilir.
 - **Geri Dönüşüm Kutusu:** Boşaltılmış Geri Dönüşüm Kutusundaki `$R…` dosyalarına orijinal adları ve klasörleri geri verilir.
 - **Gölge Kopyalar (Önceki Sürümler):** Windows'un C: için aldığı tarihli anlık görüntüler ana ekranda listelenir. Birini taradığınızda o tarihten sonra silinen ya da değişen dosyalar gösterilir; SSD'de TRIM ile silinmiş dosyalar bile burada sağlam durabilir. (Yönetici yetkisi gerekir.)
+- **BitLocker'lı Sürücüler:** Bazı Windows sürümleri BitLocker ile şifreli birimlerin ham okunmasını reddeder. OpenRecover bunu algılar ve sürücünün geçici bir gölge kopyası (anlık görüntüsü) üzerinden taramayı önerir; kopya onayınızla alınır ve program kapanınca silinir. CLI: `--snapshot`. (Yönetici yetkisi gerekir.)
 - **Kurtarma Raporu ve Doğrulama:** Her kurtarmada hedef klasöre dosya dosya durum, boyut ve hata nedenini içeren bir CSV rapor yazılır. "Doğrula" açıkken her dosya açılıp denenir (fotoğraf çözülüyor mu, ZIP/Office CRC'leri tutuyor mu, PDF ve MP4 yapısı tam mı) ve SHA-256 özeti rapora yazılır. Önceki kurtarmaların üzerine asla yazılmaz.
 - **Küçük Resim Görünümü:** Sonuçlar fotoğraf ızgarası olarak da görüntülenebilir; binlerce `carved_…jpg` arasında aradığınızı bulmak kolaylaşır.
 - **Yalnızca Boş Alanı Tara:** Derin tarama, silinmemiş dosyaların kapladığı alanı atlayabilir (NTFS, FAT32, exFAT): daha hızlıdır ve mevcut dosyaların kopyaları sonuçlara karışmaz.
+- **Yalnızca Adı Kalmış Dosyalar (NTFS):** **"Yalnızca adı kalmış dosyaları da bul (NTFS)"** seçeneği (CLI: `--names`) NTFS klasör indekslerinin (`$I30`) kullanılmayan kısmında kalan kayıtları okur. Bu dosyaların verisi artık başka dosyalara ait olduğundan kurtarılamaz, ama adı, boyutu ve tarihi "bu dosya buradaydı" diye listelenir. Tarama süresini uzattığı için varsayılan olarak kapalıdır. **"Yalnızca Ad"** durumuyla gösterilir; kurtarma bunlar için boş dosya yazmaz.
 - **Hafif ve Arka Plan Dostu:** Milyonlarca dosyalı sürücülerde daha az bellek kullanır; tarama ve kurtarma düşük öncelikle çalışır, böylece arka planda çalışırken oyun ya da video takılmaz.
 - **Tarihler ve Sıralama:** "Değiştirilme" sütunu, tüm sütunlara göre sıralama; kurtarılan dosyalar orijinal tarihlerini korur.
 - **Klasör Tara:** Bir klasör seçin (ör. Masaüstü); klasörün sürücüsü hızlı taranır ve sonuçlar doğrudan o klasör ve alt klasörleriyle açılır. Sonuç ekranındaki klasör ağacında da klasör klasör gezinebilirsiniz.
@@ -66,7 +69,7 @@ Geliştirirken yapay zekâ desteği (Claude) kullandım ve bunu saklamıyorum. K
 - **Kurtarma Öncesi Canlı Önizleme:** Fotoğraflar (`PNG`, `JPG`, `GIF`, `BMP`, `WEBP`), UTF-8 metin/JSON/kod dosyaları ve Hex dökümü uygulama içinden canlı görüntülenir.
 - **Aynı Disk Koruması:** Taranan diskin (harf atanmamış fiziksel diskler dahil) üzerine kurtarma veya imaj yazmayı engeller.
 - **Modern Turuncu-Beyaz Arayüz & Çift Dil (`TR | EN`):** Uygulama içinden anlık Türkçe / İngilizce geçiş.
-- **Otomasyon İçin CLI (`openrecover-cli`):** Tarama, kurtarma, kayıp bölüm arama ve imaj alma için komut satırı aracı (`--verify`, `--free-space`, `--types`, `--include-existing`).
+- **Otomasyon İçin CLI (`openrecover-cli`):** Tarama, kurtarma, kayıp bölüm arama, bölüm tablosu yedeği ve imaj alma için küçük (~1 MB) komut satırı aracı (`--verify`, `--free-space`, `--types`, `--include-existing`, `--names`, `--snapshot`). CLI'daki `--verify` fotoğrafların yapısını kontrol eder (PNG parça CRC'leri, JPEG/GIF işaretleri, BMP/WebP boyutları); arayüzdeki "Doğrula" fotoğrafları ayrıca tamamen çözerek dener.
 
 ### Kaynaktan Derleme
 
@@ -101,6 +104,12 @@ openrecover-cli scan phys:1 --at 1048576 --out D:\Kayip_Bolum
 
 # Arızalı diskin önce imajını al (okunamayan sektörler ayrı listeye yazılır)
 openrecover-cli image phys:1 E:\arizali_disk.img
+
+# Diskin bölüm tablosunu (ve kayıp bölümleri) bir dosyaya yedekle; diske yazmaz
+openrecover-cli backup-table phys:1 D:\disk1_bolumler.txt --search
+
+# BitLocker'lı sürücüyü geçici gölge kopya üzerinden tara (Yönetici gerekir)
+openrecover-cli scan C: --mode quick --snapshot --out D:\Restored
 ```
 
 ---
@@ -130,7 +139,7 @@ I built it with AI assistance (Claude) and I don't hide that. The code is open, 
 
 - **Microsoft Store:** Install with one click and automatic updates from the **[Microsoft Store](https://apps.microsoft.com/detail/9p7107gzt7rv)**.
 - **Portable (No Installer):** Grab the standalone **[openrecover.exe](https://github.com/Cukkoo12/OpenRecover/releases/latest/download/openrecover.exe)** (`~6 MB`) or the full archive from **[GitHub Releases](https://github.com/Cukkoo12/OpenRecover/releases/latest)**.
-- **Linux (first release, experimental):** The same page has `OpenRecover-v0.1.6-x86_64.AppImage` and `OpenRecover-v0.1.6-linux-x86_64.tar.gz`. Make the AppImage executable (`chmod +x`) and run it; reading disks needs root, and the **"Run as Admin"** button asks for your password through `pkexec`. Please open an issue if something doesn't work.
+- **Linux (first release, experimental):** The same page has `OpenRecover-v0.1.7-x86_64.AppImage` and `OpenRecover-v0.1.7-linux-x86_64.tar.gz`. Make the AppImage executable (`chmod +x`) and run it; reading disks needs root, and the **"Run as Admin"** button asks for your password through `pkexec`. Please open an issue if something doesn't work.
 
 ### Features
 
@@ -139,17 +148,20 @@ I built it with AI assistance (Claude) and I don't hide that. The code is open, 
   - **NTFS:** High-speed buffered `$MFT` parser with USA fixup, `$ATTRIBUTE_LIST`, resident inline data, variable-length signed dataruns, sparse & LZNT1 compressed streams, and deleted directory `SequenceNumber + 1` folder-tree reconstruction.
   - **exFAT:** Deleted `0x05 / 0x40 / 0x41` directory entries with UTF-16LE filenames and recursive deleted-subfolder traversal.
   - **FAT32:** Deleted `0xE5` entries with Long File Name (`LFN`) UCS-2 reconstruction and FAT-chain / contiguous recovery.
-  - **Deep Scan (signature carving, multi-core):** photos `JPG`, `PNG`, `GIF`, `BMP`, `WEBP`, `HEIC/AVIF`, `PSD`, `ICO`, camera RAW `CR2/CR3/NEF/ARW/DNG`; video/audio `MP4`, `MOV`, `MKV/WebM`, `AVI`, `WMV/WMA`, `FLV`, `WAV`, `MP3`, `FLAC`, `OGG/Opus`, `M4A`, `MIDI`, `3GP`; documents `PDF`, `DOCX/XLSX/PPTX`, `DOC/XLS/PPT`, `ODT/ODS/ODP`, `EPUB`, `RTF`; archives `ZIP`, `RAR`, `7z`, `APK`; plus `SQLite`. Each file's size is read from its own structure, so files come back neither cut short nor padded. You can limit the scan to some kinds of files (e.g. photos only). Videos and archives over 4 GB are found too, and split RAR volumes are named `.part1.rar`, `.part2.rar`, ...
+  - **Deep Scan (signature carving, multi-core):** photos `JPG`, `PNG`, `GIF`, `BMP`, `WEBP`, `HEIC/AVIF`, `PSD`, `ICO`, camera RAW `CR2/CR3/NEF/ARW/DNG`; video/audio `MP4`, `MOV`, `MKV/WebM`, `AVI`, `WMV/WMA`, `FLV`, `WAV`, `MP3`, `FLAC`, `OGG/Opus`, `M4A`, `MIDI`, `3GP`; documents `PDF`, `DOCX/XLSX/PPTX`, `DOC/XLS/PPT`, `ODT/ODS/ODP`, `EPUB`, `RTF`; archives `ZIP`, `RAR`, `7z`, `APK`; plus `SQLite`. Each file's size is read from its own structure, so files come back neither cut short nor padded. You can limit the scan to some kinds of files (e.g. photos only). Videos and archives over 4 GB are found too, and all volumes of a split RAR set get the same base name (`carved_000001.part1.rar`, `carved_000001.part2.rar`, ...), so WinRAR / 7-Zip open the set without renaming.
 - **Honest File Status:** Reads the NTFS `$Bitmap`, the FAT table and the exFAT allocation bitmap; deleted files whose space was handed to another file are marked **Overwritten**. TRIM-zeroed files are separated into `_TRIM_Zeroed`.
 - **Bad Sector Handling:** Unreadable sectors are skipped and zero-filled; scans keep going and affected files show up as "partial" in the report.
 - **Lost Partition Search:** Finds NTFS, FAT32 and exFAT partitions on disks with a deleted or damaged partition table, from their boot sectors (for NTFS also from the backup at the partition's end).
 - **Files on Lost / RAW Partitions:** Found partitions also list files that were never deleted. A damaged boot sector is read from its backup (NTFS: last sector, FAT32: sector 6, exFAT: sector 12) and a damaged `$MFT` through `$MFTMirr`.
+- **Partition Table Backup:** With a whole physical disk selected, **"Save Partition Table"** (CLI: `backup-table <source> <out.txt> [--search]`) writes a `.txt` report: table type (MBR/GPT), partitions, lost partitions found by a search, and where each saved piece came from on the disk. Next to it goes a `.bin` with raw copies of the disk's first and last 1 MB and every EBR sector. It never writes to the disk; the report explains how a piece could be put back by hand. It's the safe half of TestDisk's "write".
 - **Disk Imaging:** Make an exact copy (`.img`) of a failing disk first and scan the copy; unreadable sectors are listed in a separate file.
 - **Recycle Bin:** Files from an emptied Recycle Bin (`$R…`) get their original names and folders back.
 - **Shadow Copies (Previous Versions):** The dated snapshots Windows takes of C: are listed on the home screen. Scanning one lists the files deleted or changed since it was taken; even files TRIM wiped on an SSD can be intact there. (Needs Administrator.)
+- **BitLocker Drives:** Some Windows builds refuse raw reads of BitLocker-encrypted volumes. OpenRecover detects this and offers to scan through a temporary shadow copy (snapshot) of the drive, taken with your OK and deleted when the program closes. CLI: `--snapshot`. (Needs Administrator.)
 - **Recovery Report & Verification:** Every recovery writes a CSV to the destination with per-file status, size and error reason. With "Verify" on, each file is opened and tested (does the photo decode, do the ZIP/Office CRCs match, is the PDF / MP4 structure whole) and its SHA-256 goes into the report. Earlier recoveries are never overwritten.
 - **Thumbnail View:** Results can be shown as a photo grid, which makes finding the right one among thousands of `carved_…jpg` files much easier.
 - **Free-Space-Only Deep Scan:** The deep scan can skip space used by files that aren't deleted (NTFS, FAT32, exFAT): faster, and no copies of existing files in the results.
+- **Name-Only Files (NTFS):** The **"Also find files only their name is left of (NTFS)"** option (CLI: `--names`) reads leftover entries in the unused part of NTFS folder indexes (`$I30`). These files' data now belongs to other files, so they can't be recovered, but their name, size and date are listed as "this file was here". Off by default because it makes the scan longer. Shown with the status **"Name Only"**; recovery never writes empty files for them.
 - **Light on Your PC:** Uses about half the memory on drives with millions of files, and scans/recoveries run at low priority so a game or video in the foreground doesn't stutter.
 - **Dates & Sorting:** "Modified" column, sort by any column; recovered files keep their original modified time.
 - **Scan a Folder:** Pick a folder (e.g. Desktop); its drive gets a quick scan and the results open filtered to that folder and its subfolders. You can also browse folder by folder in the results' folder tree.
@@ -157,7 +169,7 @@ I built it with AI assistance (Claude) and I don't hide that. The code is open, 
 - **Live Preview Before Recovery:** Renders recovered photos (`PNG`, `JPG`, `GIF`, `BMP`, `WEBP`), UTF-8 text/JSON/code files, and Hex/ASCII headers inside the UI.
 - **Same-Disk Safety Guard:** Blocks recovering or imaging onto the disk being scanned, including physical disks without a drive letter.
 - **Bilingual UI:** Switch live between **TR** and **EN** inside the app.
-- **CLI (`openrecover-cli`):** Scan, recover, find lost partitions and create images from scripts (`--verify`, `--free-space`, `--types`, `--include-existing`).
+- **CLI (`openrecover-cli`):** A small (~1 MB) tool to scan, recover, find lost partitions, back up the partition table and create images from scripts (`--verify`, `--free-space`, `--types`, `--include-existing`, `--names`, `--snapshot`). In the CLI, `--verify` checks photo structure (PNG chunk CRCs, JPEG/GIF markers, BMP/WebP sizes); the GUI's "Verify" also fully decodes photos.
 
 ### Building from Source
 
@@ -188,6 +200,12 @@ openrecover-cli scan phys:1 --at 1048576 --out D:\Lost_Partition
 
 # Image a failing disk first (unreadable sectors are listed separately)
 openrecover-cli image phys:1 E:\failing_disk.img
+
+# Back up a disk's partition table (and lost partitions) to a file; never writes to the disk
+openrecover-cli backup-table phys:1 D:\disk1_partitions.txt --search
+
+# Scan a BitLocker drive through a temporary shadow copy (needs Administrator)
+openrecover-cli scan C: --mode quick --snapshot --out D:\Restored
 ```
 
 ---

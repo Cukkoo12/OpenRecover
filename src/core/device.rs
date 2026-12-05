@@ -326,6 +326,10 @@ pub fn detect_filesystem(dev: &dyn BlockDevice) -> FileSystemKind {
     if boot.len() < 512 {
         return FileSystemKind::Unknown;
     }
+    if is_bitlocker_boot(&boot) {
+        // Its header imitates FAT32, but the contents are encrypted.
+        return FileSystemKind::Unknown;
+    }
     if &boot[3..11] == b"NTFS    " {
         return FileSystemKind::Ntfs;
     }
@@ -411,6 +415,37 @@ pub fn detect_filesystem_from_backup(dev: &dyn BlockDevice) -> FileSystemKind {
         FileSystemKind::Fat32
     } else {
         FileSystemKind::Unknown
+    }
+}
+
+/// Boot sector of a BitLocker-encrypted volume (`-FVE-FS-`). On the disk
+/// it holds ciphertext; only Windows' own volume device shows the files.
+pub fn is_bitlocker_boot(boot: &[u8]) -> bool {
+    boot.len() >= 11 && &boot[3..11] == b"-FVE-FS-"
+}
+
+/// Whether Windows refuses raw reads of this mounted volume ("not
+/// supported"): seen on BitLocker-encrypted volumes of recent Windows builds.
+/// Such a volume can still be read through a shadow copy of it.
+pub fn volume_read_blocked(info: &DeviceInfo) -> bool {
+    #[cfg(windows)]
+    {
+        let p = info.raw_device_path.as_str();
+        let is_volume = p.len() == 6 && p.starts_with(r"\\.\") && p.ends_with(':');
+        if !is_volume || info.bus_kind == BusKind::ImageFile {
+            return false;
+        }
+        match WindowsRawDevice::open(p, info.sector_size) {
+            Ok(dev) => dev
+                .read_at(0, 512)
+                .is_err_and(|e| e.raw_os_error() == Some(50)),
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = info;
+        false
     }
 }
 
@@ -538,7 +573,7 @@ pub fn parse_partitions(dev: &dyn BlockDevice) -> Vec<PartitionEntry> {
     parts
 }
 
-fn is_extended_type(ptype: u8) -> bool {
+pub(crate) fn is_extended_type(ptype: u8) -> bool {
     matches!(ptype, 0x05 | 0x0F | 0x85)
 }
 
@@ -608,10 +643,8 @@ pub fn open_device_reader(info: &DeviceInfo) -> io::Result<Arc<dyn BlockDevice>>
     } else {
         #[cfg(windows)]
         {
-            Arc::new(WindowsRawDevice::open(
-                &info.raw_device_path,
-                info.sector_size,
-            )?)
+            let raw = WindowsRawDevice::open(&info.raw_device_path, info.sector_size)?;
+            win::through_disk_if_blocked(&info.raw_device_path, raw)
         }
         #[cfg(not(windows))]
         {
@@ -817,13 +850,14 @@ mod win {
         GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDriveStringsW, GetVolumeInformationW,
         GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, ReadFile, SetFilePointerEx,
         FILE_ATTRIBUTE_NORMAL, FILE_BEGIN, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        OPEN_EXISTING,
+        IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, OPEN_EXISTING,
     };
     use windows_sys::Win32::System::Ioctl::{
-        PropertyStandardQuery, StorageDeviceProperty, DISK_GEOMETRY, GET_LENGTH_INFORMATION,
-        IOCTL_DISK_GET_DRIVE_GEOMETRY, IOCTL_DISK_GET_LENGTH_INFO, IOCTL_STORAGE_GET_DEVICE_NUMBER,
-        IOCTL_STORAGE_QUERY_PROPERTY, STORAGE_DEVICE_DESCRIPTOR, STORAGE_DEVICE_NUMBER,
-        STORAGE_PROPERTY_QUERY,
+        PropertyStandardQuery, StorageDeviceProperty, DISK_GEOMETRY, DISK_GEOMETRY_EX,
+        GET_LENGTH_INFORMATION, IOCTL_DISK_GET_DRIVE_GEOMETRY, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
+        IOCTL_DISK_GET_LENGTH_INFO, IOCTL_STORAGE_GET_DEVICE_NUMBER, IOCTL_STORAGE_QUERY_PROPERTY,
+        STORAGE_DEVICE_DESCRIPTOR, STORAGE_DEVICE_NUMBER, STORAGE_PROPERTY_QUERY,
+        VOLUME_DISK_EXTENTS,
     };
     use windows_sys::Win32::System::IO::DeviceIoControl;
     use windows_sys::Win32::UI::Shell::{IsUserAnAdmin, ShellExecuteW};
@@ -956,6 +990,105 @@ mod win {
 
         fn sector_size(&self) -> u32 {
             self.sector_size
+        }
+    }
+
+    /// Disk size from its geometry. Unlike `IOCTL_DISK_GET_LENGTH_INFO` this
+    /// works on a handle opened without read access, which is how disks are
+    /// listed (without it every PhysicalDrive was skipped as 0 bytes).
+    fn query_disk_size(handle: HANDLE) -> Option<u64> {
+        let mut buf = [0u8; 256];
+        let mut returned: u32 = 0;
+        let ok = unsafe {
+            DeviceIoControl(
+                handle,
+                IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
+                null(),
+                0,
+                buf.as_mut_ptr().cast(),
+                buf.len() as u32,
+                &mut returned,
+                null_mut(),
+            )
+        };
+        if ok == 0 || (returned as usize) < std::mem::size_of::<DISK_GEOMETRY_EX>() {
+            return None;
+        }
+        // SAFETY: the buffer is larger than DISK_GEOMETRY_EX and was filled by the call.
+        let g: DISK_GEOMETRY_EX = unsafe { std::ptr::read_unaligned(buf.as_ptr().cast()) };
+        (g.DiskSize > 0).then_some(g.DiskSize as u64)
+    }
+
+    /// (disk number, byte offset, length) of a volume that sits on one disk.
+    fn volume_disk_extent(volume_path: &str) -> Option<(u32, u64, u64)> {
+        let h = unsafe {
+            CreateFileW(
+                to_wide(volume_path).as_ptr(),
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                null(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                null_mut(),
+            )
+        };
+        if h == INVALID_HANDLE_VALUE || h.is_null() {
+            return None;
+        }
+        let mut ext: VOLUME_DISK_EXTENTS = unsafe { std::mem::zeroed() };
+        let mut returned: u32 = 0;
+        let ok = unsafe {
+            DeviceIoControl(
+                h,
+                IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+                null(),
+                0,
+                (&mut ext as *mut VOLUME_DISK_EXTENTS).cast(),
+                std::mem::size_of::<VOLUME_DISK_EXTENTS>() as u32,
+                &mut returned,
+                null_mut(),
+            )
+        };
+        unsafe {
+            CloseHandle(h);
+        }
+        // A volume spanning several disks fails here (buffer too small): fine,
+        // it simply gets no fallback.
+        if ok == 0 || ext.NumberOfDiskExtents != 1 {
+            return None;
+        }
+        let e = ext.Extents[0];
+        Some((e.DiskNumber, e.StartingOffset as u64, e.ExtentLength as u64))
+    }
+
+    /// Some security / anti-cheat drivers refuse raw reads of a mounted
+    /// volume (`\\.\C:` answers "not supported") while the physical disk still
+    /// reads fine. Then the volume is read through its disk at the volume's
+    /// offset, but only when a real NTFS / FAT32 / exFAT boot sector is there,
+    /// so an encrypted (BitLocker) volume is never read as ciphertext.
+    pub fn through_disk_if_blocked(path: &str, raw: WindowsRawDevice) -> Arc<dyn BlockDevice> {
+        let is_volume = path.len() == 6 && path.starts_with(r"\\.\") && path.ends_with(':');
+        if !is_volume || raw.read_at(0, 512).is_ok() {
+            return Arc::new(raw);
+        }
+        let Some((disk, offset, len)) = volume_disk_extent(path) else {
+            return Arc::new(raw);
+        };
+        let Ok(phys) = WindowsRawDevice::open(&format!(r"\\.\PhysicalDrive{}", disk), 512) else {
+            return Arc::new(raw);
+        };
+        let slice = SliceBlockDevice::new(Arc::new(phys), offset, len);
+        let boot_ok = slice.read_at(0, 512).is_ok_and(|b| {
+            b.len() >= 90
+                && !is_bitlocker_boot(&b)
+                && (&b[3..11] == b"NTFS    "
+                    || &b[3..11] == b"EXFAT   "
+                    || &b[82..90] == b"FAT32   ")
+        });
+        if boot_ok {
+            Arc::new(slice)
+        } else {
+            Arc::new(raw)
         }
     }
 
@@ -1302,7 +1435,7 @@ mod win {
                 continue;
             }
             let (bus_kind, is_removable, model) = query_bus_type(h);
-            let total = query_length(h).unwrap_or(0);
+            let total = query_length(h).or_else(|| query_disk_size(h)).unwrap_or(0);
             let sector_size = query_sector_size(h).unwrap_or(512);
             unsafe {
                 CloseHandle(h);
@@ -1589,6 +1722,32 @@ mod resilient_tests {
         assert_eq!(dev.unreadable_sectors(), 2);
         // Clean chunks are still served from the cache.
         assert_eq!(dev.read_at(70_000, 16).unwrap(), vec![9u8; 16]);
+    }
+
+    #[test]
+    fn bitlocker_volume_is_not_taken_for_fat32() {
+        // A BitLocker boot sector imitates FAT32 (label at 82) but is encrypted.
+        let mut boot = vec![0u8; 4096];
+        boot[3..11].copy_from_slice(b"-FVE-FS-");
+        boot[11..13].copy_from_slice(&512u16.to_le_bytes());
+        boot[82..90].copy_from_slice(b"FAT32   ");
+        boot[510] = 0x55;
+        boot[511] = 0xAA;
+        assert!(is_bitlocker_boot(&boot));
+        struct One(Vec<u8>);
+        impl BlockDevice for One {
+            fn read_at(&self, o: u64, l: usize) -> io::Result<Vec<u8>> {
+                let o = (o as usize).min(self.0.len());
+                Ok(self.0[o..(o + l).min(self.0.len())].to_vec())
+            }
+            fn total_size(&self) -> u64 {
+                self.0.len() as u64
+            }
+            fn sector_size(&self) -> u32 {
+                512
+            }
+        }
+        assert_eq!(detect_filesystem(&One(boot)), FileSystemKind::Unknown);
     }
 
     #[test]

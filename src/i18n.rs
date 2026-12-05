@@ -187,6 +187,90 @@ impl Lang {
         }
     }
 
+    pub fn volume_blocked_title(self) -> &'static str {
+        if self.is_tr() {
+            "Sürücü doğrudan okunamıyor"
+        } else {
+            "This drive can't be read directly"
+        }
+    }
+
+    pub fn volume_blocked_body(self, drive: &str) -> String {
+        if self.is_tr() {
+            format!(
+                "Windows {} sürücüsünün ham okunmasına izin vermiyor. Bu, BitLocker ile şifrelenmiş sürücülerde olur.\n\nOpenRecover sürücünün geçici bir gölge kopyasını (anlık görüntüsünü) alıp onu tarayabilir. Silinmiş dosyalar dahil her şey onda bulunur. Birkaç saniyede oluşur, neredeyse yer kaplamaz ve program kapanınca silinir.",
+                drive
+            )
+        } else {
+            format!(
+                "Windows won't let {} be read raw. This happens on drives encrypted with BitLocker.\n\nOpenRecover can take a temporary shadow copy (snapshot) of the drive and scan that instead. It has everything, deleted files included. It takes a few seconds, uses almost no space and is deleted when the program closes.",
+                drive
+            )
+        }
+    }
+
+    pub fn volume_blocked_accept(self) -> &'static str {
+        if self.is_tr() {
+            "Geçici gölge kopya ile tara"
+        } else {
+            "Scan through a temporary snapshot"
+        }
+    }
+
+    pub fn volume_blocked_cancel(self) -> &'static str {
+        if self.is_tr() {
+            "Vazgeç"
+        } else {
+            "Cancel"
+        }
+    }
+
+    pub fn volume_blocked_working(self) -> &'static str {
+        if self.is_tr() {
+            "Geçici gölge kopya oluşturuluyor..."
+        } else {
+            "Taking a temporary snapshot..."
+        }
+    }
+
+    pub fn volume_blocked_declined(self) -> &'static str {
+        if self.is_tr() {
+            "gölge kopya istenmedi"
+        } else {
+            "no snapshot was wanted"
+        }
+    }
+
+    pub fn volume_blocked_failed(self, drive: &str, why: &str) -> String {
+        if self.is_tr() {
+            format!(
+                "{} taranamadı: Windows bu sürücünün (büyük ihtimalle BitLocker ile şifreli) ham okunmasına izin vermiyor ve geçici gölge kopya kullanılamadı ({}). Bunun yerine var olan bir gölge kopyayı (Önceki Sürümler) tarayabilirsiniz.",
+                drive, why
+            )
+        } else {
+            format!(
+                "{} couldn't be scanned: Windows won't read this drive raw (it is most likely encrypted with BitLocker) and a temporary snapshot couldn't be used ({}). You can scan an existing shadow copy (Previous Versions) instead.",
+                drive, why
+            )
+        }
+    }
+
+    pub fn opt_index_names(self) -> &'static str {
+        if self.is_tr() {
+            "Yalnızca adı kalmış dosyaları da bul (NTFS)"
+        } else {
+            "Also find files only their name is left of (NTFS)"
+        }
+    }
+
+    pub fn opt_index_names_hint(self) -> &'static str {
+        if self.is_tr() {
+            "Klasör indekslerinde kalan eski kayıtları okur. Bu dosyaların verisi başka dosyalara geçmiştir, kurtarılamazlar; ama adı, boyutu ve tarihi 'bu dosya buradaydı' diye listelenir. Taramayı uzatır."
+        } else {
+            "Reads leftovers in folder indexes. These files' data now belongs to other files, so they can't be recovered, but their name, size and date are listed to show the file was there. Makes the scan longer."
+        }
+    }
+
     pub fn opt_free_space_only(self) -> &'static str {
         if self.is_tr() {
             "Derin taramada yalnızca boş alanı tara"
@@ -248,6 +332,22 @@ impl Lang {
             "Bölüm tablosu silinmiş veya bozulmuş disklerde NTFS, FAT32 ve exFAT bölümlerini bulur. Fiziksel diski veya disk imajını seçin."
         } else {
             "Finds NTFS, FAT32 and exFAT partitions on disks whose partition table was deleted or damaged. Select the physical disk or a disk image."
+        }
+    }
+
+    pub fn btn_save_partition_table(self) -> &'static str {
+        if self.is_tr() {
+            "Bölüm Tablosunu Kaydet"
+        } else {
+            "Save Partition Table"
+        }
+    }
+
+    pub fn save_partition_table_hint(self) -> &'static str {
+        if self.is_tr() {
+            "Diskin bölüm düzenini (MBR / GPT ve mantıksal bölümler) bir dosyaya yedekler; diske hiçbir şey yazılmaz. Kayıp bölüm araması yaptıysanız bulunanlar da rapora eklenir. Tüm fiziksel diski seçin."
+        } else {
+            "Backs up the disk's partition layout (MBR / GPT and logical partitions) to a file; nothing is written to the disk. Partitions found by a lost-partition search are added to the report. Select the whole physical disk."
         }
     }
 
@@ -559,6 +659,7 @@ impl Lang {
                 "Lost Partition Search" => "Searching for Lost Partitions".to_string(),
                 "Imaging" => "Creating Disk Image".to_string(),
                 "Comparing" => "Comparing with the drive today".to_string(),
+                "NTFS Index" => "Reading Folder Indexes".to_string(),
                 _ => stage.to_string(),
             };
         }
@@ -571,6 +672,7 @@ impl Lang {
             "Lost Partition Search" => "Kayıp Bölümler Aranıyor".to_string(),
             "Imaging" => "Disk İmajı Alınıyor".to_string(),
             "Comparing" => "Sürücünün Bugünkü Haliyle Karşılaştırılıyor".to_string(),
+            "NTFS Index" => "Klasör İndeksleri Okunuyor".to_string(),
             _ => stage.to_string(),
         }
     }
@@ -618,6 +720,14 @@ impl Lang {
                     let count = rest.split(' ').next().unwrap_or(rest);
                     format!(
                         "Gölge kopya: {} dosya gizlendi (bugün de aynı olanlar, anlık görüntüden önce zaten silinmiş olanlar, Windows/program dosyaları, önbellek ve log dosyaları). Hepsini görmek için \"Silinmemiş dosyaları da listele\" seçeneğini işaretleyin.",
+                        count
+                    )
+                } else if let Some(rest) =
+                    warning.strip_prefix("Name-only entries from folder indexes: ")
+                {
+                    let count = rest.split(' ').next().unwrap_or(rest);
+                    format!(
+                        "Klasör indekslerinden yalnızca adı kalmış {} dosya bulundu (verileri gitmiş)",
                         count
                     )
                 } else if warning.starts_with("Free space map unavailable") {

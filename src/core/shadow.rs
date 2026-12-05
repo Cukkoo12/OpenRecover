@@ -70,6 +70,109 @@ pub fn list_shadow_copies() -> Vec<ShadowCopy> {
     Vec::new()
 }
 
+// ----------------- temporary snapshots for blocked volumes -----------------
+
+/// Snapshots this process made to read a volume Windows wouldn't read
+/// directly; deleted by [`delete_temp_snapshots`] when the program ends.
+static TEMP_SNAPSHOTS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(windows)]
+fn run_powershell(script: &str) -> std::io::Result<String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let out = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()?;
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Plain words for a `Win32_ShadowCopy.Create` return code.
+#[cfg(windows)]
+fn vss_error(code: &str) -> String {
+    let why = match code.trim() {
+        "1" => "access denied (run as administrator)",
+        "3" | "4" => "this volume doesn't support shadow copies",
+        "6" => "not enough space reserved for shadow copies",
+        "8" => "too many shadow copies already exist",
+        "9" | "7" => "another shadow copy operation is running, try again",
+        "10" | "11" | "12" => "the Volume Shadow Copy service failed or is turned off",
+        _ => "the Volume Shadow Copy service refused",
+    };
+    format!("{} (VSS code {})", why, code.trim())
+}
+
+/// Takes a shadow copy of the volume at `root` (`C:\`) and returns a scan
+/// source for it that otherwise looks like the volume itself: the normal
+/// scan (deleted files, deep scan) runs on it, and recovering onto the
+/// volume stays blocked. The snapshot is remembered and deleted at exit.
+#[cfg(windows)]
+pub fn snapshot_for_scan(volume: &DeviceInfo) -> std::io::Result<DeviceInfo> {
+    let root = volume
+        .mount_point
+        .clone()
+        .ok_or_else(|| std::io::Error::other("not a mounted volume"))?;
+    if !(root.len() == 3 && root.ends_with(":\\")) {
+        return Err(std::io::Error::other("not a drive letter"));
+    }
+    let script = format!(
+        "$r = Invoke-CimMethod -ClassName Win32_ShadowCopy -MethodName Create \
+         -Arguments @{{Volume='{root}'; Context='ClientAccessible'}}; \
+         if ($r.ReturnValue -ne 0) {{ 'ERR|' + $r.ReturnValue }} else {{ \
+         $s = Get-CimInstance Win32_ShadowCopy | Where-Object ID -eq $r.ShadowID; \
+         'OK|' + $r.ShadowID + '|' + $s.DeviceObject }}"
+    );
+    let out = run_powershell(&script)?;
+    let line = out
+        .lines()
+        .find(|l| l.starts_with("OK|") || l.starts_with("ERR|"));
+    match line.map(|l| l.splitn(3, '|').collect::<Vec<_>>()) {
+        Some(p) if p[0] == "OK" && p.len() == 3 && p[2].contains("ShadowCopy") => {
+            let (id, path) = (p[1].trim().to_string(), p[2].trim().to_string());
+            TEMP_SNAPSHOTS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(id);
+            let mut dev = volume.clone();
+            dev.id = format!("snapshot:{}", root);
+            dev.raw_device_path = path;
+            dev.base_offset = 0;
+            dev.part_length = 0;
+            Ok(dev)
+        }
+        Some(p) if p[0] == "ERR" && p.len() > 1 => Err(std::io::Error::other(vss_error(p[1]))),
+        _ => Err(std::io::Error::other(
+            "the Volume Shadow Copy service didn't answer (is it turned off?)",
+        )),
+    }
+}
+
+#[cfg(not(windows))]
+pub fn snapshot_for_scan(_volume: &DeviceInfo) -> std::io::Result<DeviceInfo> {
+    Err(std::io::Error::other("shadow copies exist only on Windows"))
+}
+
+/// Deletes the snapshots [`snapshot_for_scan`] made. Only those: their IDs
+/// were recorded when they were created.
+pub fn delete_temp_snapshots() {
+    let ids = std::mem::take(&mut *TEMP_SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner()));
+    #[cfg(windows)]
+    for id in ids {
+        // Only a GUID ever gets here, but never pass anything else to the shell.
+        let is_guid = id.len() == 38
+            && id.starts_with('{')
+            && id.ends_with('}')
+            && id[1..37].chars().all(|c| c.is_ascii_hexdigit() || c == '-');
+        if is_guid {
+            let _ = run_powershell(&format!(
+                "Get-CimInstance Win32_ShadowCopy | Where-Object ID -eq '{id}' | Remove-CimInstance"
+            ));
+        }
+    }
+    #[cfg(not(windows))]
+    drop(ids);
+}
+
 /// Scan sources for the shadow copies, taking file system and disk details
 /// from the live volume each one belongs to.
 pub fn as_devices(shadows: &[ShadowCopy], volumes: &[DeviceInfo]) -> Vec<DeviceInfo> {

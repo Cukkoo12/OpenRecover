@@ -4,10 +4,14 @@ use std::sync::{mpsc, Arc, Mutex};
 
 use crate::core::device::BlockDevice;
 use crate::core::freespace::AllocMap;
+mod jpeg_frag;
+
 use crate::core::types::{
     EntrySource, FileCategory, FileHealth, FilePayload, FileSystemKind, RecoveredEntry, ScanEvent,
     ScanOptions,
 };
+
+use jpeg_frag::JpegCarve;
 
 const SCAN_BLOCK: usize = 2 * 1024 * 1024; // 2 MB aligned read chunks
 const MAX_CARVE_IMAGE: u64 = 50 * 1024 * 1024;
@@ -1339,8 +1343,26 @@ fn classify_zip(dev: &dyn BlockDevice, start: u64, size: u64) -> (&'static str, 
     }
 }
 
-/// A signature hit found by a worker: offset, extension, folder label, carved size.
-type Hit = (u64, &'static str, &'static str, u64);
+/// Where a fragmented file continues: its first `first_len` bytes are at the hit
+/// offset, the remaining `size - first_len` bytes at `second_off`.
+#[derive(Clone, Copy, Debug)]
+struct Frag {
+    first_len: u64,
+    second_off: u64,
+}
+
+/// A signature hit found by a worker: offset, extension, folder label, carved
+/// size (both fragments when fragmented) and the second fragment, if any.
+type Hit = (u64, &'static str, &'static str, u64, Option<Frag>);
+
+/// Cluster size the carver assumes at `off`: the volume's own when the
+/// allocation map knows it, else 4096.
+fn assumed_cluster(alloc: Option<&AllocMap>, off: u64) -> u64 {
+    alloc
+        .and_then(|m| m.cluster_size_at(off))
+        .filter(|c| (512..=(4 << 20)).contains(c))
+        .unwrap_or(4096)
+}
 
 /// Checks a single sector start for a known file signature and, if found, works out
 /// the carved size. `sec` holds the bytes from `abs_off` onward (at least 64 bytes).
@@ -1350,8 +1372,10 @@ fn detect_at(
     abs_off: u64,
     total: u64,
     allow: &dyn Fn(&str) -> bool,
+    alloc: Option<&AllocMap>,
+    frag: &mut Option<Frag>,
 ) -> Option<(&'static str, &'static str, u64)> {
-    let hit = detect_kind(dev, sec, abs_off, total, allow)?;
+    let hit = detect_kind(dev, sec, abs_off, total, allow, alloc, frag)?;
     // Containers (ZIP, OLE, ...) are only classified after sizing them.
     allow(hit.0).then_some(hit)
 }
@@ -1364,12 +1388,28 @@ fn detect_kind(
     abs_off: u64,
     total: u64,
     allow: &dyn Fn(&str) -> bool,
+    alloc: Option<&AllocMap>,
+    frag: &mut Option<Frag>,
 ) -> Option<(&'static str, &'static str, u64)> {
     if sec.starts_with(b"\xFF\xD8\xFF") {
         if !allow("jpg") {
             return None;
         }
-        carve_jpeg_size(dev, abs_off).map(|s| ("jpg", "JPG", s))
+        match jpeg_frag::carve_jpeg(dev, abs_off, total, assumed_cluster(alloc, abs_off), alloc) {
+            JpegCarve::Whole(size) => Some(("jpg", "JPG", size)),
+            JpegCarve::Fragmented {
+                first_len,
+                second_off,
+                size,
+            } => {
+                *frag = Some(Frag {
+                    first_len,
+                    second_off,
+                });
+                Some(("jpg", "JPG", size))
+            }
+            JpegCarve::Unknown => carve_jpeg_size(dev, abs_off).map(|s| ("jpg", "JPG", s)),
+        }
     } else if sec.starts_with(b"\x89PNG\r\n\x1a\n") {
         if !allow("png") {
             return None;
@@ -1512,8 +1552,11 @@ fn scan_block(
         if !is_sector_zero(&sec[..sec.len().min(step)])
             && !alloc.is_some_and(|m| m.is_used(abs_off))
         {
-            if let Some((ext, folder, size)) = detect_at(dev, sec, abs_off, total, allow) {
-                hits.push((abs_off, ext, folder, size));
+            let mut frag = None;
+            if let Some((ext, folder, size)) =
+                detect_at(dev, sec, abs_off, total, allow, alloc, &mut frag)
+            {
+                hits.push((abs_off, ext, folder, size, frag));
                 hit_count.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -1527,13 +1570,21 @@ fn select_hits(mut hits: Vec<Hit>, step: usize) -> Vec<Hit> {
     hits.sort_unstable_by_key(|h| h.0);
     let step = step as u64;
     let mut next_allowed = 0u64;
+    // Second fragments of kept files: nothing starts inside them.
+    let mut second_parts: Vec<(u64, u64)> = Vec::new();
     let mut kept = Vec::with_capacity(hits.len());
     for h in hits {
-        if h.0 < next_allowed {
+        second_parts.retain(|&(_, end)| end > h.0);
+        if h.0 < next_allowed || second_parts.iter().any(|&(s, e)| (s..e).contains(&h.0)) {
             continue;
         }
-        let advance = h.3.div_ceil(step).max(1) * step;
+        // A fragmented file only occupies its first fragment up to the gap.
+        let first = h.4.map_or(h.3, |f| f.first_len);
+        let advance = first.div_ceil(step).max(1) * step;
         next_allowed = h.0 + advance;
+        if let Some(f) = h.4 {
+            second_parts.push((f.second_off, f.second_off + (h.3 - f.first_len)));
+        }
         kept.push(h);
     }
     kept
@@ -1659,7 +1710,7 @@ pub(crate) fn carved_tail(name: &str) -> &str {
 
 fn hit_to_entry(
     seq: usize,
-    (abs_off, ext, folder, size): Hit,
+    (abs_off, ext, folder, size, frag): Hit,
     part: Option<u32>,
 ) -> RecoveredEntry {
     let name = match part {
@@ -1677,7 +1728,13 @@ fn hit_to_entry(
         category: FileCategory::from_ext(ext),
         source: EntrySource::Carved(abs_off),
         payload: FilePayload::Extents {
-            runs: vec![(Some(abs_off), size)],
+            runs: match frag {
+                Some(f) => vec![
+                    (Some(abs_off), f.first_len),
+                    (Some(f.second_off), size - f.first_len),
+                ],
+                None => vec![(Some(abs_off), size)],
+            },
             unit_bytes: 1,
             file_size: size,
             compressed: false,
@@ -1985,9 +2042,15 @@ mod tests {
         let mut out = Vec::new();
         let mut off = 0usize;
         while off + 64 <= disk.len() {
-            if let Some((ext, _, size)) =
-                detect_at(&dev, &disk[off..], off as u64, total, &|_| true)
-            {
+            if let Some((ext, _, size)) = detect_at(
+                &dev,
+                &disk[off..],
+                off as u64,
+                total,
+                &|_| true,
+                None,
+                &mut None,
+            ) {
                 out.push((off as u64, ext.to_string(), size));
                 off += (size as usize).div_ceil(512).max(1) * 512;
             } else {

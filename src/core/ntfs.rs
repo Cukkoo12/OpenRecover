@@ -1118,7 +1118,7 @@ pub fn scan_ntfs_full(
     let mut entries: Vec<RecoveredEntry> = chunks.into_iter().flat_map(|(_, e)| e).collect();
 
     if index_names && !cancel.load(Ordering::Relaxed) {
-        let names = index_remnants(
+        let (mut names, mut hidden) = index_remnants(
             dev.as_ref(),
             &info,
             &records,
@@ -1127,10 +1127,12 @@ pub fn scan_ntfs_full(
             cancel,
             progress_cb,
         );
-        if !names.is_empty() {
+        hidden += drop_name_only_with_live_twin(&mut names, &entries);
+        if !names.is_empty() || hidden > 0 {
             warnings.push(format!(
-                "Name-only entries from folder indexes: {} (their data is gone)",
-                names.len()
+                "Name-only entries from folder indexes: {} shown, {} hidden (system/cache files) (their data is gone)",
+                names.len(),
+                hidden
             ));
         }
         entries.extend(names);
@@ -1320,10 +1322,14 @@ struct SlackName {
     modified_unix: i64,
 }
 
+/// `$FILE_NAME` attribute flag of a folder's name.
+const FILE_ATTR_DIRECTORY: u32 = 0x1000_0000;
+
 /// Index entries left in the slack of one `INDX` block of folder `dir_seg`:
 /// a `$FILE_NAME` key whose parent is this folder, found at any 8-byte step
 /// past the block's used length. The parent check is what keeps random bytes
-/// out. DOS 8.3 names are skipped (the long name is in its own entry).
+/// out. DOS 8.3 names are skipped (the long name is in its own entry), and so
+/// are folders (their `$FILE_NAME` flags say so): only files are listed.
 fn slack_names(block: &[u8], dir_seg: u64) -> Vec<SlackName> {
     let mut out = Vec::new();
     if block.len() < 0x28 || &block[0..4] != b"INDX" {
@@ -1338,7 +1344,9 @@ fn slack_names(block: &[u8], dir_seg: u64) -> Vec<SlackName> {
         let parent = u64::from_le_bytes(block[k..k + 8].try_into().unwrap()) & 0xFFFF_FFFF_FFFF;
         let name_len = block[k + 64] as usize;
         let ns = block[k + 65];
+        let attrs = u32::from_le_bytes(block[k + 56..k + 60].try_into().unwrap());
         if parent == dir_seg
+            && attrs & FILE_ATTR_DIRECTORY == 0
             && name_len > 0
             && ns <= 3
             && ns != FILE_NAME_DOS
@@ -1357,6 +1365,8 @@ fn slack_names(block: &[u8], dir_seg: u64) -> Vec<SlackName> {
                 block[k + 16..k + 24].try_into().unwrap(),
             ));
             if printable && modified > 0 {
+                // A zeroed file reference (record 0 is `$MFT`, never a user
+                // file) means the link to the record was lost: stays 0.
                 let file_ref = u64::from_le_bytes(block[p..p + 8].try_into().unwrap());
                 out.push(SlackName {
                     file_seg: file_ref & 0xFFFF_FFFF_FFFF,
@@ -1377,6 +1387,10 @@ fn slack_names(block: &[u8], dir_seg: u64) -> Vec<SlackName> {
 /// is gone): the data cannot be recovered, but the name, size and date show
 /// that the file existed. Reads every live folder's index blocks, so it is
 /// an option.
+///
+/// Most leftovers are noise (browser caches, temp files, system folders, files
+/// an app rewrote under the same name): those are not returned, only counted.
+/// Returns the entries and how many were hidden.
 fn index_remnants(
     dev: &dyn BlockDevice,
     info: &NtfsVolumeInfo,
@@ -1385,7 +1399,7 @@ fn index_remnants(
     workers: usize,
     cancel: &AtomicBool,
     progress_cb: &mut dyn FnMut(ScanEvent),
-) -> Vec<RecoveredEntry> {
+) -> (Vec<RecoveredEntry>, usize) {
     // Index blocks of one folder read at most (a huge folder's index is
     // still far below this).
     const MAX_INDEX_BYTES: u64 = 64 << 20;
@@ -1456,9 +1470,26 @@ fn index_remnants(
             .collect()
     });
 
+    // Names a live file now carries in the same folder: the name was only
+    // moved or rewritten, nothing was lost.
+    let live_names = {
+        let wanted: HashSet<u64> = found.iter().map(|(d, _)| *d).collect();
+        let mut by_dir: HashMap<u64, HashSet<String>> = HashMap::new();
+        for r in records.values().filter(|r| r.in_use && !r.dos_name_only) {
+            if wanted.contains(&r.parent_seg) {
+                by_dir
+                    .entry(r.parent_seg)
+                    .or_default()
+                    .insert(r.name.to_lowercase());
+            }
+        }
+        by_dir
+    };
+
     let mut seen = HashSet::new();
     let mut folders = FolderCache::new();
     let mut out = Vec::new();
+    let mut hidden = 0usize;
     for (dir, n) in found {
         // Same file still described by its MFT record (live, or deleted and
         // already listed by the normal scan): nothing new to show.
@@ -1485,7 +1516,7 @@ fn index_remnants(
             .rsplit_once('.')
             .map(|(_, e)| e.to_ascii_lowercase())
             .unwrap_or_default();
-        out.push(RecoveredEntry {
+        let entry = RecoveredEntry {
             id: 3_000_000_000_000 + out.len() as u64,
             rel_path,
             category: FileCategory::from_ext(&ext),
@@ -1496,9 +1527,36 @@ fn index_remnants(
             health: FileHealth::NameOnly,
             source: EntrySource::Index(n.file_seg),
             payload: FilePayload::Empty,
-        });
+        };
+        let rewritten = live_names
+            .get(&dir)
+            .is_some_and(|names| names.contains(&n.name.to_lowercase()));
+        if rewritten || crate::core::shadow::is_name_only_noise(&entry) {
+            hidden += 1;
+            continue;
+        }
+        out.push(entry);
     }
-    out
+    (out, hidden)
+}
+
+/// Drops name-only entries whose path a live file of the same scan has (the
+/// name was just moved or rewritten). Returns how many were dropped.
+fn drop_name_only_with_live_twin(
+    names: &mut Vec<RecoveredEntry>,
+    scanned: &[RecoveredEntry],
+) -> usize {
+    let live: HashSet<String> = scanned
+        .iter()
+        .filter(|e| e.health == FileHealth::Existing)
+        .map(|e| e.rel_path.to_lowercase())
+        .collect();
+    if live.is_empty() {
+        return 0;
+    }
+    let before = names.len();
+    names.retain(|e| !live.contains(&e.rel_path.to_lowercase()));
+    before - names.len()
 }
 
 #[cfg(test)]
@@ -1754,6 +1812,12 @@ mod tests {
         e
     }
 
+    /// Sets the `$FILE_NAME` attribute flags of an index entry built by `index_entry`.
+    fn with_attrs(mut e: Vec<u8>, attrs: u32) -> Vec<u8> {
+        e[16 + 56..16 + 60].copy_from_slice(&attrs.to_le_bytes());
+        e
+    }
+
     /// 4 KB `INDX` block with `live` entries in use and `slack` past the
     /// used length (where deleted entries linger), with a valid fixup.
     fn indx_block(live: &[Vec<u8>], slack: &[Vec<u8>]) -> Vec<u8> {
@@ -1805,6 +1869,83 @@ mod tests {
     }
 
     #[test]
+    fn slack_names_skip_folders() {
+        let slack = [
+            with_attrs(index_entry(50, 1, 5, "Microsoft GameInput", 0), 0x1000_0000),
+            with_attrs(index_entry(51, 1, 5, "kept.txt", 10), 0x20),
+        ];
+        let mut block = indx_block(&[], &slack);
+        assert!(fixup_with_signature(&mut block, 512, b"INDX"));
+        let found = slack_names(&block, 5);
+        assert_eq!(found.len(), 1, "{:?}", found);
+        assert_eq!(found[0].name, "kept.txt");
+    }
+
+    #[test]
+    fn slack_names_keep_a_zeroed_file_reference_as_zero() {
+        let slack = [index_entry(0, 0, 5, "lost.docx", 99)];
+        let mut block = indx_block(&[], &slack);
+        assert!(fixup_with_signature(&mut block, 512, b"INDX"));
+        let found = slack_names(&block, 5);
+        assert_eq!(found.len(), 1, "{:?}", found);
+        assert_eq!(found[0].file_seg, 0);
+    }
+
+    fn name_only(path: &str, size: u64) -> RecoveredEntry {
+        RecoveredEntry {
+            id: 1,
+            rel_path: path.to_string(),
+            ext: String::new(),
+            size,
+            modified_unix: 1,
+            fs_kind: FileSystemKind::Ntfs,
+            health: FileHealth::NameOnly,
+            category: FileCategory::Other,
+            source: EntrySource::Index(0),
+            payload: FilePayload::Empty,
+        }
+    }
+
+    #[test]
+    fn name_only_noise_is_filtered_like_shadow_results() {
+        use crate::core::shadow::is_name_only_noise;
+        for noisy in [
+            "Windows/System32/old.dll",
+            "Program Files/Microsoft GameInput/x.exe",
+            "$Extend/$RmMetadata/x",
+            "Users/me/AppData/Local/Foo/data.bin",
+            "Users/me/AppData/Local/Google/Chrome/User Data/Default/Cache/f_000012",
+            "Users/me/.codex/lock",
+            "Users/me/Temp/a.dat",
+            "Users/me/notes.log",
+        ] {
+            assert!(is_name_only_noise(&name_only(noisy, 100)), "{noisy}");
+        }
+        // A zero size in the index entry is not a reason to hide the name.
+        assert!(!is_name_only_noise(&name_only(
+            "Users/me/Documents/empty.txt",
+            0
+        )));
+        assert!(!is_name_only_noise(&name_only(
+            "Users/me/Documents/report.docx",
+            100
+        )));
+    }
+
+    #[test]
+    fn name_only_with_a_live_twin_is_dropped() {
+        let mut live = name_only("Users/me/Documents/Report.docx", 5);
+        live.health = FileHealth::Existing;
+        let mut names = vec![
+            name_only("users/me/documents/report.docx", 9),
+            name_only("Users/me/Documents/other.docx", 9),
+        ];
+        assert_eq!(drop_name_only_with_live_twin(&mut names, &[live]), 1);
+        assert_eq!(names.len(), 1);
+        assert_eq!(names[0].rel_path, "Users/me/Documents/other.docx");
+    }
+
+    #[test]
     fn folder_index_leftovers_are_listed_as_name_only() {
         // Root folder (record 5) gets an $I30 index allocation at cluster 20.
         // Its slack names "old report.docx" as record 9, but record 9 is now
@@ -1840,6 +1981,14 @@ mod tests {
             &[
                 index_entry(9, 1, 5, "old report.docx", 12_345),
                 index_entry(9, 2, 5, "photo.jpg", 17),
+                // Hidden: a system file, a log, a name a live file carries
+                // again, and a folder.
+                index_entry(60, 1, 5, "pagefile.sys", 1000),
+                index_entry(61, 1, 5, "setup.log", 1000),
+                index_entry(62, 1, 5, "$BITMAP", 1000),
+                with_attrs(index_entry(63, 1, 5, "Some Folder", 0), 0x1000_0000),
+                // Reference zeroed: no MFT record to name.
+                index_entry(0, 0, 5, "lost.docx", 77),
             ],
         );
         img[20 * 4096..21 * 4096].copy_from_slice(&block);
@@ -1855,7 +2004,8 @@ mod tests {
             names,
             [
                 ("photo.jpg", FileHealth::Intact),
-                ("old report.docx", FileHealth::NameOnly)
+                ("old report.docx", FileHealth::NameOnly),
+                ("lost.docx", FileHealth::NameOnly)
             ],
             "{:?}",
             warnings
@@ -1863,6 +2013,15 @@ mod tests {
         assert_eq!(entries[1].size, 12_345);
         assert!(matches!(entries[1].payload, FilePayload::Empty));
         assert_eq!(entries[1].source, EntrySource::Index(9));
+        assert_eq!(entries[2].source, EntrySource::Index(0));
+        assert_eq!(entries[2].source.to_string(), "Index");
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("folder indexes: 2 shown, 3 hidden")),
+            "{:?}",
+            warnings
+        );
 
         // Off by default.
         let (plain, _) = scan_ntfs(&dev, &AtomicBool::new(false), &mut |_| {}).unwrap();

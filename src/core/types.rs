@@ -336,7 +336,7 @@ pub enum EntrySource {
     /// Byte offset of a signature found by the deep scan.
     Carved(u64),
     /// Leftover entry in a folder index; the number is the MFT record it
-    /// pointed to.
+    /// pointed to (0 = the reference was zeroed, the record is unknown).
     Index(u64),
 }
 
@@ -348,6 +348,7 @@ impl fmt::Display for EntrySource {
             Self::ExFat(c) => write!(f, "exFAT clus #{}", c),
             Self::Fat32(c) => write!(f, "FAT32 clus #{}", c),
             Self::Carved(off) => write!(f, "Carved @ 0x{:X}", off),
+            Self::Index(0) => write!(f, "Index"),
             Self::Index(n) => write!(f, "Index -> MFT #{}", n),
         }
     }
@@ -361,6 +362,8 @@ impl EntrySource {
             Self::Mft(n)
         } else if let Some(n) = s.strip_prefix("Index -> MFT #").and_then(num) {
             Self::Index(n)
+        } else if s == "Index" {
+            Self::Index(0)
         } else if let Some(c) = s.strip_prefix("exFAT clus #").and_then(num) {
             Self::ExFat(c as u32)
         } else if let Some(c) = s.strip_prefix("FAT32 clus #").and_then(num) {
@@ -562,6 +565,35 @@ pub fn format_bytes(bytes: u64) -> String {
 impl fmt::Display for FileSystemKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+
+#[cfg(test)]
+mod entry_source_tests {
+    use super::*;
+
+    #[test]
+    fn index_with_an_unknown_record_does_not_claim_mft_0() {
+        assert_eq!(EntrySource::Index(0).to_string(), "Index");
+        assert_eq!(EntrySource::Index(42).to_string(), "Index -> MFT #42");
+    }
+
+    #[test]
+    fn index_sources_parse_new_and_old_forms() {
+        assert_eq!(EntrySource::parse("Index"), EntrySource::Index(0));
+        // Saved by older versions.
+        assert_eq!(EntrySource::parse("Index -> MFT #0"), EntrySource::Index(0));
+        assert_eq!(
+            EntrySource::parse("Index -> MFT #42"),
+            EntrySource::Index(42)
+        );
+        for s in [
+            EntrySource::Index(0),
+            EntrySource::Index(7),
+            EntrySource::Mft(3),
+        ] {
+            assert_eq!(EntrySource::parse(&s.to_string()), s);
+        }
     }
 }
 

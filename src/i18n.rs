@@ -726,10 +726,21 @@ impl Lang {
                     warning.strip_prefix("Name-only entries from folder indexes: ")
                 {
                     let count = rest.split(' ').next().unwrap_or(rest);
-                    format!(
-                        "Klasör indekslerinden yalnızca adı kalmış {} dosya bulundu (verileri gitmiş)",
-                        count
-                    )
+                    // "N shown, M hidden (system/cache files) (...)"; older notes had only N.
+                    match rest
+                        .split_once(" shown, ")
+                        .and_then(|(_, r)| r.split(' ').next())
+                        .filter(|h| h.chars().all(|c| c.is_ascii_digit()))
+                    {
+                        Some(hidden) => format!(
+                            "Klasör indekslerinden yalnızca adı kalmış {} dosya bulundu (verileri gitmiş); {} sistem/önbellek dosyası gizlendi",
+                            count, hidden
+                        ),
+                        None => format!(
+                            "Klasör indekslerinden yalnızca adı kalmış {} dosya bulundu (verileri gitmiş)",
+                            count
+                        ),
+                    }
                 } else if warning.starts_with("Free space map unavailable") {
                     "Boş alan haritası okunamadı (bilinmeyen ya da bozuk dosya sistemi); diskin tamamı tarandı.".to_string()
                 } else if let Some(rest) = warning.strip_prefix("Unreadable sectors skipped: ") {
@@ -752,6 +763,10 @@ impl Lang {
             format!("exFAT küme #{}", rest)
         } else if let Some(rest) = src.strip_prefix("FAT32 clus #") {
             format!("FAT32 küme #{}", rest)
+        } else if src == "Index" {
+            "Klasör indeksi".to_string()
+        } else if let Some(rest) = src.strip_prefix("Index -> MFT #") {
+            format!("İndeks -> MFT #{}", rest)
         } else {
             src.to_string()
         }

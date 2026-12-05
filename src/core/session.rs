@@ -471,6 +471,25 @@ mod tests {
     }
 
     #[test]
+    fn index_sources_survive_a_session_round_trip() {
+        let mut a = entry(1, FilePayload::Empty, FileHealth::NameOnly);
+        a.source = EntrySource::Index(0);
+        let mut b = entry(2, FilePayload::Empty, FileHealth::NameOnly);
+        b.source = EntrySource::Index(77);
+        let path = std::env::temp_dir().join(format!(
+            "openrecover_session_index_{}.orscan",
+            std::process::id()
+        ));
+        save_session(&path, &device(), 1.0, &[], &[a, b]).unwrap();
+        let loaded = load_session(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(loaded.entries[0].source, EntrySource::Index(0));
+        assert_eq!(loaded.entries[1].source, EntrySource::Index(77));
+        // Files saved before "Index" existed wrote the record number even when zero.
+        assert_eq!(EntrySource::parse("Index -> MFT #0"), EntrySource::Index(0));
+    }
+
+    #[test]
     fn foreign_files_are_rejected() {
         let path =
             std::env::temp_dir().join(format!("openrecover_notsession_{}.bin", std::process::id()));

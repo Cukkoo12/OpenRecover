@@ -100,6 +100,11 @@ impl AllocMap {
             .is_some_and(|b| (b >> (c % 8)) & 1 == 1)
     }
 
+    /// Cluster size of the volume area holding `off` (1 for metadata areas).
+    pub fn cluster_size_at(&self, off: u64) -> Option<u64> {
+        self.region_at(off).map(|r| r.cluster_size)
+    }
+
     /// Whether every byte of `off..off + len` is in use (nothing to scan there).
     pub fn all_used(&self, off: u64, len: u64) -> bool {
         let end = off.saturating_add(len);

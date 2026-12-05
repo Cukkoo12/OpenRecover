@@ -212,7 +212,7 @@ pub fn origin_root(device: &DeviceInfo) -> Option<&str> {
 
 /// Windows and program folders change with every update; their old versions
 /// would bury the user's own files.
-fn is_system_path(rel: &str) -> bool {
+pub(crate) fn is_system_path(rel: &str) -> bool {
     let first = rel.split('/').next().unwrap_or("");
     [
         "Windows",
@@ -241,11 +241,13 @@ fn is_system_path(rel: &str) -> bool {
 /// app data under `AppData` / dot-folders (`.gradle`, `.vscode`). On a real
 /// system drive they are about 99% of what changed since a snapshot; people
 /// look there for their documents, photos and projects.
-fn is_churn(e: &RecoveredEntry) -> bool {
-    if e.size == 0 {
-        return true;
-    }
-    let (folder, name) = split_path(&e.rel_path);
+pub(crate) fn is_churn(e: &RecoveredEntry) -> bool {
+    e.size == 0 || is_churn_path(&e.rel_path)
+}
+
+/// Cache / temp / log churn judged by the path alone.
+fn is_churn_path(rel_path: &str) -> bool {
+    let (folder, name) = split_path(rel_path);
     let name = name.to_ascii_lowercase();
     if matches!(
         name.as_str(),
@@ -270,6 +272,14 @@ fn is_churn(e: &RecoveredEntry) -> bool {
                 "temp" | "tmp" | "logs" | "crashpad" | "crashdumps" | "inetcookies"
             )
     })
+}
+
+/// Name-only leftovers (folder index slack) that are not worth listing:
+/// system folders and cache / temp / log churn, by the same rules as the
+/// shadow copy comparison. The size is not used: NTFS often leaves the size
+/// in a folder index entry at 0, so it says nothing about the lost file.
+pub(crate) fn is_name_only_noise(e: &RecoveredEntry) -> bool {
+    is_system_path(&e.rel_path) || is_churn_path(&e.rel_path)
 }
 
 fn split_path(rel: &str) -> (&str, &str) {

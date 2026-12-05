@@ -1,0 +1,36 @@
+name: ext4 real-image tests
+
+on:
+  push:
+    branches: [ ext4-support ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  ext4-real:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-22.04, ubuntu-24.04 ]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libfontconfig1-dev e2fsprogs python3-pil
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build CLI
+        run: cargo build --release --locked --bin openrecover-cli
+      - name: Real ext2/3/4 images
+        env:
+          WORK: ${{ runner.temp }}/ext4_real
+        run: bash tests/ext4_real/run.sh
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ext4-report-${{ matrix.os }}
+          path: ${{ runner.temp }}/ext4_real/report
+          if-no-files-found: warn

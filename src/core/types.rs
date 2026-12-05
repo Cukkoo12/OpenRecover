@@ -6,6 +6,8 @@ pub enum FileSystemKind {
     Ntfs,
     ExFat,
     Fat32,
+    /// ext2, ext3 and ext4 (told apart by feature flags only for display).
+    Ext4,
     RawCarved,
     Unknown,
 }
@@ -16,6 +18,7 @@ impl FileSystemKind {
             Self::Ntfs => "NTFS",
             Self::ExFat => "exFAT",
             Self::Fat32 => "FAT32",
+            Self::Ext4 => "ext2/3/4",
             Self::RawCarved => "RAW",
             Self::Unknown => "Unknown",
         }
@@ -294,7 +297,7 @@ pub struct ScanOptions {
     /// Deep scan skips space the file system says is in use (live files),
     /// like PhotoRec's "Free" mode. Ignored when the allocation can't be read.
     pub free_space_only: bool,
-    /// NTFS: also list names left in folder indexes whose data is gone.
+    /// NTFS / ext4: also list names left in folder indexes whose data is gone.
     pub index_names: bool,
 }
 
@@ -338,6 +341,10 @@ pub enum EntrySource {
     /// Leftover entry in a folder index; the number is the MFT record it
     /// pointed to (0 = the reference was zeroed, the record is unknown).
     Index(u64),
+    /// ext2/3/4 inode number (0 = a deleted name whose inode number was cleared).
+    Ext4Inode(u32),
+    /// ext2/3/4 inode rebuilt from an older copy kept in the journal.
+    Ext4Journal(u32),
 }
 
 impl fmt::Display for EntrySource {
@@ -350,6 +357,9 @@ impl fmt::Display for EntrySource {
             Self::Carved(off) => write!(f, "Carved @ 0x{:X}", off),
             Self::Index(0) => write!(f, "Index"),
             Self::Index(n) => write!(f, "Index -> MFT #{}", n),
+            Self::Ext4Inode(0) => write!(f, "ext4 dir entry"),
+            Self::Ext4Inode(n) => write!(f, "ext4 inode #{}", n),
+            Self::Ext4Journal(n) => write!(f, "ext4 journal inode #{}", n),
         }
     }
 }
@@ -364,6 +374,12 @@ impl EntrySource {
             Self::Index(n)
         } else if s == "Index" {
             Self::Index(0)
+        } else if s == "ext4 dir entry" {
+            Self::Ext4Inode(0)
+        } else if let Some(n) = s.strip_prefix("ext4 inode #").and_then(num) {
+            Self::Ext4Inode(n as u32)
+        } else if let Some(n) = s.strip_prefix("ext4 journal inode #").and_then(num) {
+            Self::Ext4Journal(n as u32)
         } else if let Some(c) = s.strip_prefix("exFAT clus #").and_then(num) {
             Self::ExFat(c as u32)
         } else if let Some(c) = s.strip_prefix("FAT32 clus #").and_then(num) {
@@ -591,6 +607,9 @@ mod entry_source_tests {
             EntrySource::Index(0),
             EntrySource::Index(7),
             EntrySource::Mft(3),
+            EntrySource::Ext4Inode(0),
+            EntrySource::Ext4Inode(12),
+            EntrySource::Ext4Journal(4_000_000_000),
         ] {
             assert_eq!(EntrySource::parse(&s.to_string()), s);
         }

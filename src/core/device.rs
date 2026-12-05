@@ -339,6 +339,10 @@ pub fn detect_filesystem(dev: &dyn BlockDevice) -> FileSystemKind {
     if &boot[82..90] == b"FAT32   " {
         return FileSystemKind::Fat32;
     }
+    // ext2/3/4: the superblock sits 1024 bytes in, whatever the block size.
+    if boot.len() >= 2048 && crate::core::ext4::is_ext_superblock(&boot[1024..2048]) {
+        return FileSystemKind::Ext4;
+    }
     // Backup FAT32 detection by BPB signature
     let bytes_per_sec = u16::from_le_bytes([boot[11], boot[12]]);
     let fat_sz16 = u16::from_le_bytes([boot[22], boot[23]]);

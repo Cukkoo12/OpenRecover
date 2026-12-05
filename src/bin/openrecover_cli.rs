@@ -26,7 +26,7 @@ fn print_usage() {
     println!("        [--include-existing]  also list files that are not deleted (lost / RAW partitions)");
     println!("        [--types photos,docs,media,archives,code,other]  deep scan only these kinds");
     println!("        [--free-space]  deep scan skips space used by existing files");
-    println!("        [--names]  NTFS: also list names left in folder indexes (data gone)");
+    println!("        [--names]  NTFS / ext4: also list names left in folder indexes (data gone)");
     println!("        [--snapshot]  read a drive Windows won't read raw (BitLocker) through a temporary shadow copy");
     println!("        [--verify]  open each recovered file to check it, SHA-256 in the report");
     println!(

@@ -65,6 +65,7 @@ pub fn fs_kind_of(fs_type: &str) -> FileSystemKind {
         "ntfs" | "ntfs3" => FileSystemKind::Ntfs,
         "exfat" => FileSystemKind::ExFat,
         "vfat" | "msdos" => FileSystemKind::Fat32,
+        "ext2" | "ext3" | "ext4" => FileSystemKind::Ext4,
         _ => FileSystemKind::Unknown,
     }
 }
@@ -262,6 +263,9 @@ garbage line
         assert_eq!(m[2].mount_point, "/media/me/My Photos");
         assert_eq!(fs_kind_of(&m[2].fs_type), FileSystemKind::ExFat);
         assert_eq!(fs_kind_of(&m[1].fs_type), FileSystemKind::Fat32);
+        assert_eq!(fs_kind_of(&m[0].fs_type), FileSystemKind::Ext4);
+        assert_eq!(fs_kind_of("ext3"), FileSystemKind::Ext4);
+        assert_eq!(fs_kind_of("ext2"), FileSystemKind::Ext4);
         assert_eq!(fs_kind_of(&m[3].fs_type), FileSystemKind::Unknown);
     }
 

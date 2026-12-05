@@ -125,9 +125,9 @@ impl Lang {
 
     pub fn mode_quick_hint(self) -> &'static str {
         if self.is_tr() {
-            "Silinmiş dosya ve klasörleri dosya sisteminden (NTFS / exFAT / FAT32) saniyeler içinde bulur."
+            "Silinmiş dosya ve klasörleri dosya sisteminden (NTFS / exFAT / FAT32 / ext4) saniyeler içinde bulur."
         } else {
-            "Finds deleted files & folder trees from NTFS, exFAT & FAT32 metadata in seconds."
+            "Finds deleted files & folder trees from NTFS, exFAT, FAT32 & ext4 metadata in seconds."
         }
     }
 
@@ -257,9 +257,9 @@ impl Lang {
 
     pub fn opt_index_names(self) -> &'static str {
         if self.is_tr() {
-            "Yalnızca adı kalmış dosyaları da bul (NTFS)"
+            "Yalnızca adı kalmış dosyaları da bul (NTFS, ext4)"
         } else {
-            "Also find files only their name is left of (NTFS)"
+            "Also find files only their name is left of (NTFS, ext4)"
         }
     }
 
@@ -660,6 +660,9 @@ impl Lang {
                 "Imaging" => "Creating Disk Image".to_string(),
                 "Comparing" => "Comparing with the drive today".to_string(),
                 "NTFS Index" => "Reading Folder Indexes".to_string(),
+                "ext4" => "Scanning ext4 Folders".to_string(),
+                "ext4 Journal" => "Reading ext4 Journal".to_string(),
+                "ext4 Inodes" => "Scanning ext4 Inode Tables".to_string(),
                 _ => stage.to_string(),
             };
         }
@@ -673,6 +676,9 @@ impl Lang {
             "Imaging" => "Disk İmajı Alınıyor".to_string(),
             "Comparing" => "Sürücünün Bugünkü Haliyle Karşılaştırılıyor".to_string(),
             "NTFS Index" => "Klasör İndeksleri Okunuyor".to_string(),
+            "ext4" => "ext4 Klasörleri Taranıyor".to_string(),
+            "ext4 Journal" => "ext4 Günlüğü Okunuyor".to_string(),
+            "ext4 Inodes" => "ext4 İnode Tabloları Taranıyor".to_string(),
             _ => stage.to_string(),
         }
     }
@@ -701,12 +707,17 @@ impl Lang {
             "No deleted FAT32 directory entries found; try Deep Carving." => {
                 "Silinmiş FAT32 dizin kaydı bulunamadı; Derin Tarama modunu deneyebilirsiniz.".to_string()
             }
+            "No deleted ext2/3/4 entries found; try Deep Carving." => {
+                "Silinmiş ext2/3/4 dizin kaydı bulunamadı; Derin Tarama modunu deneyebilirsiniz.".to_string()
+            }
             "Unknown/RAW filesystem: run Deep Carving to recover by file signatures." => {
                 "Bilinmeyen / RAW dosya sistemi: dosya imzalarıyla kurtarmak için Derin Tarama çalıştırın.".to_string()
             }
             _ => {
                 if let Some(rest) = warning.strip_prefix("NTFS scan note: ") {
                     format!("NTFS tarama notu: {}", rest)
+                } else if let Some(rest) = warning.strip_prefix("ext2/3/4 scan note: ") {
+                    format!("ext2/3/4 tarama notu: {}", rest)
                 } else if let Some(rest) = warning.strip_prefix("exFAT scan note: ") {
                     format!("exFAT tarama notu: {}", rest)
                 } else if let Some(rest) = warning.strip_prefix("FAT32 scan note: ") {
@@ -741,6 +752,49 @@ impl Lang {
                             count
                         ),
                     }
+                } else if let Some(rest) =
+                    warning.strip_prefix("Name-only entries from ext4 directories: ")
+                {
+                    // "N shown, M hidden (system/cache files) (...)"
+                    let count = rest.split(' ').next().unwrap_or(rest);
+                    let hidden = rest
+                        .split_once(" shown, ")
+                        .and_then(|(_, r)| r.split(' ').next())
+                        .unwrap_or("0");
+                    format!(
+                        "ext4 klasörlerinden yalnızca adı kalmış {} dosya bulundu (verileri gitmiş); {} sistem/önbellek dosyası gizlendi",
+                        count, hidden
+                    )
+                } else if let Some(rest) = warning.strip_prefix("ext4 journal: ") {
+                    let count = rest.split(' ').next().unwrap_or(rest);
+                    if rest.ends_with("older copies of their inodes") {
+                        format!(
+                            "ext4 günlüğü: {} dosya, inode'larının günlükte kalan eski kopyalarından kurtarıldı",
+                            count
+                        )
+                    } else if rest.starts_with("only the first") {
+                        format!(
+                            "ext4 günlüğü: günlüğün yalnızca ilk {} MiB'ı okundu",
+                            rest.split(' ').nth(3).unwrap_or("?")
+                        )
+                    } else if rest.starts_with("lookup limit") {
+                        "ext4 günlüğü: arama sınırına ulaşıldı; bazı eski kopyalar denetlenmedi".to_string()
+                    } else {
+                        "ext4 günlüğü: harici günlük desteklenmiyor; silinmiş dosyaların eski kopyaları aranmadı".to_string()
+                    }
+                } else if let Some(rest) = warning.strip_prefix("ext4: ") {
+                    let count = rest.split(' ').next().unwrap_or(rest);
+                    if rest.ends_with("encrypted files or folders were skipped") {
+                        format!("ext4: {} şifreli dosya veya klasör atlandı", count)
+                    } else if rest.starts_with("the device is smaller") {
+                        "ext4: aygıt dosya sisteminden küçük; eksik kısım taranmadı".to_string()
+                    } else if rest.starts_with("the file system was not cleanly") {
+                        "ext4: dosya sistemi düzgün kapatılmamış (günlüğü yeniden oynatılmamış); sonuçlar eski olabilir".to_string()
+                    } else if rest.starts_with("the root directory") {
+                        "ext4: kök dizin okunamadı; yalnızca inode tablosundan bulunanlar listelendi".to_string()
+                    } else {
+                        warning.to_string()
+                    }
                 } else if warning.starts_with("Free space map unavailable") {
                     "Boş alan haritası okunamadı (bilinmeyen ya da bozuk dosya sistemi); diskin tamamı tarandı.".to_string()
                 } else if let Some(rest) = warning.strip_prefix("Unreadable sectors skipped: ") {
@@ -763,6 +817,10 @@ impl Lang {
             format!("exFAT küme #{}", rest)
         } else if let Some(rest) = src.strip_prefix("FAT32 clus #") {
             format!("FAT32 küme #{}", rest)
+        } else if let Some(rest) = src.strip_prefix("ext4 journal inode #") {
+            format!("ext4 günlük inode #{}", rest)
+        } else if src == "ext4 dir entry" {
+            "ext4 dizin kaydı".to_string()
         } else if src == "Index" {
             "Klasör indeksi".to_string()
         } else if let Some(rest) = src.strip_prefix("Index -> MFT #") {

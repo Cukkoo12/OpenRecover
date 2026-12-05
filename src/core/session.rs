@@ -113,6 +113,7 @@ fn fs_code(v: FileSystemKind) -> u8 {
         FileSystemKind::Fat32 => 2,
         FileSystemKind::RawCarved => 3,
         FileSystemKind::Unknown => 4,
+        FileSystemKind::Ext4 => 5,
     }
 }
 fn fs_from(c: u8) -> io::Result<FileSystemKind> {
@@ -122,6 +123,7 @@ fn fs_from(c: u8) -> io::Result<FileSystemKind> {
         2 => FileSystemKind::Fat32,
         3 => FileSystemKind::RawCarved,
         4 => FileSystemKind::Unknown,
+        5 => FileSystemKind::Ext4,
         _ => return Err(bad("unknown file system code")),
     })
 }
@@ -427,7 +429,8 @@ mod tests {
                 EntrySource::Carved(0xABC0 + i),
                 EntrySource::Fat32(i as u32),
                 EntrySource::ExFat(i as u32),
-            ][i as usize % 4],
+                EntrySource::Ext4Journal(i as u32),
+            ][i as usize % 5],
             payload,
         }
     }

@@ -1,5 +1,6 @@
 pub mod carver;
 pub mod device;
+pub mod ext4;
 pub mod fat;
 pub mod freespace;
 pub mod imaging;
@@ -129,6 +130,9 @@ fn scan_filesystem(
         }
         FileSystemKind::ExFat => fat::scan_exfat_ex(dev, include_existing, cancel, progress_cb),
         FileSystemKind::Fat32 => fat::scan_fat32_ex(dev, include_existing, cancel, progress_cb),
+        FileSystemKind::Ext4 => {
+            ext4::scan_ext4(dev, include_existing, index_names, cancel, progress_cb)
+        }
         _ => return None,
     })
 }

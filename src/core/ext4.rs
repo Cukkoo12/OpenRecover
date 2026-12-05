@@ -7,11 +7,14 @@
 //!
 //! Deleted files are found three ways:
 //! 1. Names left in the slack of directory blocks: deleting an entry only
-//!    grows the previous entry's `rec_len`, the removed entry's bytes stay.
-//! 2. The inode table: freed inodes keep their mode and `dtime`, and on ext2
-//!    often their block pointers too (ext4 clears extents and size).
-//! 3. The jbd2 journal: it holds older copies of inode-table blocks, from
-//!    before the file was deleted (the `extundelete` technique).
+//!    grows the previous entry's `rec_len`; older kernels left the removed
+//!    entry's bytes, but since Linux 5.10 they are zeroed.
+//! 2. The inode table: freed inodes keep their mode and `dtime`; block
+//!    pointers survive only on old kernels (current ones clear them).
+//! 3. The jbd2 journal: it holds older copies of inode-table and directory
+//!    blocks, from before the file was deleted (the `extundelete`
+//!    technique). This is what works on current kernels; without a journal
+//!    (ext2, `^has_journal`) nothing of a deleted file is left to find.
 //!
 //! Not supported: `bigalloc`, encryption (skipped), external journals,
 //! compression, a damaged primary superblock / descriptor table.

@@ -42,7 +42,8 @@ fails=0
 declare -a ROWS=()
 
 scan_and_check() {   # label image profile_json
-  local label=$1 img=$2 prof=$3 d=$WORK/$label rc=0
+  local label=$1 img=$2 prof=$3
+  local d=$WORK/$label
   rm -rf "$d"; mkdir -p "$d"
   echo "$prof" > "$d/profile.json"
   echo "  -- scanning $label"

@@ -2,7 +2,7 @@ name: ext4 real-image tests
 
 on:
   push:
-    branches: [ ext4-support ]
+    branches: [ main ]
   pull_request:
   workflow_dispatch:
 

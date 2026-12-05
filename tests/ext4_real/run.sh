@@ -33,7 +33,7 @@ declare -a CASES=(
   "ext4_nojournal|mkfs.ext4|-F -O ^has_journal|NOJ|0"
   "ext4_inline|mkfs.ext4|-F -O inline_data|FULL|0"
   "ext4_classic|mkfs.ext4|-F -O ^metadata_csum,^64bit|FULL|0"
-  "ext4_orphan|mkfs.ext4|-F -O orphan_file|SHA|1"
+  "ext4_orphan|mkfs.ext4|-F -O orphan_file|FULL|1"
 )
 # Hard requirements. With a journal, deleted names and content both come back
 # from its older copies. Without one (ext2, ext4 ^has_journal) a kernel since

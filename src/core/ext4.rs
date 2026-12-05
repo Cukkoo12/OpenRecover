@@ -1619,6 +1619,24 @@ impl<'f, 'd> Scan<'f, 'd> {
                 }
             }
         }
+        if dir.flags & FL_INLINE_DATA != 0 {
+            // A small folder lives in its inode: its older copies are the
+            // journal's copies of the inode-table block.
+            let mut older: Vec<Inode> = Vec::new();
+            fs.find_in_journal(job.ino, |i| {
+                if i.is_dir() && i.flags & FL_INLINE_DATA != 0 && i.generation == dir.generation {
+                    older.push(i);
+                }
+                None::<()>
+            });
+            for i in &older {
+                fs.for_each_dir_buf(i, &mut |_, _, buf| {
+                    if fs.dir_chain_ok(buf) {
+                        fs.parse_dir_buf(buf, false, &mut old);
+                    }
+                });
+            }
+        }
         for d in old.live.iter().chain(&old.deleted) {
             if d.ino == 0
                 || now.contains(d.name.as_slice())

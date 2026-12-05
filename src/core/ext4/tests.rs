@@ -1446,3 +1446,65 @@ fn a_journal_copy_that_is_not_a_folder_block_is_ignored() {
     assert!(!has(&entries, "docs/b.txt"));
     assert!(has(&entries, "docs/a.txt"));
 }
+
+#[test]
+fn names_of_an_inline_folder_come_back_from_its_journaled_inode() {
+    let mut img = basic(1024);
+    img.dir(
+        2,
+        0,
+        &[(2, ".", FT_DIR), (2, "..", FT_DIR), (12, "docs", FT_DIR)],
+    );
+    // An inline folder: parent inode number, then entries over the rest of i_block.
+    let inline_dir = |entries: &[(u32, &str)]| -> [u8; 60] {
+        let mut b = [0u8; 60];
+        put_le32(&mut b, 0, 2);
+        let mut p = 4;
+        for (i, &(ino, name)) in entries.iter().enumerate() {
+            let rec = if i + 1 == entries.len() {
+                60 - p
+            } else {
+                (8 + name.len() + 3) & !3
+            };
+            put_le32(&mut b, p, ino);
+            put_le16(&mut b, p + 4, rec as u16);
+            b[p + 6] = name.len() as u8;
+            b[p + 7] = FT_REG;
+            b[p + 8..p + 8 + name.len()].copy_from_slice(name.as_bytes());
+            p += rec;
+        }
+        b
+    };
+    img.write_inode(
+        12,
+        MODE_DIR,
+        60,
+        2,
+        0,
+        FL_INLINE_DATA,
+        &inline_dir(&[(30, "keep.txt"), (31, "photo.jpg")]),
+    );
+    img.file(30, 0, b"keep me");
+    let content = pattern(1500, 6);
+    let b31 = img.file(31, 0, &content);
+    let (t_dir, t_file) = (img.itable_block_of(12), img.itable_block_of(31));
+    let (alive_dir, alive_file) = (img.block(t_dir), img.block(t_file));
+    // rm: the name is wiped from the inode, the file's inode loses its map.
+    img.write_inode(
+        12,
+        MODE_DIR,
+        60,
+        2,
+        0,
+        FL_INLINE_DATA,
+        &inline_dir(&[(30, "keep.txt")]),
+    );
+    img.delete_clear_map(31, b31..b31 + 2);
+    img.add_journal(0, &[(8, vec![(t_dir, alive_dir), (t_file, alive_file)])], 0);
+
+    let (entries, _) = img.scan(false, false);
+    let e = find(&entries, "docs/photo.jpg");
+    assert_eq!(e.health, FileHealth::Intact);
+    assert_eq!(img.content(e), content);
+    assert!(!has(&entries, "docs/keep.txt"));
+}

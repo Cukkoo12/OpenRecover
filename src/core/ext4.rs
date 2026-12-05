@@ -63,6 +63,10 @@ const JOURNAL_SCAN_MAX: u64 = 1 << 30;
 const JOURNAL_READ_BUDGET: u32 = 400_000;
 /// Copies of one inode-table block remembered (newest first).
 const MAX_COPIES_PER_BLOCK: usize = 16;
+/// Copies of one other metadata block (a folder's) remembered and searched.
+const MAX_DIR_COPIES_PER_BLOCK: usize = 12;
+/// Journaled blocks outside the inode tables remembered in total.
+const MAX_OTHER_COPIES: usize = 2_000_000;
 
 fn le16(b: &[u8], o: usize) -> u16 {
     b.get(o..o + 2)
@@ -392,7 +396,7 @@ fn ibody_inline_attr(raw: &[u8]) -> Option<Vec<u8>> {
 
 // ------------------------------------------------------------------ the volume
 
-/// One older copy of an inode-table block, kept in the journal.
+/// One older copy of a metadata block (inode table, folder), kept in the journal.
 #[derive(Debug, Clone, Copy)]
 struct JCopy {
     seq: u32,
@@ -405,7 +409,14 @@ struct Journal {
     runs: Vec<(u64, u64, u64)>,
     /// fs block of an inode table -> its journaled copies, newest first.
     copies: HashMap<u64, Vec<JCopy>>,
+    /// Any other journaled fs block (folder blocks among them) -> its copies,
+    /// newest first. Kernels since 5.10 wipe a removed name from the folder
+    /// block, so older copies are where the names of deleted files live on.
+    other_copies: HashMap<u64, Vec<JCopy>>,
 }
+
+/// Callback of [`Fs::for_each_dir_buf`]: logical block, fs block, bytes.
+type DirBufFn<'f> = dyn FnMut(u64, Option<u64>, &[u8]) + 'f;
 
 struct Fs<'a> {
     dev: &'a dyn BlockDevice,
@@ -888,13 +899,14 @@ impl<'a> Fs<'a> {
         Some(())
     }
 
-    /// Calls `f(logical block, bytes)` for every block of a directory.
-    fn for_each_dir_buf(&self, dir: &Inode, f: &mut dyn FnMut(u64, &[u8])) {
+    /// Calls `f(logical block, fs block, bytes)` for every block of a
+    /// directory (no fs block for inline data).
+    fn for_each_dir_buf(&self, dir: &Inode, f: &mut DirBufFn<'_>) {
         if dir.flags & FL_INLINE_DATA != 0 {
             // `i_block` starts with the parent's inode number; entries follow.
-            f(0, &dir.iblock[4..]);
+            f(0, None, &dir.iblock[4..]);
             if let Some(rest) = ibody_inline_attr(&dir.raw) {
-                f(1, &rest);
+                f(1, None, &rest);
             }
             return;
         }
@@ -908,7 +920,7 @@ impl<'a> Fs<'a> {
                 Some(s) => {
                     for i in 0..len {
                         if let Some(b) = self.read_block(s + i) {
-                            f(l, &b);
+                            f(l, Some(s + i), &b);
                         }
                         l += 1;
                     }
@@ -990,6 +1002,24 @@ impl<'a> Fs<'a> {
             }
             p += rec;
         }
+    }
+
+    /// True when `buf` is a well-formed directory block: entries that chain
+    /// exactly to its end (a hash-tree node and the checksum tail do too).
+    fn dir_chain_ok(&self, buf: &[u8]) -> bool {
+        let mut p = 0usize;
+        while p + 8 <= buf.len() {
+            let rec = self.rec_len(le16(buf, p + 4));
+            if rec < 8
+                || !rec.is_multiple_of(4)
+                || p + rec > buf.len()
+                || 8 + usize::from(buf[p + 6]) > rec
+            {
+                return false;
+            }
+            p += rec;
+        }
+        p == buf.len()
     }
 
     fn deleted_name_ok(&self, name: &[u8], ftype: u8) -> bool {
@@ -1096,6 +1126,17 @@ impl<'a> Fs<'a> {
             }
         }
         None
+    }
+
+    /// Older journaled copies of block `blk` (a folder block), newest first.
+    fn journal_copies_of(&self, blk: u64) -> Vec<Rc<Vec<u8>>> {
+        let Some(list) = self.journal.as_ref().and_then(|j| j.other_copies.get(&blk)) else {
+            return Vec::new();
+        };
+        list.iter()
+            .take(MAX_DIR_COPIES_PER_BLOCK)
+            .filter_map(|&c| self.journal_block(c))
+            .collect()
     }
 
     /// Where a deleted inode's data was, if it can still be found: the inode
@@ -1328,6 +1369,8 @@ fn load_journal(
     let mut chunk: Vec<u8> = Vec::new();
     let mut chunk_start = 0u64;
     let mut copies: HashMap<u64, Vec<JCopy>> = HashMap::new();
+    let mut other_copies: HashMap<u64, Vec<JCopy>> = HashMap::new();
+    let mut other_total = 0usize;
     let mut j = first;
     let mut next_report = 0u64;
     while j < end {
@@ -1361,12 +1404,16 @@ fn load_journal(
                 break;
             }
             for (k, (fs_block, escaped)) in tags.iter().enumerate() {
+                let copy = JCopy {
+                    seq,
+                    jblock: j + 1 + k as u64,
+                    escaped: *escaped,
+                };
                 if fs.is_itable_block(*fs_block) {
-                    copies.entry(*fs_block).or_default().push(JCopy {
-                        seq,
-                        jblock: j + 1 + k as u64,
-                        escaped: *escaped,
-                    });
+                    copies.entry(*fs_block).or_default().push(copy);
+                } else if *fs_block < sb.blocks_count && other_total < MAX_OTHER_COPIES {
+                    other_total += 1;
+                    other_copies.entry(*fs_block).or_default().push(copy);
                 }
             }
             j += 1 + tags.len() as u64;
@@ -1378,7 +1425,15 @@ fn load_journal(
         v.sort_unstable_by(|a, b| b.seq.cmp(&a.seq).then(b.jblock.cmp(&a.jblock)));
         v.truncate(MAX_COPIES_PER_BLOCK);
     }
-    Some(Journal { runs, copies })
+    for v in other_copies.values_mut() {
+        v.sort_unstable_by(|a, b| b.seq.cmp(&a.seq).then(b.jblock.cmp(&a.jblock)));
+        v.truncate(MAX_DIR_COPIES_PER_BLOCK);
+    }
+    Some(Journal {
+        runs,
+        copies,
+        other_copies,
+    })
 }
 
 // ----------------------------------------------------------------------- scan
@@ -1493,8 +1548,12 @@ impl<'f, 'd> Scan<'f, 'd> {
         let fs = self.fs;
         let indexed = dir.flags & FL_INDEX != 0;
         let mut block = DirBlock::default();
-        fs.for_each_dir_buf(dir, &mut |lblk, buf| {
+        let mut placed: Vec<(u64, u64)> = Vec::new();
+        fs.for_each_dir_buf(dir, &mut |lblk, phys, buf| {
             fs.parse_dir_buf(buf, indexed && lblk == 0, &mut block);
+            if let Some(p) = phys {
+                placed.push((lblk, p));
+            }
         });
 
         for d in &block.live {
@@ -1541,6 +1600,28 @@ impl<'f, 'd> Scan<'f, 'd> {
         };
         for d in &block.deleted {
             if live_names.contains(d.name.as_slice())
+                || !self.seen_deleted.insert((job.ino, d.ino, d.name.clone()))
+            {
+                continue;
+            }
+            self.handle_deleted(d, &job.path, stack);
+        }
+
+        // Older copies of this folder's blocks in the journal still hold the
+        // names a modern kernel wiped on delete.
+        let mut now: HashSet<&[u8]> = block.live.iter().map(|d| d.name.as_slice()).collect();
+        now.extend(block.deleted.iter().map(|d| d.name.as_slice()));
+        let mut old = DirBlock::default();
+        for (lblk, phys) in placed {
+            for copy in fs.journal_copies_of(phys) {
+                if fs.dir_chain_ok(&copy) {
+                    fs.parse_dir_buf(&copy, indexed && lblk == 0, &mut old);
+                }
+            }
+        }
+        for d in old.live.iter().chain(&old.deleted) {
+            if d.ino == 0
+                || now.contains(d.name.as_slice())
                 || !self.seen_deleted.insert((job.ino, d.ino, d.name.clone()))
             {
                 continue;

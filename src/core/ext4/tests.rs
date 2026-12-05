@@ -451,6 +451,34 @@ impl Img {
         panic!("entry {name} not found");
     }
 
+    /// Like [`Img::unlink_entry`], but as kernels since 5.10 do it: the
+    /// removed entry's bytes are zeroed, the name goes with them.
+    fn wipe_entry(&mut self, dir_blk: u32, name: &str) {
+        let base = self.blk(dir_blk);
+        let (mut p, mut prev) = (0usize, None::<usize>);
+        while p < self.o.bs {
+            let rec = le16(&self.d, base + p + 4) as usize;
+            let nl = self.d[base + p + 6] as usize;
+            if &self.d[base + p + 8..base + p + 8 + nl] == name.as_bytes() {
+                match prev {
+                    Some(q) => {
+                        let merged = le16(&self.d, base + q + 4) as usize + rec;
+                        put_le16(&mut self.d, base + q + 4, merged as u16);
+                        self.d[base + p..base + p + rec].fill(0);
+                    }
+                    None => {
+                        put_le32(&mut self.d, base + p, 0);
+                        self.d[base + p + 6..base + p + rec].fill(0);
+                    }
+                }
+                return;
+            }
+            prev = Some(p);
+            p += rec;
+        }
+        panic!("entry {name} not found");
+    }
+
     /// Marks a file deleted the way ext2/3 leave it: data and block map intact.
     fn delete_keep_map(&mut self, ino: u32, blocks: std::ops::Range<u32>) {
         let off = self.inode_off(ino);
@@ -1332,4 +1360,89 @@ fn files_of_a_deleted_folder_are_found_through_its_journaled_inode() {
     assert_eq!(img.content(e), content);
     // Its journal-recovered folder counts in the summary.
     assert_eq!(entries.len(), 1);
+}
+
+#[test]
+fn names_wiped_by_the_kernel_come_back_from_journaled_folder_blocks() {
+    // 4096: tags with checksum v3; 1024: plain tags.
+    for (bs, incompat) in [(1024, 0u32), (4096, 0x2 | 0x10)] {
+        let mut img = basic(bs);
+        let docs = img.dir(
+            12,
+            0,
+            &[
+                (12, ".", FT_DIR),
+                (2, "..", FT_DIR),
+                (30, "keep.txt", FT_REG),
+                (31, "photo.jpg", FT_REG),
+                (32, "empty.bin", FT_REG),
+            ],
+        );
+        img.file(30, 0, b"keep me");
+        let content = pattern(2 * bs, 4);
+        let b31 = img.file(31, 0, &content);
+        img.file(32, 0, b"");
+        let table = img.itable_block_of(31);
+        let alive_table = img.block(table);
+        let alive_dir = img.block(docs);
+        img.delete_clear_map(31, b31..b31 + 2);
+        img.delete_keep_map(32, 0..0);
+        img.wipe_entry(docs, "photo.jpg");
+        img.wipe_entry(docs, "empty.bin");
+        img.add_journal(
+            0,
+            &[(7, vec![(table, alive_table), (docs, alive_dir)])],
+            incompat,
+        );
+
+        // The wiped block alone says nothing about the name...
+        let (entries, _) = img.scan(false, true);
+        let e = find(&entries, "docs/photo.jpg");
+        assert_eq!(e.health, FileHealth::Intact);
+        assert_eq!(e.source, EntrySource::Ext4Journal(31));
+        assert_eq!(img.content(e), content);
+        assert_eq!(
+            find(&entries, "docs/empty.bin").health,
+            FileHealth::NameOnly
+        );
+        assert!(!has(&entries, "docs/keep.txt"));
+
+        // ...and without the journal copy the name is gone for good.
+        let mut no_journal = img.d.clone();
+        put_le32(&mut no_journal, 1024 + 0x5C, 0x20);
+        let dev: Arc<dyn BlockDevice> = Arc::new(MemDev(no_journal));
+        let (entries, _) = crate::core::scan_filesystem(
+            &dev,
+            FileSystemKind::Ext4,
+            false,
+            true,
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!has(&entries, "docs/photo.jpg"));
+    }
+}
+
+#[test]
+fn a_journal_copy_that_is_not_a_folder_block_is_ignored() {
+    let mut img = basic(1024);
+    let docs = img.dir(
+        12,
+        0,
+        &[(12, ".", FT_DIR), (2, "..", FT_DIR), (30, "a.txt", FT_REG)],
+    );
+    img.file(30, 0, b"hello");
+    // Looks like an entry for a file, but its rec_len does not chain to the block end.
+    let mut junk = vec![0u8; 1024];
+    put_le32(&mut junk, 0, 31);
+    put_le16(&mut junk, 4, 20);
+    junk[6] = 5;
+    junk[7] = FT_REG;
+    junk[8..13].copy_from_slice(b"b.txt");
+    img.add_journal(0, &[(7, vec![(docs, junk)])], 0);
+    let (entries, _) = img.scan(true, true);
+    assert!(!has(&entries, "docs/b.txt"));
+    assert!(has(&entries, "docs/a.txt"));
 }

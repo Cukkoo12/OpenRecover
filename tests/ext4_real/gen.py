@@ -109,6 +109,8 @@ def delete(mnt, manifest_path):
 
 def read_report(csv_path):
     rows = []
+    if not csv_path or not os.path.exists(csv_path):
+        return rows
     with open(csv_path, encoding="utf-8-sig", newline="") as f:
         for r in csv.DictReader(f):
             r["original_path"] = r["original_path"].replace("\\", "/").lstrip("/")
@@ -230,7 +232,7 @@ def check(manifest_path, profile_path, all_csv, all_dir, del_csv, del_dir, carve
     summary = {
         "many_deleted": len(many), "many_named": named, "many_sha_ok": shaok,
     }
-    many_ok = named >= 0.9 * len(many)
+    many_ok = named >= 0.9 * len(many) or not prof.get("name_hard")
     for r in many:
         r["hard"] = [h for h in r["hard"] if h != "name"]
         r["pass"] = not r["hard"]

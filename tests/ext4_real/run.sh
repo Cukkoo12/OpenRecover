@@ -26,17 +26,21 @@ trap cleanup EXIT
 
 # name | mkfs program | extra mkfs args | hard sha groups (json) | optional(1)
 declare -a CASES=(
-  "ext4_4k|mkfs.ext4|-F|SHA|0"
-  "ext4_1k|mkfs.ext4|-F -b 1024|SHA|0"
-  "ext3|mkfs.ext3|-F|SHA|0"
-  "ext2|mkfs.ext2|-F|SHA|0"
-  "ext4_nojournal|mkfs.ext4|-F -O ^has_journal|SHA_NOJ|0"
-  "ext4_inline|mkfs.ext4|-F -O inline_data|SHA|0"
-  "ext4_classic|mkfs.ext4|-F -O ^metadata_csum,^64bit|SHA|0"
+  "ext4_4k|mkfs.ext4|-F|FULL|0"
+  "ext4_1k|mkfs.ext4|-F -b 1024|FULL|0"
+  "ext3|mkfs.ext3|-F|FULL|0"
+  "ext2|mkfs.ext2|-F|NOJ|0"
+  "ext4_nojournal|mkfs.ext4|-F -O ^has_journal|NOJ|0"
+  "ext4_inline|mkfs.ext4|-F -O inline_data|FULL|0"
+  "ext4_classic|mkfs.ext4|-F -O ^metadata_csum,^64bit|FULL|0"
   "ext4_orphan|mkfs.ext4|-F -O orphan_file|SHA|1"
 )
-SHA='["del","del_photo","del_frag"]'
-SHA_NOJ='[]'
+# Hard requirements. With a journal, deleted names and content both come back
+# from its older copies. Without one (ext2, ext4 ^has_journal) a kernel since
+# 5.10 wipes the name from the folder block and the block map from the inode,
+# so there is nothing to find by name: only reported, not required.
+PROF_FULL='{"name_hard":["del","del_empty","del_photo","del_frag"],"sha_hard":["del","del_photo","del_frag"]}'
+PROF_NOJ='{"name_hard":[],"sha_hard":[]}'
 
 fails=0
 declare -a ROWS=()
@@ -55,16 +59,18 @@ scan_and_check() {   # label image profile_json
   grep -E "^Note:|^Done|^Recovered" "$d/all.log" "$d/del.log" | sed 's/^/    /' || true
   [ -s "$d/scan.orscan" ] || { echo "  .orscan was not written"; return 1; }
   local all_csv del_csv
-  all_csv=$(ls "$d"/all/OpenRecover_Report_*.csv | head -1)
-  del_csv=$(ls "$d"/del/OpenRecover_Report_*.csv | head -1)
-  cp "$all_csv" "$REPORT/${label}_all.csv"; cp "$del_csv" "$REPORT/${label}_deleted.csv"
+  # no report is written when a scan found nothing
+  all_csv=$(ls "$d"/all/OpenRecover_Report_*.csv 2>/dev/null | head -1 || true)
+  del_csv=$(ls "$d"/del/OpenRecover_Report_*.csv 2>/dev/null | head -1 || true)
+  [ -z "$all_csv" ] || cp "$all_csv" "$REPORT/${label}_all.csv"
+  [ -z "$del_csv" ] || cp "$del_csv" "$REPORT/${label}_deleted.csv"
   python3 -I "$HERE/gen.py" check "$d/../$label.manifest.json" "$d/profile.json" "$all_csv" "$d/all" "$del_csv" "$d/del" "$d/carve" "$REPORT/${label}_result.json"
 }
 
 run_case() {  # spec
   IFS='|' read -r name prog args shaname optional <<< "$1"
   if [ -n "${ONLY:-}" ] && [[ " $ONLY " != *" $name "* ]]; then return; fi
-  local sha_list=${!shaname}
+  local profvar=PROF_$shaname
   local img=$WORK/$name.img
   MNT=$WORK/mnt_$name
   echo
@@ -88,8 +94,7 @@ run_case() {  # spec
   sync; sleep 7; sync          # let jbd2 commit (and checkpoint) the creation transactions
   python3 -I "$HERE/gen.py" delete "$MNT" "$WORK/$name.manifest.json"
   sync; sleep 1; sync
-  local prof
-  prof=$(printf '{"name_hard":["del","del_empty","del_photo","del_frag"],"sha_hard":%s}' "$sha_list")
+  local prof=${!profvar}
 
   local dirty=""
   if [ "$name" = ext4_4k ]; then

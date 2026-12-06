@@ -711,7 +711,7 @@ impl<'a> Stream<'a> {
 
 /// Entropy data never starts a cluster with a file signature, so such clusters
 /// belong to another file.
-fn starts_with_known_signature(c: &[u8]) -> bool {
+pub(super) fn starts_with_known_signature(c: &[u8]) -> bool {
     const MAGIC: &[&[u8]] = &[
         b"\xFF\xD8\xFF",
         b"\x89PNG\r\n\x1a\n",

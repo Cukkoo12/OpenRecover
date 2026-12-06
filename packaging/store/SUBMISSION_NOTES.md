@@ -54,46 +54,316 @@ Output: `dist\OpenRecover-0.2.0.0-x64.msix` (**unsigned**, as required — Micro
 - **Desktop Screenshots (1493x972 PNG, satisfies >= 1366x768 minimum):**
   - English listing (`en-US`): `docs/screenshots/home_en.png`, `docs/screenshots/results_en.png`
   - Turkish listing (`tr-TR`): `docs/screenshots/home_tr.png`, `docs/screenshots/results_tr.png`
+  - German listing (`de-DE`): `docs/screenshots/home_de.png`, `docs/screenshots/results_de.png`
+  - Spanish listing (`es-ES`): `docs/screenshots/home_es.png`, `docs/screenshots/results_es.png`
+  - Portuguese (Brazil) listing (`pt-BR`): `docs/screenshots/home_pt.png`, `docs/screenshots/results_pt.png`
+  - French listing (`fr-FR`): `docs/screenshots/home_fr.png`, `docs/screenshots/results_fr.png`
+  - Russian listing (`ru-RU`): `docs/screenshots/home_ru.png`, `docs/screenshots/results_ru.png`
 
 ### Listing Descriptions (Copy-Paste Ready)
 
+Each language block has the **Short description**, the **Description**, up to 7 **Product features** (Partner Center "Features" field, max 200 characters each) and 7 **Search keywords** (max 40 characters each, max 21 words in total).
+
 #### English (`en-US`)
 **Short description:**  
-Fast, free, open-source file recovery for SSDs, HDDs, USB drives, SD cards, and disk images — with zero paywalls or file-size limits.
+Fast, free, open-source file recovery for SSDs, HDDs, USB drives, SD cards, and disk images (NTFS, exFAT, FAT32, ext4) — with zero paywalls or file-size limits.
 
 **Description:**  
 OpenRecover is a free, open-source, 100% offline data recovery application built in Pure Rust. Unlike freemium recovery tools capped at 500 MB or 4,000 files, OpenRecover restores files with full folder hierarchy and zero limits.
 
 Key capabilities:
 - NTFS, exFAT and FAT32: deleted files with their original names, folders and dates
+- ext2/3/4 (Linux drives): finds deleted files from leftovers in directory blocks and the journal; uses backup superblocks if the main one is damaged
 - Deep scan for 30+ file types: photos (JPG, PNG, HEIC, camera RAW), videos (MP4, MOV, MKV), audio (MP3, WAV), documents (PDF, Word, Excel, PowerPoint), archives (ZIP, RAR, 7z)
+- Rejoins JPEG, PNG and MP4/MOV files that were split into two pieces on the disk
+- Deep scan of the free space only: faster, with no copies of existing files in the results; an interrupted deep scan can be resumed
 - Marks files that were overwritten after deletion, so you know what is really recoverable
-- Keeps going over bad sectors; can image a failing disk first and scan the copy
-- Finds lost partitions after a deleted or damaged partition table
+- Keeps going over bad sectors; safely images a failing drive in several passes (ddrescue-style, resumable through a map file) and scans the copy
+- Finds lost partitions after a deleted or damaged partition table, and saves a backup of the partition table (report plus raw copy of the disk's first and last megabyte)
+- Scans BitLocker drives through a temporary shadow copy (needs Administrator)
+- Scans Windows shadow copies (Previous Versions): files deleted or changed since the snapshot, even ones TRIM wiped on an SSD (needs Administrator)
 - Restores original names of files from an emptied Recycle Bin
-- Live preview before recovery, sort by date/size/name, save and reopen scans
+- Optional "Verify": opens each recovered file to test it and writes its SHA-256 into the report
+- Live preview before recovery, thumbnail view, sort by date/size/name, save and reopen scans
 - CSV recovery report; never writes onto the disk being scanned
 - Command-line tool included (`openrecover-cli.exe`)
-- English & Turkish interface (`EN | TR`)
+- Interface in 7 languages: English, Türkçe, Deutsch, Español, Português (Brasil), Français, Русский
+
+**Product features:**
+- Recovers deleted files from NTFS, exFAT, FAT32 and ext2/3/4 drives with names, folders and dates, as far as the file system still holds them
+- Deep Scan for 30+ file types: photos, camera RAW, video, audio, documents and archives; rejoins JPEG, PNG and MP4 files that were split in two
+- Marks files that were overwritten after deletion, so you know what is really recoverable
+- Safely images failing drives (ddrescue-style, resumable) and scans the copy; keeps going over bad sectors
+- Scans BitLocker drives through a temporary shadow copy, and Windows shadow copies (Previous Versions)
+- Verifies recovered files and writes SHA-256 hashes to a CSV report; never writes to the scanned disk
+- Free, open source, 100% offline, no file-size limits; interface in 7 languages
+
+**Search keywords:**
+- file recovery
+- undelete
+- data recovery
+- SD card recovery
+- USB drive recovery
+- partition recovery
+- disk image recovery
 
 #### Türkçe (`tr-TR`)
 **Kısa açıklama:**  
-SSD, HDD, USB bellek, SD kart ve disk imajları için ücretsiz, kotasız ve açık kaynaklı dosya kurtarma uygulaması.
+SSD, HDD, USB bellek, SD kart ve disk imajları için ücretsiz, kotasız ve açık kaynaklı dosya kurtarma uygulaması (NTFS, exFAT, FAT32, ext4).
 
 **Açıklama:**  
 OpenRecover; tamamen Pure Rust ile geliştirilmiş, %100 çevrimdışı çalışan ücretsiz ve açık kaynaklı bir veri kurtarma uygulamasıdır. 500 MB veya dosya sayısı sınırı olmadan klasör yapısını koruyarak kurtarma yapar.
 
 Özellikler:
 - NTFS, exFAT ve FAT32: silinen dosyalar orijinal adları, klasörleri ve tarihleriyle
+- ext2/3/4 (Linux diskleri): silinen dosyaları dizin bloklarında ve günlükte kalan izlerden bulur; ana süper blok bozuksa yedek süper blokları kullanır
 - 30'dan fazla dosya türü için derin tarama: fotoğraf (JPG, PNG, HEIC, kamera RAW), video (MP4, MOV, MKV), ses (MP3, WAV), belge (PDF, Word, Excel, PowerPoint), arşiv (ZIP, RAR, 7z)
+- Diskte iki parçaya bölünmüş JPEG, PNG ve MP4/MOV dosyalarını parçalarını bularak birleştirir
+- Yalnızca boş alanı derin tarama: daha hızlıdır, mevcut dosyaların kopyaları sonuçlara karışmaz; yarım kalan derin tarama kaldığı yerden sürdürülebilir
 - Silindikten sonra üzerine yazılmış dosyaları işaretler; neyin gerçekten kurtarılabileceğini gösterir
-- Bozuk sektörlerde durmaz; arızalı diskin önce imajını alıp kopyayı taramanızı sağlar
-- Bölüm tablosu silinmiş veya bozulmuş disklerde kayıp bölümleri bulur
+- Bozuk sektörlerde durmaz; arızalı diskin imajını birkaç turda güvenle alır (ddrescue tarzı, harita dosyasıyla kaldığı yerden devam eder) ve kopyayı taramanızı sağlar
+- Bölüm tablosu silinmiş veya bozulmuş disklerde kayıp bölümleri bulur; bölüm tablosunun yedeğini kaydeder (rapor ile diskin ilk ve son 1 MB'ının ham kopyası)
+- BitLocker'lı sürücüleri geçici gölge kopya üzerinden tarar (Yönetici gerekir)
+- Windows gölge kopyalarını (Önceki Sürümler) tarar: anlık görüntüden sonra silinen veya değişen dosyalar, SSD'de TRIM ile silinenler bile (Yönetici gerekir)
 - Boşaltılmış Geri Dönüşüm Kutusundaki dosyalara orijinal adlarını geri verir
-- Kurtarma öncesi canlı önizleme, tarih/boyut/ada göre sıralama, taramayı kaydetme ve açma
+- İsteğe bağlı "Doğrula": kurtarılan her dosyayı açıp dener ve SHA-256 özetini rapora yazar
+- Kurtarma öncesi canlı önizleme, küçük resim görünümü, tarih/boyut/ada göre sıralama, taramayı kaydetme ve açma
 - CSV kurtarma raporu; taranan diskin üzerine asla yazmaz
 - Dahili komut satırı aracı (`openrecover-cli`)
 - 7 dilde arayüz: Türkçe, İngilizce, Almanca, İspanyolca, Portekizce (Brezilya), Fransızca, Rusça
+
+**Ürün özellikleri:**
+- NTFS, exFAT, FAT32 ve ext2/3/4 disklerindeki silinmiş dosyaları, dosya sistemi bildiği ölçüde adları, klasörleri ve tarihleriyle kurtarır
+- 30'dan fazla dosya türü için Derin Tarama: fotoğraf, kamera RAW, video, ses, belge, arşiv; ikiye bölünmüş JPEG, PNG ve MP4 dosyalarını birleştirir
+- Silindikten sonra üzerine yazılmış dosyaları işaretler; neyin gerçekten kurtarılabileceğini gösterir
+- Arızalı diskin imajını güvenle alır (ddrescue tarzı, kaldığı yerden devam eder) ve kopyayı tarar; bozuk sektörlerde durmaz
+- BitLocker'lı sürücüleri geçici gölge kopya ile, Windows gölge kopyalarını (Önceki Sürümler) doğrudan tarar
+- Kurtarılan dosyaları doğrular, SHA-256 özetlerini CSV rapora yazar; taranan diske asla yazmaz
+- Ücretsiz, açık kaynaklı, %100 çevrimdışı, dosya boyutu sınırı yok; 7 dilde arayüz
+
+**Arama anahtar kelimeleri:**
+- dosya kurtarma
+- silinen dosyaları kurtar
+- veri kurtarma
+- SD kart kurtarma
+- USB bellek kurtarma
+- bölüm kurtarma
+- disk imajı
+
+#### Deutsch (de-DE)
+**Kurzbeschreibung:**  
+Schnelle, kostenlose Open-Source-Dateiwiederherstellung für SSDs, HDDs, USB-Sticks, SD-Karten und Disk-Images (NTFS, exFAT, FAT32, ext4) – ohne Paywall und ohne Größenlimit.
+
+**Beschreibung:**  
+OpenRecover ist eine kostenlose, quelloffene und zu 100 % offline arbeitende Datenrettungs-Anwendung, komplett in Pure Rust entwickelt. Anders als Freemium-Tools, die bei 500 MB oder 4.000 Dateien Schluss machen, stellt OpenRecover Dateien mit vollständiger Ordnerstruktur und ohne jede Begrenzung wieder her.
+
+Die wichtigsten Funktionen:
+- NTFS, exFAT und FAT32: gelöschte Dateien mit Originalnamen, Ordnern und Datum
+- ext2/3/4 (Linux-Laufwerke): findet gelöschte Dateien anhand von Resten in Verzeichnisblöcken und im Journal; nutzt Backup-Superblöcke, wenn der primäre beschädigt ist
+- Tiefenscan für über 30 Dateitypen: Fotos (JPG, PNG, HEIC, Kamera-RAW), Videos (MP4, MOV, MKV), Audio (MP3, WAV), Dokumente (PDF, Word, Excel, PowerPoint), Archive (ZIP, RAR, 7z)
+- Fügt JPEG-, PNG- und MP4/MOV-Dateien wieder zusammen, die auf dem Datenträger in zwei Teile zerlegt wurden
+- Tiefenscan nur im freien Speicherplatz: schneller und ohne Kopien vorhandener Dateien in den Ergebnissen; ein unterbrochener Tiefenscan lässt sich fortsetzen
+- Markiert Dateien, die nach dem Löschen überschrieben wurden – so sehen Sie, was wirklich noch zu retten ist
+- Läuft über defekte Sektoren hinweg; erstellt von einem defekten Datenträger in mehreren Durchgängen sicher ein Image (im ddrescue-Stil, über eine Map-Datei fortsetzbar) und scannt die Kopie
+- Findet verlorene Partitionen nach gelöschter oder beschädigter Partitionstabelle und sichert die Partitionstabelle (Bericht plus Rohkopie des ersten und letzten Megabytes des Datenträgers)
+- Scannt BitLocker-Laufwerke über eine temporäre Schattenkopie (erfordert Administratorrechte)
+- Scannt Windows-Schattenkopien (Vorherige Versionen): seit der Momentaufnahme gelöschte oder geänderte Dateien, sogar solche, die TRIM auf einer SSD gelöscht hat (erfordert Administratorrechte)
+- Stellt die Originalnamen von Dateien aus einem geleerten Papierkorb wieder her
+- Optionales „Prüfen“: Öffnet jede wiederhergestellte Datei zum Test und schreibt ihre SHA-256-Prüfsumme in den Bericht
+- Live-Vorschau vor der Wiederherstellung, Vorschaubilder, Sortierung nach Datum/Größe/Name, Scans speichern und wieder öffnen
+- CSV-Wiederherstellungsbericht; schreibt nie auf den gescannten Datenträger
+- Kommandozeilenprogramm inklusive (`openrecover-cli.exe`)
+- Oberfläche in 7 Sprachen: English, Türkçe, Deutsch, Español, Português (Brasil), Français, Русский
+
+**Produktfunktionen:**
+- Stellt gelöschte Dateien von NTFS-, exFAT-, FAT32- und ext2/3/4-Laufwerken wieder her, mit Namen, Ordnern und Datum, soweit das Dateisystem sie noch kennt
+- Tiefenscan für über 30 Dateitypen: Fotos, Kamera-RAW, Videos, Audio, Dokumente, Archive; fügt in zwei Teile zerlegte JPEG-, PNG- und MP4-Dateien wieder zusammen
+- Markiert nach dem Löschen überschriebene Dateien – so sehen Sie, was wirklich noch zu retten ist
+- Erstellt von defekten Datenträgern sicher ein Image (im ddrescue-Stil, fortsetzbar) und scannt die Kopie; läuft über defekte Sektoren hinweg
+- Scannt BitLocker-Laufwerke über eine temporäre Schattenkopie sowie Windows-Schattenkopien (Vorherige Versionen)
+- Prüft wiederhergestellte Dateien und schreibt SHA-256-Prüfsummen in einen CSV-Bericht; schreibt nie auf den gescannten Datenträger
+- Kostenlos, quelloffen, 100 % offline, ohne Größenlimit; Oberfläche in 7 Sprachen
+
+**Suchbegriffe:**
+- Datenrettung
+- Dateien wiederherstellen
+- gelöschte Dateien
+- SD-Karte Wiederherstellung
+- USB-Stick Datenrettung
+- Partition wiederherstellen
+- Festplatten-Image
+
+#### Español (es-ES)
+**Descripción breve:**  
+Recuperación de archivos rápida, gratuita y de código abierto para SSD, HDD, unidades USB, tarjetas SD e imágenes de disco (NTFS, exFAT, FAT32, ext4), sin muros de pago ni límites de tamaño.
+
+**Descripción:**  
+OpenRecover es una aplicación de recuperación de datos gratuita, de código abierto y 100 % sin conexión, desarrollada íntegramente en Pure Rust. A diferencia de las herramientas «freemium» limitadas a 500 MB o 4000 archivos, OpenRecover recupera los archivos con toda su estructura de carpetas y sin ningún límite.
+
+Características principales:
+- NTFS, exFAT y FAT32: archivos eliminados con sus nombres originales, carpetas y fechas
+- ext2/3/4 (unidades de Linux): encuentra archivos eliminados a partir de los restos que quedan en los bloques de directorio y en el diario; usa los superbloques de respaldo si el principal está dañado
+- Análisis profundo de más de 30 tipos de archivo: fotos (JPG, PNG, HEIC, RAW de cámara), vídeos (MP4, MOV, MKV), audio (MP3, WAV), documentos (PDF, Word, Excel, PowerPoint), archivos comprimidos (ZIP, RAR, 7z)
+- Reúne los archivos JPEG, PNG y MP4/MOV que estaban divididos en dos partes en el disco
+- Análisis profundo solo del espacio libre: más rápido y sin copias de archivos existentes en los resultados; un análisis profundo interrumpido se puede reanudar
+- Marca los archivos que se sobrescribieron tras eliminarlos, para que sepas qué se puede recuperar de verdad
+- Sigue adelante aunque haya sectores defectuosos; crea con seguridad la imagen de un disco que falla en varias pasadas (al estilo ddrescue, reanudable gracias a un archivo de mapa) y analiza la copia
+- Encuentra particiones perdidas tras borrarse o dañarse la tabla de particiones y guarda una copia de seguridad de la tabla (informe y copia sin procesar del primer y el último megabyte del disco)
+- Analiza unidades con BitLocker mediante una instantánea temporal (requiere administrador)
+- Analiza las instantáneas de Windows (Versiones anteriores): archivos eliminados o modificados desde la instantánea, incluso los que TRIM borró en un SSD (requiere administrador)
+- Devuelve los nombres originales a los archivos de una Papelera de reciclaje vaciada
+- «Verificar» opcional: abre cada archivo recuperado para comprobarlo y anota su SHA-256 en el informe
+- Vista previa en directo antes de recuperar, vista de miniaturas, ordenación por fecha, tamaño o nombre, y análisis que se pueden guardar y volver a abrir
+- Informe de recuperación en CSV; nunca escribe en el disco que se está analizando
+- Incluye una herramienta de línea de comandos (`openrecover-cli.exe`)
+- Interfaz en 7 idiomas: English, Türkçe, Deutsch, Español, Português (Brasil), Français, Русский
+
+**Características del producto:**
+- Recupera archivos eliminados de unidades NTFS, exFAT, FAT32 y ext2/3/4, con nombres, carpetas y fechas en la medida en que el sistema de archivos aún los conserve
+- Análisis profundo de más de 30 tipos de archivo: fotos, RAW, vídeo, audio, documentos y comprimidos; reúne archivos JPEG, PNG y MP4 divididos en dos partes
+- Marca los archivos sobrescritos tras eliminarlos, para que sepas qué se puede recuperar de verdad
+- Crea con seguridad la imagen de discos que fallan (estilo ddrescue, reanudable) y analiza la copia; sigue adelante con sectores defectuosos
+- Analiza unidades BitLocker mediante una instantánea temporal y las instantáneas de Windows (Versiones anteriores)
+- Verifica los archivos recuperados y anota su SHA-256 en un informe CSV; nunca escribe en el disco analizado
+- Gratuito, de código abierto, 100 % sin conexión y sin límite de tamaño; interfaz en 7 idiomas
+
+**Palabras clave:**
+- recuperar archivos
+- recuperación de datos
+- archivos eliminados
+- recuperar tarjeta SD
+- recuperar USB
+- recuperar partición
+- imagen de disco
+
+#### Português (Brasil) (pt-BR)
+**Descrição curta:**  
+Recuperação de arquivos rápida, gratuita e de código aberto para SSDs, HDDs, unidades USB, cartões SD e imagens de disco (NTFS, exFAT, FAT32, ext4), sem paywall e sem limite de tamanho.
+
+**Descrição:**  
+O OpenRecover é um aplicativo de recuperação de dados gratuito, de código aberto e 100% offline, desenvolvido inteiramente em Pure Rust. Diferente das ferramentas "freemium" limitadas a 500 MB ou 4.000 arquivos, o OpenRecover recupera os arquivos com toda a estrutura de pastas e sem nenhum limite.
+
+Principais recursos:
+- NTFS, exFAT e FAT32: arquivos excluídos com nomes originais, pastas e datas
+- ext2/3/4 (unidades Linux): encontra arquivos excluídos a partir de vestígios nos blocos de diretório e no journal; usa superblocos de backup se o principal estiver danificado
+- Varredura profunda para mais de 30 tipos de arquivo: fotos (JPG, PNG, HEIC, RAW de câmera), vídeos (MP4, MOV, MKV), áudio (MP3, WAV), documentos (PDF, Word, Excel, PowerPoint), arquivos compactados (ZIP, RAR, 7z)
+- Junta de volta arquivos JPEG, PNG e MP4/MOV que estavam divididos em duas partes no disco
+- Varredura profunda só no espaço livre: mais rápida e sem cópias de arquivos existentes nos resultados; uma varredura profunda interrompida pode ser retomada
+- Marca os arquivos que foram sobrescritos depois de excluídos, para você saber o que realmente dá para recuperar
+- Continua mesmo com setores defeituosos; cria com segurança a imagem de um disco com falhas em várias passagens (no estilo ddrescue, retomável por meio de um arquivo de mapa) e verifica a cópia
+- Encontra partições perdidas depois que a tabela de partições é apagada ou danificada e salva um backup da tabela de partições (relatório mais cópia bruta do primeiro e do último megabyte do disco)
+- Verifica unidades com BitLocker por meio de uma cópia de sombra temporária (requer administrador)
+- Verifica as cópias de sombra do Windows (Versões Anteriores): arquivos excluídos ou alterados desde o instantâneo, até os que o TRIM apagou em um SSD (requer administrador)
+- Devolve os nomes originais dos arquivos de uma Lixeira esvaziada
+- "Verificar" opcional: abre cada arquivo recuperado para testá-lo e grava o SHA-256 dele no relatório
+- Pré-visualização ao vivo antes de recuperar, visualização em miniaturas, ordenação por data, tamanho ou nome, e varreduras que podem ser salvas e reabertas
+- Relatório de recuperação em CSV; nunca grava no disco que está sendo verificado
+- Ferramenta de linha de comando incluída (`openrecover-cli.exe`)
+- Interface em 7 idiomas: English, Türkçe, Deutsch, Español, Português (Brasil), Français, Русский
+
+**Recursos do produto:**
+- Recupera arquivos excluídos de unidades NTFS, exFAT, FAT32 e ext2/3/4, com nomes, pastas e datas na medida em que o sistema de arquivos ainda os guarda
+- Varredura profunda para mais de 30 tipos de arquivo: fotos, RAW, vídeo, áudio, documentos e compactados; junta JPEG, PNG e MP4 divididos em duas partes
+- Marca os arquivos sobrescritos depois de excluídos, para você saber o que realmente dá para recuperar
+- Cria com segurança a imagem de discos com falhas (estilo ddrescue, retomável) e verifica a cópia; continua mesmo com setores defeituosos
+- Verifica unidades BitLocker por meio de uma cópia de sombra temporária e as cópias de sombra do Windows (Versões Anteriores)
+- Verifica os arquivos recuperados e grava o SHA-256 deles em um relatório CSV; nunca grava no disco verificado
+- Gratuito, de código aberto, 100% offline e sem limite de tamanho; interface em 7 idiomas
+
+**Palavras-chave:**
+- recuperar arquivos
+- recuperação de dados
+- arquivos excluídos
+- recuperar cartão SD
+- recuperar pendrive
+- recuperar partição
+- imagem de disco
+
+#### Français (fr-FR)
+**Description courte :**  
+Récupération de fichiers rapide, gratuite et open source pour SSD, disques durs, clés USB, cartes SD et images disque (NTFS, exFAT, FAT32, ext4), sans abonnement ni limite de taille.
+
+**Description :**  
+OpenRecover est une application de récupération de données gratuite, open source et 100 % hors ligne, entièrement développée en Pure Rust. Contrairement aux outils « freemium » plafonnés à 500 Mo ou 4 000 fichiers, OpenRecover restaure les fichiers avec toute leur arborescence et sans aucune limite.
+
+Fonctions principales :
+- NTFS, exFAT et FAT32 : fichiers supprimés avec leurs noms d'origine, leurs dossiers et leurs dates
+- ext2/3/4 (disques Linux) : retrouve les fichiers supprimés grâce aux traces laissées dans les blocs de répertoire et dans le journal ; utilise les superblocs de secours si le principal est endommagé
+- Analyse approfondie de plus de 30 types de fichiers : photos (JPG, PNG, HEIC, RAW d'appareil photo), vidéos (MP4, MOV, MKV), audio (MP3, WAV), documents (PDF, Word, Excel, PowerPoint), archives (ZIP, RAR, 7z)
+- Réassemble les fichiers JPEG, PNG et MP4/MOV qui étaient coupés en deux morceaux sur le disque
+- Analyse approfondie de l'espace libre uniquement : plus rapide, sans copies de fichiers existants dans les résultats ; une analyse approfondie interrompue peut être reprise
+- Signale les fichiers écrasés après leur suppression, pour savoir ce qui est réellement récupérable
+- Continue malgré les secteurs défectueux ; crée en toute sécurité l'image d'un disque défaillant en plusieurs passes (façon ddrescue, reprise possible grâce à un fichier de suivi) et analyse la copie
+- Retrouve les partitions perdues après la suppression ou l'altération de la table de partitions, et sauvegarde cette table (rapport et copie brute du premier et du dernier mégaoctet du disque)
+- Analyse les lecteurs BitLocker via un cliché instantané temporaire (droits administrateur requis)
+- Analyse les clichés instantanés de Windows (Versions précédentes) : fichiers supprimés ou modifiés depuis le cliché, même ceux que TRIM a effacés sur un SSD (droits administrateur requis)
+- Redonne leurs noms d'origine aux fichiers d'une Corbeille vidée
+- Option « Vérifier » : ouvre chaque fichier récupéré pour le tester et inscrit son SHA-256 dans le rapport
+- Aperçu en direct avant la récupération, affichage en miniatures, tri par date, taille ou nom, analyses enregistrables et réouvrables
+- Rapport de récupération au format CSV ; n'écrit jamais sur le disque analysé
+- Outil en ligne de commande inclus (`openrecover-cli.exe`)
+- Interface en 7 langues : English, Türkçe, Deutsch, Español, Português (Brasil), Français, Русский
+
+**Fonctionnalités du produit :**
+- Récupère les fichiers supprimés de disques NTFS, exFAT, FAT32 et ext2/3/4, avec noms, dossiers et dates dans la mesure où le système de fichiers les conserve encore
+- Analyse approfondie de plus de 30 types de fichiers : photos, RAW, vidéo, audio, documents, archives ; réassemble les JPEG, PNG et MP4 coupés en deux morceaux
+- Signale les fichiers écrasés après leur suppression, pour savoir ce qui est réellement récupérable
+- Crée en toute sécurité l'image d'un disque défaillant (façon ddrescue, reprise possible) et analyse la copie ; continue malgré les secteurs défectueux
+- Analyse les lecteurs BitLocker via un cliché temporaire, ainsi que les clichés instantanés de Windows (Versions précédentes)
+- Vérifie les fichiers récupérés et inscrit leur SHA-256 dans un rapport CSV ; n'écrit jamais sur le disque analysé
+- Gratuit, open source, 100 % hors ligne, sans limite de taille ; interface en 7 langues
+
+**Mots-clés de recherche :**
+- récupération de fichiers
+- récupération de données
+- fichiers supprimés
+- récupérer carte SD
+- récupérer clé USB
+- récupérer partition
+- image disque
+
+#### Русский (ru-RU)
+**Краткое описание:**  
+Быстрое, бесплатное восстановление файлов с открытым исходным кодом для SSD, HDD, USB-накопителей, SD-карт и образов дисков (NTFS, exFAT, FAT32, ext4) — без платной подписки и ограничений на размер.
+
+**Описание:**  
+OpenRecover — бесплатная программа для восстановления данных с открытым исходным кодом, которая работает полностью офлайн и написана на чистом Rust. В отличие от условно-бесплатных утилит с лимитом 500 МБ или 4000 файлов, OpenRecover восстанавливает файлы вместе со всей структурой папок и без каких-либо ограничений.
+
+Основные возможности:
+- NTFS, exFAT и FAT32: удалённые файлы с исходными именами, папками и датами
+- ext2/3/4 (диски Linux): находит удалённые файлы по остаткам в блоках каталогов и в журнале; если основной суперблок повреждён, использует резервные
+- Глубокое сканирование более 30 типов файлов: фото (JPG, PNG, HEIC, RAW камер), видео (MP4, MOV, MKV), аудио (MP3, WAV), документы (PDF, Word, Excel, PowerPoint), архивы (ZIP, RAR, 7z)
+- Склеивает файлы JPEG, PNG и MP4/MOV, которые на диске оказались разбиты на две части
+- Глубокое сканирование только свободного места: быстрее, и в результатах нет копий существующих файлов; прерванное глубокое сканирование можно продолжить
+- Помечает файлы, перезаписанные после удаления, чтобы вы знали, что действительно можно вернуть
+- Не останавливается на сбойных секторах; безопасно создаёт образ неисправного диска за несколько проходов (как ddrescue, с возобновлением через файл карты) и сканирует копию
+- Находит потерянные разделы после удаления или повреждения таблицы разделов и сохраняет резервную копию таблицы разделов (отчёт и «сырая» копия первого и последнего мегабайта диска)
+- Сканирует диски с BitLocker через временный снимок (требуются права администратора)
+- Сканирует теневые копии Windows (Предыдущие версии): файлы, удалённые или изменённые после создания снимка, даже стёртые на SSD командой TRIM (требуются права администратора)
+- Возвращает исходные имена файлам из очищенной Корзины
+- Необязательная проверка («Проверять»): открывает каждый восстановленный файл для теста и записывает его SHA-256 в отчёт
+- Предпросмотр перед восстановлением, режим миниатюр, сортировка по дате, размеру и имени, сохранение и повторное открытие результатов сканирования
+- Отчёт о восстановлении в формате CSV; никогда не записывает данные на сканируемый диск
+- В комплекте утилита командной строки (`openrecover-cli.exe`)
+- Интерфейс на 7 языках: English, Türkçe, Deutsch, Español, Português (Brasil), Français, Русский
+
+**Возможности продукта:**
+- Восстанавливает удалённые файлы с дисков NTFS, exFAT, FAT32 и ext2/3/4 с именами, папками и датами — насколько их ещё хранит файловая система
+- Глубокое сканирование 30+ типов файлов: фото, RAW, видео, аудио, документы, архивы; склеивает JPEG, PNG и MP4, разбитые на две части
+- Помечает перезаписанные после удаления файлы, чтобы вы знали, что действительно можно вернуть
+- Безопасно создаёт образ неисправного диска (как ddrescue, с возобновлением) и сканирует копию; не останавливается на сбойных секторах
+- Сканирует диски BitLocker через временный снимок, а также теневые копии Windows (Предыдущие версии)
+- Проверяет восстановленные файлы и записывает SHA-256 в CSV-отчёт; никогда не пишет на сканируемый диск
+- Бесплатно, с открытым кодом, полностью офлайн, без ограничений на размер; интерфейс на 7 языках
+
+**Ключевые слова:**
+- восстановление файлов
+- восстановление данных
+- удалённые файлы
+- восстановление SD-карты
+- восстановление USB
+- восстановление раздела
+- образ диска
 
 ---
 

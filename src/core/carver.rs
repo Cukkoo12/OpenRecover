@@ -4,7 +4,11 @@ use std::sync::{mpsc, Arc, Mutex};
 
 use crate::core::device::BlockDevice;
 use crate::core::freespace::AllocMap;
+#[cfg(test)]
+mod frag_test_util;
 mod jpeg_frag;
+mod mp4_frag;
+mod png_frag;
 
 use crate::core::types::{
     EntrySource, FileCategory, FileHealth, FilePayload, FileSystemKind, RecoveredEntry, ScanEvent,
@@ -12,6 +16,8 @@ use crate::core::types::{
 };
 
 use jpeg_frag::JpegCarve;
+use mp4_frag::Mp4Carve;
+use png_frag::PngCarve;
 
 const SCAN_BLOCK: usize = 2 * 1024 * 1024; // 2 MB aligned read chunks
 const MAX_CARVE_IMAGE: u64 = 50 * 1024 * 1024;
@@ -1414,7 +1420,21 @@ fn detect_kind(
         if !allow("png") {
             return None;
         }
-        carve_png_size(dev, abs_off).map(|s| ("png", "PNG", s))
+        match png_frag::carve_png(dev, abs_off, total, assumed_cluster(alloc, abs_off), alloc) {
+            PngCarve::Whole(size) => Some(("png", "PNG", size)),
+            PngCarve::Fragmented {
+                first_len,
+                second_off,
+                size,
+            } => {
+                *frag = Some(Frag {
+                    first_len,
+                    second_off,
+                });
+                Some(("png", "PNG", size))
+            }
+            PngCarve::Unknown => carve_png_size(dev, abs_off).map(|s| ("png", "PNG", s)),
+        }
     } else if sec.starts_with(b"GIF87a") || sec.starts_with(b"GIF89a") {
         if !allow("gif") {
             return None;
@@ -1439,7 +1459,27 @@ fn detect_kind(
         if !allow(ext) {
             return None;
         }
-        carve_mp4_size(dev, abs_off).map(|s| (ext, folder, s))
+        // Only video containers have the sample tables the reassembly relies on.
+        let video = matches!(ext, "mp4" | "mov" | "3gp");
+        let sized = if video {
+            mp4_frag::carve_mp4(dev, abs_off, total, assumed_cluster(alloc, abs_off), alloc)
+        } else {
+            Mp4Carve::Unknown
+        };
+        match sized {
+            Mp4Carve::Fragmented {
+                first_len,
+                second_off,
+                size,
+            } => {
+                *frag = Some(Frag {
+                    first_len,
+                    second_off,
+                });
+                Some((ext, folder, size))
+            }
+            Mp4Carve::Unknown => carve_mp4_size(dev, abs_off).map(|s| (ext, folder, s)),
+        }
     } else if sec.starts_with(b"%PDF-") {
         if !allow("pdf") {
             return None;

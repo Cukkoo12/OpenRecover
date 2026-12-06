@@ -4,6 +4,7 @@
   gen.py populate <mountpoint> <manifest.json>
   gen.py delete   <mountpoint> <manifest.json>
   gen.py check    <manifest.json> <profile-json> <all.csv> <all_dir> <del.csv> <del_dir> <carve_dir|-> <out.json>
+  gen.py compare  <reference.csv> <other.csv>   (same status/sizes/names/sha256 in two scan reports?)
 """
 import csv
 import hashlib
@@ -256,12 +257,38 @@ def check(manifest_path, profile_path, all_csv, all_dir, del_csv, del_dir, carve
     return 0 if ok_hard else 1
 
 
+def compare(ref_csv, other_csv):
+    """Whether two scan reports list the same files with the same content.
+
+    A report that was not written (nothing found) counts as empty. `saved_to`
+    and `source` differ by design (output folder, where the entry came from)."""
+    def keyset(path):
+        rows = read_report(path if path != "-" else None)
+        return sorted((r["status"], r["expected_bytes"], r["written_bytes"], r["original_path"],
+                       r.get("sha256", "")) for r in rows)
+
+    a, b = keyset(ref_csv), keyset(other_csv)
+    if a == b:
+        print("    reports identical (%d rows)" % len(a))
+        return 0
+    only_a = [x for x in a if x not in b]
+    only_b = [x for x in b if x not in a]
+    print("    reports differ: %d rows vs %d rows; %d only in the undamaged scan, %d only in the damaged scan"
+          % (len(a), len(b), len(only_a), len(only_b)))
+    for tag, rows in (("undamaged only", only_a), ("damaged only", only_b)):
+        for x in rows[:10]:
+            print("      %s: %s" % (tag, x))
+    return 1
+
+
 if __name__ == "__main__":
     cmd = sys.argv[1]
     if cmd == "populate":
         populate(sys.argv[2], sys.argv[3])
     elif cmd == "delete":
         delete(sys.argv[2], sys.argv[3])
+    elif cmd == "compare":
+        sys.exit(compare(sys.argv[2], sys.argv[3]))
     elif cmd == "check":
         sys.exit(check(*sys.argv[2:10]))
     else:

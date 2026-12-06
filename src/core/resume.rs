@@ -728,7 +728,7 @@ mod tests {
     use crate::core::types::{
         EntrySource, FileCategory, FileHealth, FilePayload, FileSystemKind, ScanEvent,
     };
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Arc;
 
     const MIB: usize = 1024 * 1024;
@@ -750,17 +750,28 @@ mod tests {
         }
     }
 
-    /// Cancels the scan when the reader asks for the block at `stop_at`, after
-    /// giving the workers time to finish everything before it.
+    /// Cancels the scan when the reader asks for the block at `stop_at`, once
+    /// the workers have finished every block before it. `searched` is the
+    /// number of bytes the scan reports as searched (fed from its progress
+    /// events); waiting for it, rather than for a fixed time, keeps the saved
+    /// offset exact however busy the machine is.
     struct StopDev {
         inner: MemDev,
         stop_at: u64,
         cancel: Arc<AtomicBool>,
+        searched: Arc<AtomicU64>,
     }
     impl BlockDevice for StopDev {
         fn read_at(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
             if offset == self.stop_at && len == 2 * MIB {
-                std::thread::sleep(Duration::from_millis(400));
+                // Blocks are 2 MiB; a megabyte of slack covers float rounding.
+                let want = self.stop_at - MIB as u64;
+                let give_up = std::time::Instant::now() + Duration::from_secs(120);
+                while self.searched.load(Ordering::Relaxed) < want
+                    && std::time::Instant::now() < give_up
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
                 self.cancel.store(true, Ordering::Relaxed);
             }
             self.inner.read_at(offset, len)
@@ -869,10 +880,13 @@ mod tests {
     /// it reaches `stop_at`, and returns the last state it saved.
     fn interrupted_state(data: Vec<u8>, stop_at: usize, from: Option<CarveState>) -> CarveState {
         let cancel = Arc::new(AtomicBool::new(false));
+        let searched = Arc::new(AtomicU64::new(0));
+        let total = data.len() as f64;
         let dev: Arc<dyn BlockDevice> = Arc::new(StopDev {
             inner: MemDev(data),
             stop_at: stop_at as u64,
             cancel: Arc::clone(&cancel),
+            searched: Arc::clone(&searched),
         });
         let mut saved: Vec<CarveState> = Vec::new();
         let mut save = |s: &CarveState| saved.push(s.clone());
@@ -881,12 +895,21 @@ mod tests {
             &ScanOptions::default(),
             None,
             &cancel,
-            &mut |_: ScanEvent| {},
+            &mut |ev: ScanEvent| {
+                if let ScanEvent::Progress { fraction, .. } = ev {
+                    searched.store((f64::from(fraction) * total) as u64, Ordering::Relaxed);
+                }
+            },
             from,
             Some((Duration::from_secs(3600), &mut save)),
         )
         .unwrap();
         assert!(cancel.load(Ordering::Relaxed));
+        assert_eq!(
+            saved.last().map(|s| s.next_offset),
+            Some(stop_at as u64),
+            "everything before the stop must be saved as searched"
+        );
         saved.pop().expect("cancelling saves the progress")
     }
 

@@ -649,25 +649,30 @@ impl<'a> BlockDevice for SliceDeviceProbe<'a> {
     }
 }
 
-/// Open a `DeviceInfo` as a ready-to-scan cached `BlockDevice`.
-pub fn open_device_reader(info: &DeviceInfo) -> io::Result<Arc<dyn BlockDevice>> {
-    let raw: Arc<dyn BlockDevice> = if info.bus_kind == BusKind::ImageFile {
-        Arc::new(ImageFileDevice::open(Path::new(&info.raw_device_path))?)
+/// Opens the raw device behind `info` with no bad-sector handling and no cache.
+fn open_raw_device(info: &DeviceInfo) -> io::Result<Arc<dyn BlockDevice>> {
+    if info.bus_kind == BusKind::ImageFile {
+        Ok(Arc::new(ImageFileDevice::open(Path::new(
+            &info.raw_device_path,
+        ))?))
     } else {
         #[cfg(windows)]
         {
             let raw = WindowsRawDevice::open(&info.raw_device_path, info.sector_size)?;
-            win::through_disk_if_blocked(&info.raw_device_path, raw)
+            Ok(win::through_disk_if_blocked(&info.raw_device_path, raw))
         }
         #[cfg(not(windows))]
         {
-            Arc::new(ImageFileDevice::open(Path::new(&info.raw_device_path))?)
+            Ok(Arc::new(ImageFileDevice::open(Path::new(
+                &info.raw_device_path,
+            ))?))
         }
-    };
-    // Bad sectors are zero-filled and counted instead of aborting the scan.
-    let raw: Arc<dyn BlockDevice> = Arc::new(ResilientDevice::new(raw));
+    }
+}
 
-    let ranged: Arc<dyn BlockDevice> = if info.base_offset > 0 || info.part_length > 0 {
+/// Restricts `raw` to the partition / range `info` describes (if any).
+fn limit_to_range(raw: Arc<dyn BlockDevice>, info: &DeviceInfo) -> Arc<dyn BlockDevice> {
+    if info.base_offset > 0 || info.part_length > 0 {
         let len = if info.part_length > 0 {
             info.part_length
         } else {
@@ -676,9 +681,20 @@ pub fn open_device_reader(info: &DeviceInfo) -> io::Result<Arc<dyn BlockDevice>>
         Arc::new(SliceBlockDevice::new(raw, info.base_offset, len))
     } else {
         raw
-    };
+    }
+}
 
-    Ok(Arc::new(CachedBlockDevice::new(ranged)))
+/// Open a `DeviceInfo` as a ready-to-scan cached `BlockDevice`.
+pub fn open_device_reader(info: &DeviceInfo) -> io::Result<Arc<dyn BlockDevice>> {
+    // Bad sectors are zero-filled and counted instead of aborting the scan.
+    let raw: Arc<dyn BlockDevice> = Arc::new(ResilientDevice::new(open_raw_device(info)?));
+    Ok(Arc::new(CachedBlockDevice::new(limit_to_range(raw, info))))
+}
+
+/// Opens `info` for disk imaging: read errors are reported to the caller as they
+/// happen (no zero-filling, no caching), so the imager can skip, retry and map them.
+pub fn open_device_for_imaging(info: &DeviceInfo) -> io::Result<Arc<dyn BlockDevice>> {
+    Ok(limit_to_range(open_raw_device(info)?, info))
 }
 
 /// Build `DeviceInfo` entries for a user-selected disk image file (`.img` / `.dd` / `.raw`).

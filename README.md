@@ -55,7 +55,7 @@ Geliştirirken yapay zekâ desteği (Claude) kullandım ve bunu saklamıyorum. K
 - **Kayıp Bölüm Arama:** Bölüm tablosu silinmiş veya bozulmuş disklerde NTFS, FAT32 ve exFAT bölümlerini önyükleme sektörlerinden (NTFS'te bölüm sonundaki yedekten de) bulur.
 - **Kayıp / RAW Bölümdeki Dosyalar:** Bulunan kayıp bölümlerde silinmemiş dosyalar da listelenir. Önyükleme sektörü bozuksa yedeği (NTFS: son sektör, FAT32: 6. sektör, exFAT: 12. sektör), `$MFT` bozuksa `$MFTMirr` kullanılır.
 - **Bölüm Tablosu Yedeği:** Tüm bir fiziksel disk seçiliyken **"Bölüm Tablosunu Kaydet"** (CLI: `backup-table <kaynak> <çıktı.txt> [--search]`) bir `.txt` rapor yazar: tablo türü (MBR/GPT), bölümler, aramayla bulunan kayıp bölümler ve kaydedilen her parçanın diskte nereden alındığı. Yanına diskin ilk ve son 1 MB'ının ve tüm EBR sektörlerinin ham kopyasını içeren bir `.bin` yazar. Diske hiçbir şey yazmaz; rapor bir parçanın elle nasıl geri konabileceğini anlatır. TestDisk'in "yazma" özelliğinin güvenli yarısıdır.
-- **Disk İmajı Alma:** Arızalı diskin önce birebir kopyasını (`.img`) alıp kopyayı taramanızı sağlar; okunamayan sektörler ayrı bir listeye kaydedilir.
+- **Disk İmajı Alma (arızalı disklere uygun):** Diskin birebir kopyasını (`.img`) alıp kopyayı taramanızı sağlar. Önce sağlam bölümler okunur; okuma hatasında o alan atlanıp sonraki turlarda küçük bloklarla ve sektör sektör yeniden denenir (ddrescue gibi), okunamayanlar imajda sıfır kalır. İlerleme `<imaj>.map` dosyasına düzenli kaydedilir; yarım kalırsa aynı imaj seçilerek kaldığı yerden devam edilir.
 - **Geri Dönüşüm Kutusu:** Boşaltılmış Geri Dönüşüm Kutusundaki `$R…` dosyalarına orijinal adları ve klasörleri geri verilir.
 - **Gölge Kopyalar (Önceki Sürümler):** Windows'un C: için aldığı tarihli anlık görüntüler ana ekranda listelenir. Birini taradığınızda o tarihten sonra silinen ya da değişen dosyalar gösterilir; SSD'de TRIM ile silinmiş dosyalar bile burada sağlam durabilir. (Yönetici yetkisi gerekir.)
 - **BitLocker'lı Sürücüler:** Bazı Windows sürümleri BitLocker ile şifreli birimlerin ham okunmasını reddeder. OpenRecover bunu algılar ve sürücünün geçici bir gölge kopyası (anlık görüntüsü) üzerinden taramayı önerir; kopya onayınızla alınır ve program kapanınca silinir. CLI: `--snapshot`. (Yönetici yetkisi gerekir.)
@@ -103,8 +103,8 @@ openrecover-cli scan sdcard.img --mode combined --out D:\SD_Recovered --save D:\
 openrecover-cli find-partitions phys:1
 openrecover-cli scan phys:1 --at 1048576 --out D:\Kayip_Bolum
 
-# Arızalı diskin önce imajını al (okunamayan sektörler ayrı listeye yazılır)
-openrecover-cli image phys:1 E:\arizali_disk.img
+# Arızalı diskin önce imajını al (ilerleme E:\arizali_disk.img.map dosyasında; yarım kalırsa aynı komutla devam eder)
+openrecover-cli image phys:1 E:\arizali_disk.img --retries 3
 
 # Diskin bölüm tablosunu (ve kayıp bölümleri) bir dosyaya yedekle; diske yazmaz
 openrecover-cli backup-table phys:1 D:\disk1_bolumler.txt --search
@@ -156,7 +156,7 @@ I built it with AI assistance (Claude) and I don't hide that. The code is open, 
 - **Lost Partition Search:** Finds NTFS, FAT32 and exFAT partitions on disks with a deleted or damaged partition table, from their boot sectors (for NTFS also from the backup at the partition's end).
 - **Files on Lost / RAW Partitions:** Found partitions also list files that were never deleted. A damaged boot sector is read from its backup (NTFS: last sector, FAT32: sector 6, exFAT: sector 12) and a damaged `$MFT` through `$MFTMirr`.
 - **Partition Table Backup:** With a whole physical disk selected, **"Save Partition Table"** (CLI: `backup-table <source> <out.txt> [--search]`) writes a `.txt` report: table type (MBR/GPT), partitions, lost partitions found by a search, and where each saved piece came from on the disk. Next to it goes a `.bin` with raw copies of the disk's first and last 1 MB and every EBR sector. It never writes to the disk; the report explains how a piece could be put back by hand. It's the safe half of TestDisk's "write".
-- **Disk Imaging:** Make an exact copy (`.img`) of a failing disk first and scan the copy; unreadable sectors are listed in a separate file.
+- **Disk Imaging (safe for failing drives):** Make an exact copy (`.img`) and scan the copy. Healthy parts are read first; on a read error the area is skipped and revisited in later passes (small blocks, then sector by sector, then retries), ddrescue-style. Unreadable bytes stay zero in the image. Progress is saved to `<image>.map`; if it stops, pick the same image (or run the same CLI command, optionally with `--resume`) to continue.
 - **Recycle Bin:** Files from an emptied Recycle Bin (`$R…`) get their original names and folders back.
 - **Shadow Copies (Previous Versions):** The dated snapshots Windows takes of C: are listed on the home screen. Scanning one lists the files deleted or changed since it was taken; even files TRIM wiped on an SSD can be intact there. (Needs Administrator.)
 - **BitLocker Drives:** Some Windows builds refuse raw reads of BitLocker-encrypted volumes. OpenRecover detects this and offers to scan through a temporary shadow copy (snapshot) of the drive, taken with your OK and deleted when the program closes. CLI: `--snapshot`. (Needs Administrator.)
@@ -200,8 +200,8 @@ openrecover-cli scan sdcard.img --mode combined --out D:\SD_Recovered --save D:\
 openrecover-cli find-partitions phys:1
 openrecover-cli scan phys:1 --at 1048576 --out D:\Lost_Partition
 
-# Image a failing disk first (unreadable sectors are listed separately)
-openrecover-cli image phys:1 E:\failing_disk.img
+# Image a failing disk first (progress in E:\failing_disk.img.map; re-run the same command to continue)
+openrecover-cli image phys:1 E:\failing_disk.img --retries 3
 
 # Back up a disk's partition table (and lost partitions) to a file; never writes to the disk
 openrecover-cli backup-table phys:1 D:\disk1_partitions.txt --search

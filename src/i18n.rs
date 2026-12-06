@@ -1,3 +1,6 @@
+use crate::core::imaging::ImageSummary;
+use crate::core::types::format_bytes;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lang {
     Tr,
@@ -361,10 +364,119 @@ impl Lang {
 
     pub fn create_image_hint(self) -> &'static str {
         if self.is_tr() {
-            "Seçili diskin birebir kopyasını (.img) başka bir diske kaydeder. Arızalı disklerde önce imaj alıp imajı taramak en güvenlisidir; okunamayan sektörler sıfırla doldurulup kaydedilir."
+            "Seçili diskin birebir kopyasını (.img) başka bir diske kaydeder. Arızalı disklerde önce imaj alıp imajı taramak en güvenlisidir: sağlam bölümler önce okunur, bozuk alanlar atlanıp sonraki turlarda yeniden denenir, okunamayanlar sıfırla doldurulur ve .map dosyasına yazılır. Yarım kalırsa aynı imajı seçerek devam edebilirsiniz."
         } else {
-            "Saves an exact copy (.img) of the selected disk to another drive. On failing disks, image first and scan the image; unreadable sectors are zero-filled and logged."
+            "Saves an exact copy (.img) of the selected disk to another drive. On failing disks, image first and scan the image: healthy parts are read first, bad areas are skipped and retried in later passes, unreadable bytes are zero-filled and listed in a .map file. If it stops, pick the same image again to continue."
         }
+    }
+
+    pub fn img_pass_label(self, pass: u8, round: u32, rounds: u32) -> String {
+        match (self.is_tr(), pass) {
+            (true, 1) => "Tur 1/3: kopyalama".to_string(),
+            (false, 1) => "Pass 1/3: copying".to_string(),
+            (true, 2) => "Tur 2/3: atlanan alanlar".to_string(),
+            (false, 2) => "Pass 2/3: skipped areas".to_string(),
+            (true, _) => format!(
+                "Tur 3/3: bozuk sektörleri yeniden dene ({}/{})",
+                round, rounds
+            ),
+            (false, _) => format!("Pass 3/3: retrying bad sectors ({}/{})", round, rounds),
+        }
+    }
+
+    /// Imaging progress line; the sizes are already formatted.
+    pub fn img_detail(self, pass: &str, good: &str, left: &str, speed: &str) -> String {
+        if self.is_tr() {
+            format!("{} · {} okundu · {} kaldı · {}/sn", pass, good, left, speed)
+        } else {
+            format!("{} · {} read · {} left · {}/s", pass, good, left, speed)
+        }
+    }
+
+    pub fn img_bad_pill(self, bad: &str) -> String {
+        if self.is_tr() {
+            format!("Okunamayan: {}", bad)
+        } else {
+            format!("Unreadable: {}", bad)
+        }
+    }
+
+    pub fn img_resume_notice(self, good: &str) -> String {
+        if self.is_tr() {
+            format!("Önceki imaj alma sürüyor ({} zaten okunmuş).", good)
+        } else {
+            format!("Continuing an earlier imaging run ({} already read).", good)
+        }
+    }
+
+    pub fn img_exists_no_map(self, path: &str) -> String {
+        if self.is_tr() {
+            format!(
+                "{} zaten var ve yanında .map dosyası yok; üzerine yazılmaz. Başka bir ad seçin.",
+                path
+            )
+        } else {
+            format!(
+                "{} already exists without a .map file and will not be overwritten. Pick another name.",
+                path
+            )
+        }
+    }
+
+    /// Final notice after imaging; the sizes are already formatted.
+    pub fn img_summary(self, s: &ImageSummary, out: &str) -> String {
+        let tr = self.is_tr();
+        let (read, total) = (format_bytes(s.good_bytes), format_bytes(s.total_bytes));
+        let mut t = match (s.complete(), tr) {
+            (true, true) => format!("İmaj hazır: {}. {} / {} okundu", out, read, total),
+            (true, false) => format!("Image ready: {}. {} of {} read", out, read, total),
+            (false, true) => format!(
+                "İmaj alma durdu (eksik imaj): {}. {} / {} okundu",
+                out, read, total
+            ),
+            (false, false) => format!(
+                "Imaging stopped (partial image): {}. {} of {} read",
+                out, read, total
+            ),
+        };
+        let bad = format_bytes(s.bad_bytes);
+        t.push_str(&if tr {
+            format!(", {} okunamadı (imajda sıfır)", bad)
+        } else {
+            format!(", {} unreadable (zeros in the image)", bad)
+        });
+        if !s.complete() {
+            let left = format_bytes(s.remaining_bytes);
+            t.push_str(&if tr {
+                format!(
+                    ", {} henüz okunmadı; devam etmek için aynı imajı seçin",
+                    left
+                )
+            } else {
+                format!(", {} not read yet; pick the same image to continue", left)
+            });
+        }
+        if s.slow_events > 0 {
+            t.push_str(&if tr {
+                format!(", {} yavaş okuma", s.slow_events)
+            } else {
+                format!(", {} slow reads", s.slow_events)
+            });
+        }
+        let map = s.map_path.display();
+        t.push_str(&if tr {
+            format!(". Harita: {}.", map)
+        } else {
+            format!(". Map: {}.", map)
+        });
+        if s.complete() {
+            t.push_str(if tr {
+                " Kaynak listesine eklendi ve seçildi; şimdi taratabilirsiniz."
+            } else {
+                " It was added to the sources and selected; scan it now."
+            });
+        }
+        t
     }
 
     pub fn btn_start_scan(self) -> &'static str {

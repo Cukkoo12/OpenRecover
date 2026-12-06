@@ -3,10 +3,10 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use openrecover::core::device::{
-    enumerate_devices, inspect_image_file, is_same_volume, locate_folder, open_device_reader,
-    volume_read_blocked,
+    enumerate_devices, inspect_image_file, is_same_volume, locate_folder, open_device_for_imaging,
+    open_device_reader, volume_read_blocked,
 };
-use openrecover::core::imaging::create_image;
+use openrecover::core::imaging::{create_image, ImageOptions};
 use openrecover::core::lost_partitions::{as_devices, find_lost_partitions, probe_at};
 use openrecover::core::ptbackup::backup_partition_table;
 use openrecover::core::recover::{recover_entries_with, RecoverOptions};
@@ -48,7 +48,7 @@ fn print_usage() {
     println!("  openrecover-cli find-partitions phys:1");
     println!("  openrecover-cli scan phys:1 --at 1048576 --out D:\\Lost_Partition");
     println!("  openrecover-cli scan E: --mode carve --types photos,media --out D:\\Photos");
-    println!("  openrecover-cli image phys:1 E:\\failing_disk.img");
+    println!("  openrecover-cli image phys:1 E:\\failing_disk.img --retries 3");
 }
 
 fn fail(msg: &str, code: i32) -> ! {
@@ -180,7 +180,27 @@ fn backup_table_cmd(src: &str, out: &str, search: bool) {
     println!("Sectors: {}", b.sectors.display());
 }
 
-fn image_cmd(src: &str, out: &str) {
+fn image_cmd(args: &[String]) {
+    let (src, out) = (&args[2], &args[3]);
+    let mut opts = ImageOptions::default();
+    let mut i = 4;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--retries" if i + 1 < args.len() => {
+                opts.retries = args[i + 1]
+                    .parse()
+                    .unwrap_or_else(|_| fail("--retries needs a number", 1));
+                i += 1;
+            }
+            "--resume" => opts.resume = true,
+            "--force" => opts.force = true,
+            other => fail(&format!("Unknown image option: {}", other), 1),
+        }
+        i += 1;
+    }
+    if opts.resume && opts.force {
+        fail("--resume and --force cannot be used together", 1);
+    }
     let source = resolve_source(src, true);
     let out = PathBuf::from(out);
     let out_dir = out.parent().map(PathBuf::from).unwrap_or_default();
@@ -193,30 +213,70 @@ fn image_cmd(src: &str, out: &str) {
             3,
         );
     }
-    let dev = open_device_reader(&source).unwrap_or_else(|e| fail(&e.to_string(), 2));
+    let dev = open_device_for_imaging(&source).unwrap_or_else(|e| fail(&e.to_string(), 2));
     println!("Imaging {} -> {}", source.display_name, out.display());
+    println!(
+        "Map file: {}",
+        openrecover::core::imaging::map_path(&out).display()
+    );
     let cancel = AtomicBool::new(false);
-    let sum = create_image(dev.as_ref(), &out, &cancel, &mut |done, total, bad| {
+    let mut announced_resume = false;
+    let sum = create_image(dev.as_ref(), &out, &opts, &cancel, &mut |p| {
+        if p.resumed && !announced_resume {
+            announced_resume = true;
+            eprintln!(
+                "Continuing an earlier run: {} already copied, {} marked unreadable",
+                format_bytes(p.good_bytes),
+                format_bytes(p.bad_bytes)
+            );
+        }
+        let pass = match p.pass {
+            1 => "1/3 copy".to_string(),
+            2 => "2/3 skipped areas".to_string(),
+            _ => format!("3/3 retry {}/{}", p.retry_round, p.retries),
+        };
         eprint!(
-            "\r  {:>5.1}% | {} / {} | unreadable sectors={}   ",
-            done as f64 * 100.0 / total.max(1) as f64,
-            format_bytes(done),
-            format_bytes(total),
-            bad
+            "\r  pass {} | good {} | bad {} | left {} | {}/s | {} slow   ",
+            pass,
+            format_bytes(p.good_bytes),
+            format_bytes(p.bad_bytes),
+            format_bytes(p.remaining_bytes),
+            format_bytes(p.speed_bps as u64),
+            p.slow_events
         );
     })
-    .unwrap_or_else(|e| fail(&e.to_string(), 2));
+    .unwrap_or_else(|e| {
+        eprintln!();
+        fail(&e.to_string(), 2)
+    });
     eprintln!();
     println!(
-        "Image written: {} ({}) in {:.1}s, unreadable sectors: {}",
+        "Image {}: {} in {:.1}s",
+        if sum.complete() {
+            "finished"
+        } else {
+            "stopped (partial)"
+        },
         out.display(),
-        format_bytes(sum.bytes_written),
-        sum.elapsed_secs,
+        sum.elapsed_secs
+    );
+    println!(
+        "  read: {} of {}   unreadable: {} ({} sectors, zeros in the image)",
+        format_bytes(sum.good_bytes),
+        format_bytes(sum.total_bytes),
+        format_bytes(sum.bad_bytes),
         sum.unreadable_sectors
     );
-    if let Some(log) = &sum.bad_sector_log {
-        println!("Bad sector list: {}", log.display());
+    if sum.remaining_bytes > 0 {
+        println!(
+            "  not read yet: {}; run the same command again to continue",
+            format_bytes(sum.remaining_bytes)
+        );
     }
+    if sum.slow_events > 0 {
+        println!("  slow reads: {} (listed in the map)", sum.slow_events);
+    }
+    println!("  map: {}", sum.map_path.display());
 }
 
 fn scan_cmd(args: &[String]) {
@@ -509,7 +569,7 @@ fn main() {
         Some("backup-table") if args.len() >= 4 => {
             backup_table_cmd(&args[2], &args[3], args.iter().any(|a| a == "--search"))
         }
-        Some("image") if args.len() >= 4 => image_cmd(&args[2], &args[3]),
+        Some("image") if args.len() >= 4 => image_cmd(&args),
         _ => print_usage(),
     }
 }

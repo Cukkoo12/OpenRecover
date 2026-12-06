@@ -93,7 +93,7 @@ OpenRecover; tamamen Pure Rust ile geliştirilmiş, %100 çevrimdışı çalış
 - Kurtarma öncesi canlı önizleme, tarih/boyut/ada göre sıralama, taramayı kaydetme ve açma
 - CSV kurtarma raporu; taranan diskin üzerine asla yazmaz
 - Dahili komut satırı aracı (`openrecover-cli`)
-- Türkçe ve İngilizce arayüz (`TR | EN`)
+- 7 dilde arayüz: Türkçe, İngilizce, Almanca, İspanyolca, Portekizce (Brezilya), Fransızca, Rusça
 
 ---
 

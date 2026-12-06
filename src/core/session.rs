@@ -25,33 +25,33 @@ pub struct ScanSession {
     pub entries: Vec<RecoveredEntry>,
 }
 
-fn bad(msg: &str) -> io::Error {
+pub(crate) fn bad(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.to_string())
 }
 
-struct Enc<W: Write>(W);
+pub(crate) struct Enc<W: Write>(pub(crate) W);
 
 impl<W: Write> Enc<W> {
-    fn u8(&mut self, v: u8) -> io::Result<()> {
+    pub(crate) fn u8(&mut self, v: u8) -> io::Result<()> {
         self.0.write_all(&[v])
     }
-    fn u32(&mut self, v: u32) -> io::Result<()> {
+    pub(crate) fn u32(&mut self, v: u32) -> io::Result<()> {
         self.0.write_all(&v.to_le_bytes())
     }
-    fn u64(&mut self, v: u64) -> io::Result<()> {
+    pub(crate) fn u64(&mut self, v: u64) -> io::Result<()> {
         self.0.write_all(&v.to_le_bytes())
     }
-    fn bool(&mut self, v: bool) -> io::Result<()> {
+    pub(crate) fn bool(&mut self, v: bool) -> io::Result<()> {
         self.u8(u8::from(v))
     }
-    fn bytes(&mut self, v: &[u8]) -> io::Result<()> {
+    pub(crate) fn bytes(&mut self, v: &[u8]) -> io::Result<()> {
         self.u64(v.len() as u64)?;
         self.0.write_all(v)
     }
-    fn str(&mut self, v: &str) -> io::Result<()> {
+    pub(crate) fn str(&mut self, v: &str) -> io::Result<()> {
         self.bytes(v.as_bytes())
     }
-    fn opt_u64(&mut self, v: Option<u64>) -> io::Result<()> {
+    pub(crate) fn opt_u64(&mut self, v: Option<u64>) -> io::Result<()> {
         match v {
             Some(x) => {
                 self.u8(1)?;
@@ -62,28 +62,28 @@ impl<W: Write> Enc<W> {
     }
 }
 
-struct Dec<R: Read>(R);
+pub(crate) struct Dec<R: Read>(pub(crate) R);
 
 impl<R: Read> Dec<R> {
-    fn u8(&mut self) -> io::Result<u8> {
+    pub(crate) fn u8(&mut self) -> io::Result<u8> {
         let mut b = [0u8; 1];
         self.0.read_exact(&mut b)?;
         Ok(b[0])
     }
-    fn u32(&mut self) -> io::Result<u32> {
+    pub(crate) fn u32(&mut self) -> io::Result<u32> {
         let mut b = [0u8; 4];
         self.0.read_exact(&mut b)?;
         Ok(u32::from_le_bytes(b))
     }
-    fn u64(&mut self) -> io::Result<u64> {
+    pub(crate) fn u64(&mut self) -> io::Result<u64> {
         let mut b = [0u8; 8];
         self.0.read_exact(&mut b)?;
         Ok(u64::from_le_bytes(b))
     }
-    fn bool(&mut self) -> io::Result<bool> {
+    pub(crate) fn bool(&mut self) -> io::Result<bool> {
         Ok(self.u8()? != 0)
     }
-    fn bytes(&mut self) -> io::Result<Vec<u8>> {
+    pub(crate) fn bytes(&mut self) -> io::Result<Vec<u8>> {
         let len = self.u64()?;
         if len > 1 << 30 {
             return Err(bad("field too large"));
@@ -92,10 +92,10 @@ impl<R: Read> Dec<R> {
         self.0.read_exact(&mut v)?;
         Ok(v)
     }
-    fn str(&mut self) -> io::Result<String> {
+    pub(crate) fn str(&mut self) -> io::Result<String> {
         String::from_utf8(self.bytes()?).map_err(|_| bad("invalid text"))
     }
-    fn opt_u64(&mut self) -> io::Result<Option<u64>> {
+    pub(crate) fn opt_u64(&mut self) -> io::Result<Option<u64>> {
         Ok(if self.u8()? == 1 {
             Some(self.u64()?)
         } else {
@@ -175,7 +175,7 @@ fn health_from(c: u8) -> io::Result<FileHealth> {
         _ => return Err(bad("unknown health code")),
     })
 }
-fn category_code(v: FileCategory) -> u8 {
+pub(crate) fn category_code(v: FileCategory) -> u8 {
     match v {
         FileCategory::All => 0,
         FileCategory::Images => 1,
@@ -186,7 +186,7 @@ fn category_code(v: FileCategory) -> u8 {
         FileCategory::Other => 6,
     }
 }
-fn category_from(c: u8) -> io::Result<FileCategory> {
+pub(crate) fn category_from(c: u8) -> io::Result<FileCategory> {
     Ok(match c {
         0 => FileCategory::All,
         1 => FileCategory::Images,

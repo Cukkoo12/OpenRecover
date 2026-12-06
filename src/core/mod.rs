@@ -10,6 +10,7 @@ pub mod ntfs;
 pub mod ptbackup;
 pub mod recover;
 pub mod recycle;
+pub mod resume;
 pub mod session;
 pub mod shadow;
 pub mod types;
@@ -162,12 +163,38 @@ pub fn run_scan_with(
     cancel: &AtomicBool,
     progress_cb: &mut dyn FnMut(ScanEvent),
 ) -> ScanEvent {
+    run_scan_resumable(device, mode, opts, None, cancel, progress_cb)
+}
+
+/// [`run_scan_with`] that saves the deep scan's progress in `resume.dir` as it
+/// goes (see [`resume`]) and, with `resume.resume`, continues from the
+/// checkpoint of an earlier run of the same scan instead of starting over. The
+/// checkpoint is removed when the scan completes; when it is cancelled or
+/// stops on a read error it stays, and a warning says so.
+pub fn run_scan_resumable(
+    device: &DeviceInfo,
+    mode: ScanMode,
+    opts: &ScanOptions,
+    resume: Option<&resume::ResumeConfig>,
+    cancel: &AtomicBool,
+    progress_cb: &mut dyn FnMut(ScanEvent),
+) -> ScanEvent {
     background_priority();
     let started = Instant::now();
     let dev = match open_device_reader(device) {
         Ok(d) => d,
         Err(e) => return ScanEvent::Failed(e.to_string()),
     };
+
+    // Checkpoints only matter for the long part, the deep scan.
+    let resume = resume.filter(|_| mode != ScanMode::QuickTree && resume::checkpointable(device));
+    let fingerprint = resume.map_or(0, |_| resume::fingerprint(device, dev.as_ref()));
+    let mut loaded = resume
+        .filter(|c| c.resume)
+        .and_then(|c| resume::load(&c.dir, device, fingerprint, mode, opts));
+    // A combined scan's file-system part is not repeated: its results were saved.
+    let prior_fs = loaded.as_mut().and_then(|l| l.fs.take());
+    let prior_elapsed = loaded.as_ref().map_or(0.0, |l| l.prior_elapsed);
 
     let fs_kind = if device.fs_kind != FileSystemKind::Unknown {
         device.fs_kind
@@ -184,8 +211,13 @@ pub fn run_scan_with(
 
     let mut all_entries: Vec<RecoveredEntry> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
+    let fs_done = prior_fs.is_some();
+    if let Some(s) = prior_fs {
+        all_entries = s.entries;
+        warnings = s.warnings;
+    }
 
-    if matches!(mode, ScanMode::QuickTree | ScanMode::Combined) {
+    if !fs_done && matches!(mode, ScanMode::QuickTree | ScanMode::Combined) {
         if let Some(res) = scan_filesystem(
             &dev,
             fs_kind,
@@ -249,7 +281,7 @@ pub fn run_scan_with(
         }
     }
 
-    if let (Some(root), false) = (shadow_root, opts.include_existing) {
+    if let (Some(root), false, false) = (shadow_root, opts.include_existing, fs_done) {
         progress_cb(ScanEvent::Progress {
             stage: "Comparing".to_string(),
             fraction: 1.0,
@@ -266,7 +298,9 @@ pub fn run_scan_with(
     }
 
     // Emptied Recycle Bin: "$RAB12CD.jpg" -> "_RecycleBin/C/Users/.../holiday.jpg".
-    recycle::restore_recycle_bin_names(dev.as_ref(), &mut all_entries);
+    if !fs_done {
+        recycle::restore_recycle_bin_names(dev.as_ref(), &mut all_entries);
+    }
 
     if matches!(mode, ScanMode::DeepCarve | ScanMode::Combined) {
         let alloc = if opts.free_space_only {
@@ -281,7 +315,74 @@ pub fn run_scan_with(
         } else {
             None
         };
-        match carver::scan_carve_masked(&dev, opts, alloc.as_ref(), cancel, progress_cb) {
+        // Progress is saved from here on. A failed save never stops the scan.
+        // (Not when cancelled before this point: the file-system part is then incomplete.)
+        let mut writer = resume
+            .filter(|_| !cancel.load(std::sync::atomic::Ordering::Relaxed))
+            .map(|cfg| {
+                let mut w = resume::Writer::new(
+                    cfg,
+                    device,
+                    fingerprint,
+                    mode,
+                    opts,
+                    dev.total_size(),
+                    prior_elapsed + started.elapsed().as_secs_f64(),
+                );
+                if fs_done {
+                    w.set_fs_entries(all_entries.len());
+                }
+                w
+            });
+        let mut seed = loaded.take().map(|l| l.state);
+        let continued = seed.is_some();
+        if seed.is_none() {
+            if let Some(w) = &writer {
+                w.clear();
+            }
+        }
+        if let (Some(w), None, ScanMode::Combined) = (writer.as_mut(), &seed, mode) {
+            let saved = w.save_fs_stage(
+                device,
+                prior_elapsed + started.elapsed().as_secs_f64(),
+                &warnings,
+                &all_entries,
+            );
+            if saved.is_err() {
+                // Without the file-system results a checkpoint is not usable.
+                writer = None;
+            }
+        }
+        let mut saved = continued;
+        let mut save = |state: &carver::CarveState| {
+            if let Some(w) = &writer {
+                saved |= w.save_carve(state).is_ok();
+            }
+        };
+        let interval = resume.map_or(Default::default(), |c| c.interval);
+        let carve = carver::scan_carve_resumable(
+            &dev,
+            opts,
+            alloc.as_ref(),
+            cancel,
+            progress_cb,
+            seed.take(),
+            writer
+                .as_ref()
+                .map(|_| (interval, &mut save as &mut dyn FnMut(&carver::CarveState))),
+        );
+        let stopped_early = cancel.load(std::sync::atomic::Ordering::Relaxed) || carve.is_err();
+        if let Some(w) = &writer {
+            if !stopped_early {
+                w.clear();
+            } else if saved {
+                warnings.push(
+                    "Deep scan stopped early (progress saved): scan the same source again with the same settings to continue where it left off (CLI: --resume)."
+                        .to_string(),
+                );
+            }
+        }
+        match carve {
             Ok((mut e, mut w)) => {
                 let dropped = drop_carved_duplicates(&all_entries, &mut e);
                 if dropped > 0 {
@@ -307,7 +408,7 @@ pub fn run_scan_with(
 
     ScanEvent::Finished {
         entries: all_entries,
-        elapsed_secs: started.elapsed().as_secs_f64(),
+        elapsed_secs: prior_elapsed + started.elapsed().as_secs_f64(),
         warnings,
     }
 }

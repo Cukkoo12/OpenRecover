@@ -19,7 +19,7 @@ use crate::core::types::{
     format_bytes, format_date, local_utc_offset_secs, BusKind, DeviceInfo, FileCategory,
     FileHealth, RecoverEvent, RecoverSummary, RecoveredEntry, ScanEvent, ScanMode, ScanOptions,
 };
-use crate::core::{run_scan_with, FolderNode};
+use crate::core::{resume, run_scan_resumable, FolderNode};
 use crate::i18n::Lang;
 use crate::ui::thumbs::{self, Thumb, ThumbLoader};
 
@@ -225,7 +225,13 @@ pub struct OpenRecoverApp {
     // Scan state
     scanning: bool,
     scan_cancel: Arc<AtomicBool>,
+    /// Set by the scan thread when it has returned (and saved its progress).
+    scan_done: Arc<AtomicBool>,
     scan_rx: Option<mpsc::Receiver<ScanEvent>>,
+    /// Where interrupted deep scans are saved so they can be continued.
+    resume_dir: Option<PathBuf>,
+    /// An unfinished scan of the chosen source: continue it or start over?
+    resume_offer: Option<(DeviceInfo, resume::CheckpointInfo)>,
     scan_stage: String,
     scan_fraction: f32,
     scan_found: usize,
@@ -356,6 +362,14 @@ impl OpenRecoverApp {
             }
         }
 
+        // Old checkpoints go; a scan left unfinished is pointed out on the home screen.
+        let resume_dir = resume::state_dir();
+        let home_notice = resume_dir.as_deref().and_then(|dir| {
+            resume::cleanup_old(dir, resume::MAX_AGE);
+            let c = resume::list(dir).into_iter().next()?;
+            Some(initial_lang.resume_home_notice(&c.device_name, resume::percent(c.fraction)))
+        });
+
         Self {
             lang: initial_lang,
             is_admin: is_elevated(),
@@ -378,7 +392,10 @@ impl OpenRecoverApp {
 
             scanning: false,
             scan_cancel: Arc::new(AtomicBool::new(false)),
+            scan_done: Arc::new(AtomicBool::new(true)),
             scan_rx: None,
+            resume_dir,
+            resume_offer: None,
             scan_stage: String::new(),
             scan_fraction: 0.0,
             scan_found: 0,
@@ -431,7 +448,7 @@ impl OpenRecoverApp {
             pending_folder: None,
             part_rx: None,
             part_parent: None,
-            home_notice: None,
+            home_notice,
             img_rx: None,
             img_out: None,
             img_bad_bytes: 0,
@@ -516,7 +533,71 @@ impl OpenRecoverApp {
             self.snapshot_offer = Some(device);
             return;
         }
-        self.start_scan_on(ctx, device);
+        self.begin_scan(ctx, device);
+    }
+
+    /// Starts the scan, after asking whether to continue an unfinished one of
+    /// the same source, mode and settings.
+    fn begin_scan(&mut self, ctx: &egui::Context, device: DeviceInfo) {
+        if let Some(dir) = &self.resume_dir {
+            let found = resume::probe(dir, &device, self.scan_mode, &self.scan_options());
+            if let Some(info) = found {
+                self.resume_offer = Some((device, info));
+                return;
+            }
+        }
+        self.start_scan_on(ctx, device, false);
+    }
+
+    /// The question shown when an unfinished scan of the source exists.
+    fn render_resume_offer(&mut self, ctx: &egui::Context) {
+        let Some((_, info)) = &self.resume_offer else {
+            return;
+        };
+        let (percent, found) = (resume::percent(info.fraction), info.found);
+        let saved = format_date(info.saved_unix as i64, self.utc_offset);
+        let body = self
+            .lang
+            .resume_body(&info.device_name, percent, found, &saved);
+        let (mut cont, mut over, mut cancel) = (false, false, false);
+        egui::Window::new(self.lang.resume_title())
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_max_width(460.0);
+                ui.label(RichText::new(body).size(12.5).color(TEXT_SEC));
+                ui.add_space(12.0);
+                ui.horizontal_wrapped(|ui| {
+                    if primary_cta_button(
+                        ui,
+                        true,
+                        &self.lang.resume_continue(percent, found),
+                        ACCENT,
+                        Vec2::new(300.0, 34.0),
+                    )
+                    .clicked()
+                    {
+                        cont = true;
+                    }
+                    if subtle_button(ui, self.lang.resume_start_over()).clicked() {
+                        over = true;
+                    }
+                    if subtle_button(ui, self.lang.resume_cancel()).clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if cont || over {
+            if let Some((device, info)) = self.resume_offer.take() {
+                if over {
+                    info.discard();
+                }
+                self.start_scan_on(ctx, device, cont);
+            }
+        } else if cancel {
+            self.resume_offer = None;
+        }
     }
 
     /// Takes the temporary shadow copy the user agreed to, on a worker
@@ -543,7 +624,7 @@ impl OpenRecoverApp {
         };
         self.snapshot_rx = None;
         match result {
-            Ok(snap) => self.start_scan_on(ctx, snap),
+            Ok(snap) => self.start_scan_on(ctx, snap, false),
             Err((device, e)) => {
                 self.scan_error = Some(self.lang.volume_blocked_failed(
                     device.mount_point.as_deref().unwrap_or(""),
@@ -614,15 +695,30 @@ impl OpenRecoverApp {
         }
     }
 
-    fn start_scan_on(&mut self, ctx: &egui::Context, device: DeviceInfo) {
-        let mode = self.scan_mode;
-        let opts = ScanOptions {
+    fn scan_options(&self) -> ScanOptions {
+        ScanOptions {
             include_existing: self.include_existing,
             carve_categories: (self.carve_categories.len() < FileCategory::CARVABLE.len())
                 .then(|| self.carve_categories.clone()),
             free_space_only: self.free_space_only && self.scan_mode != ScanMode::QuickTree,
             index_names: self.index_names && self.scan_mode != ScanMode::DeepCarve,
-        };
+        }
+    }
+
+    /// Runs the scan on a worker thread. `resume`: continue the saved scan of
+    /// this source instead of starting over.
+    fn start_scan_on(&mut self, ctx: &egui::Context, device: DeviceInfo, resume: bool) {
+        let mode = self.scan_mode;
+        let opts = self.scan_options();
+        let resume_cfg = self
+            .resume_dir
+            .clone()
+            .filter(|_| mode != ScanMode::QuickTree && resume::checkpointable(&device))
+            .map(|dir| resume::ResumeConfig {
+                dir,
+                resume,
+                interval: resume::DEFAULT_INTERVAL,
+            });
 
         self.show_home = false;
         self.scanning = true;
@@ -655,6 +751,8 @@ impl OpenRecoverApp {
 
         let cancel = Arc::new(AtomicBool::new(false));
         self.scan_cancel = Arc::clone(&cancel);
+        let done = Arc::new(AtomicBool::new(false));
+        self.scan_done = Arc::clone(&done);
         let (tx, rx) = mpsc::channel();
         self.scan_rx = Some(rx);
         let ctx_clone = ctx.clone();
@@ -662,10 +760,18 @@ impl OpenRecoverApp {
         std::thread::spawn(move || {
             // No per-event wake-up: the scanning view repaints at BUSY_FRAME pace and
             // drains the channel each frame. Only the final event wakes the UI.
-            let final_ev = run_scan_with(&device, mode, &opts, &cancel, &mut |ev| {
-                let _ = tx.send(ev);
-            });
+            let final_ev = run_scan_resumable(
+                &device,
+                mode,
+                &opts,
+                resume_cfg.as_ref(),
+                &cancel,
+                &mut |ev| {
+                    let _ = tx.send(ev);
+                },
+            );
             let _ = tx.send(final_ev);
+            done.store(true, Ordering::Release);
             ctx_clone.request_repaint();
         });
     }
@@ -1472,6 +1578,16 @@ impl OpenRecoverApp {
 
 impl eframe::App for OpenRecoverApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Closing during a scan: let it save where it got to (a few seconds at most).
+        if self.scanning && !self.scan_done.load(Ordering::Acquire) {
+            self.scan_cancel.store(true, Ordering::Relaxed);
+            for _ in 0..80 {
+                if self.scan_done.load(Ordering::Acquire) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
         // Temporary shadow copies taken for BitLocker volumes are ours to remove.
         shadow::delete_temp_snapshots();
     }
@@ -1490,6 +1606,7 @@ impl eframe::App for OpenRecoverApp {
         self.poll_shadows();
         self.poll_snapshot(ctx);
         self.render_snapshot_offer(ctx);
+        self.render_resume_offer(ctx);
         if self.scanning || self.recovering {
             // Single, capped heartbeat that drives progress polling and all busy animations.
             ctx.request_repaint_after(BUSY_FRAME);

@@ -1346,14 +1346,60 @@ fn classify_zip(dev: &dyn BlockDevice, start: u64, size: u64) -> (&'static str, 
 /// Where a fragmented file continues: its first `first_len` bytes are at the hit
 /// offset, the remaining `size - first_len` bytes at `second_off`.
 #[derive(Clone, Copy, Debug)]
-struct Frag {
-    first_len: u64,
-    second_off: u64,
+pub(crate) struct Frag {
+    pub(crate) first_len: u64,
+    pub(crate) second_off: u64,
 }
 
 /// A signature hit found by a worker: offset, extension, folder label, carved
 /// size (both fragments when fragmented) and the second fragment, if any.
-type Hit = (u64, &'static str, &'static str, u64, Option<Frag>);
+pub(crate) type Hit = (u64, &'static str, &'static str, u64, Option<Frag>);
+
+/// A deep scan's progress, for resuming it later: every byte before
+/// `next_offset` has been searched, and `hits` are the (already filtered)
+/// signature hits that start there. Hits are kept raw, not as entries, so a
+/// file that runs across `next_offset` still hides the hits nested in its
+/// unsearched part when the scan continues.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CarveState {
+    pub(crate) next_offset: u64,
+    pub(crate) hits: Vec<Hit>,
+}
+
+/// Blocks finished so far, in any order, reduced to the contiguous prefix of
+/// the device that is completely searched.
+struct Tracker {
+    next: u64,
+    done: std::collections::BTreeMap<u64, u64>,
+    hits: Vec<Hit>,
+}
+
+impl Tracker {
+    fn finish(&mut self, off: u64, len: u64) {
+        self.done.insert(off, len);
+        while let Some(len) = self.done.remove(&self.next) {
+            self.next += len;
+        }
+    }
+
+    /// The state that is safe to resume from right now.
+    fn snapshot(&self, step: usize) -> CarveState {
+        let next = self.next;
+        let hits = self.hits.iter().filter(|h| h.0 < next).copied().collect();
+        CarveState {
+            next_offset: next,
+            hits: select_hits(hits, step),
+        }
+    }
+}
+
+fn lock_tracker(t: &Mutex<Tracker>) -> std::sync::MutexGuard<'_, Tracker> {
+    t.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Called with the state to save, on a timer while the scan runs and once more
+/// when it stops early.
+pub(crate) type SaveState<'a> = (std::time::Duration, &'a mut dyn FnMut(&CarveState));
 
 /// Cluster size the carver assumes at `off`: the volume's own when the
 /// allocation map knows it, else 4096.
@@ -1785,31 +1831,57 @@ pub fn scan_carve_masked(
     cancel: &AtomicBool,
     progress_cb: &mut dyn FnMut(ScanEvent),
 ) -> io::Result<(Vec<RecoveredEntry>, Vec<String>)> {
+    scan_carve_resumable(dev, opts, alloc, cancel, progress_cb, None, None)
+}
+
+/// [`scan_carve_masked`] that can continue from a [`CarveState`] saved by an
+/// earlier run and hands its own state to `save` while it goes (and when it is
+/// cancelled or hits a read error), so the result is the same as an
+/// uninterrupted scan however often it was stopped.
+pub(crate) fn scan_carve_resumable(
+    dev: &Arc<dyn BlockDevice>,
+    opts: &ScanOptions,
+    alloc: Option<&AllocMap>,
+    cancel: &AtomicBool,
+    progress_cb: &mut dyn FnMut(ScanEvent),
+    resume: Option<CarveState>,
+    mut save: Option<SaveState<'_>>,
+) -> io::Result<(Vec<RecoveredEntry>, Vec<String>)> {
     let allow = |ext: &str| opts.carves_ext(ext);
     let allow: &(dyn Fn(&str) -> bool + Sync) = &allow;
     let total = dev.total_size();
     let step = dev.sector_size().max(512) as usize;
     let workers = carve_workers();
 
-    let scanned = AtomicU64::new(0);
-    let hit_count = AtomicUsize::new(0);
+    // A saved state past the end (the device shrank) does not belong to it.
+    let resume = resume.filter(|r| r.next_offset <= total);
+    let start = resume.as_ref().map_or(0, |r| r.next_offset);
+    let scanned = AtomicU64::new(start);
+    let hit_count = AtomicUsize::new(resume.as_ref().map_or(0, |r| r.hits.len()));
+    let tracker = Mutex::new(Tracker {
+        next: start,
+        done: Default::default(),
+        hits: resume.map(|r| r.hits).unwrap_or_default(),
+    });
     let read_error: Mutex<Option<io::Error>> = Mutex::new(None);
     // Bounded queue caps memory at roughly (2 * workers + 1) blocks in flight.
     let (block_tx, block_rx) = mpsc::sync_channel::<(u64, Vec<u8>)>(workers);
     let block_rx = Mutex::new(block_rx);
     let dev_ref: &dyn BlockDevice = dev.as_ref();
 
-    let mut hits: Vec<Hit> = std::thread::scope(|s| {
+    std::thread::scope(|s| {
         let read_error = &read_error;
         let scanned_ref = &scanned;
+        let tracker_ref = &tracker;
         s.spawn(move || {
             crate::core::background_priority();
-            let mut offset = 0u64;
+            let mut offset = start;
             while offset < total && !cancel.load(Ordering::Relaxed) {
                 let read_len = SCAN_BLOCK.min((total - offset) as usize);
                 // A block holding only live files has nothing to find: skip the read.
                 if alloc.is_some_and(|m| m.all_used(offset, read_len as u64)) {
                     scanned_ref.fetch_add(read_len as u64, Ordering::Relaxed);
+                    lock_tracker(tracker_ref).finish(offset, read_len as u64);
                     offset += read_len as u64;
                     continue;
                 }
@@ -1836,9 +1908,9 @@ pub fn scan_carve_masked(
         let handles: Vec<_> = (0..workers)
             .map(|_| {
                 let (block_rx, scanned, hit_count) = (&block_rx, &scanned, &hit_count);
+                let tracker = &tracker;
                 s.spawn(move || {
                     crate::core::background_priority();
-                    let mut local = Vec::new();
                     loop {
                         // A poisoned lock still holds a usable receiver.
                         let msg = block_rx
@@ -1865,12 +1937,18 @@ pub fn scan_carve_masked(
                             )
                         }))
                         .is_ok();
-                        if ok {
-                            local.append(&mut block_hits);
+                        {
+                            let mut t = lock_tracker(tracker);
+                            if ok {
+                                t.hits.append(&mut block_hits);
+                            }
+                            // A block cut short by cancelling is searched again on resume.
+                            if !cancel.load(Ordering::Relaxed) {
+                                t.finish(off, buf.len() as u64);
+                            }
                         }
                         scanned.fetch_add(buf.len() as u64, Ordering::Relaxed);
                     }
-                    local
                 })
             })
             .collect();
@@ -1884,16 +1962,41 @@ pub fn scan_carve_masked(
                 detail: format!("{}/{} MB", done / (1024 * 1024), total / (1024 * 1024)),
             });
         };
+        // Saving takes time: never spend more than ~5% of the scan on it.
+        let mut saved_at = start;
+        let mut last_save = std::time::Instant::now();
+        let mut wait = save.as_ref().map_or_else(Default::default, |s| s.0);
         while !handles.iter().all(|h| h.is_finished()) {
             report(progress_cb);
+            if let Some((every, f)) = save.as_mut() {
+                if last_save.elapsed() >= wait {
+                    let snap = lock_tracker(&tracker).snapshot(step);
+                    if snap.next_offset > saved_at {
+                        let t0 = std::time::Instant::now();
+                        f(&snap);
+                        saved_at = snap.next_offset;
+                        wait = (*every).max(t0.elapsed() * 20);
+                    }
+                    last_save = std::time::Instant::now();
+                }
+            }
             std::thread::sleep(std::time::Duration::from_millis(40));
         }
         report(progress_cb);
-
-        handles
-            .into_iter()
-            .flat_map(|h| h.join().unwrap_or_default())
-            .collect()
+        for h in handles {
+            let _ = h.join();
+        }
+        let stopped = cancel.load(Ordering::Relaxed)
+            || read_error
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_some();
+        if let (true, Some((_, f))) = (stopped, save.as_mut()) {
+            let snap = lock_tracker(&tracker).snapshot(step);
+            if snap.next_offset > saved_at {
+                f(&snap);
+            }
+        }
     });
 
     if let Some(e) = read_error
@@ -1902,7 +2005,7 @@ pub fn scan_carve_masked(
     {
         return Err(e);
     }
-    hits = select_hits(hits, step);
+    let hits = select_hits(std::mem::take(&mut lock_tracker(&tracker).hits), step);
     let mut entries = hits
         .into_iter()
         .enumerate()

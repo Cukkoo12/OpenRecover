@@ -17,6 +17,7 @@ OpenRecover is an open-source, 100% offline data recovery utility for Windows, L
 
 ### 2. Local Disk & File Access
 - **Read-only scanning:** When you select a local storage volume, physical disk, or disk image file (`.img`, `.dd`, `.raw`, `.bin`), OpenRecover reads storage sectors strictly on your local machine in read-only mode to locate recoverable files and generate local previews.
+- **Resume files (local only):** To let an interrupted deep scan continue, OpenRecover saves its progress (the source's name and size, the scan settings and the offsets of the files found so far) in a small file in your per-user app-data folder (`%LOCALAPPDATA%\OpenRecover\resume` on Windows, `~/.local/state/openrecover/resume` on Linux). It never leaves your computer and is deleted when the scan completes, when you choose "Start over", or after 30 days.
 - **User-controlled recovery output:** Recovered files are written solely to the destination folder you explicitly choose on your computer. A built-in same-volume write protection prevents accidentally writing recovered files back onto the scanned source partition.
 - **Administrative privileges (Windows):** Reading raw local volumes (`C:`, `D:`, USB/SD block devices) on Windows requires local Administrator privileges granted through standard Windows UAC only when requested by the user. Disk image files can be scanned without Administrator privileges.
 
@@ -39,6 +40,7 @@ OpenRecover; Windows, Linux ve macOS için MIT Lisansı ile sunulan, açık kayn
 
 ### 2. Yerel Disk ve Dosya Erişimi
 - **Salt-okunur tarama:** Seçtiğiniz yerel disk bölümü, fiziksel sürücü veya disk imajı (`.img`, `.dd`, `.raw`, `.bin`) yalnızca bilgisayarınızda yerel olarak ve salt-okunur biçimde taranır; dosya önizlemeleri cihazınız içinde oluşturulur.
+- **Devam dosyaları (yalnızca yerel):** Yarım kalan bir derin taramanın kaldığı yerden sürdürülebilmesi için OpenRecover ilerlemeyi (kaynağın adı ve boyutu, tarama ayarları ve o ana kadar bulunan dosyaların konumları) kullanıcı başına uygulama verisi klasöründeki küçük bir dosyaya kaydeder (Windows'ta `%LOCALAPPDATA%\OpenRecover\resume`, Linux'ta `~/.local/state/openrecover/resume`). Bu dosya bilgisayarınızdan çıkmaz; tarama bitince, "Baştan başla" dediğinizde ya da 30 gün sonra silinir.
 - **Kullanıcı kontrollü kayıt:** Kurtarılan dosyalar yalnızca kullanıcının açıkça seçtiği hedef klasöre yazılır. Taranan kaynak sürücünün üzerine yazılmasını engelleyen yerleşik koruma kilidi bulunur.
 - **Yönetici izinleri (Windows):** Canlı yerel sürücülerin (`C:`, `D:`, USB/SD blok aygıtları) ham sektörlerini okumak için yalnızca kullanıcının talebi üzerine standart Windows UAC üzerinden yerel Yönetici yetkisi kullanılır. Disk imajları yönetici izni olmadan taranabilir.
 

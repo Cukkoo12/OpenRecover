@@ -255,6 +255,69 @@ impl Lang {
         }
     }
 
+    pub fn resume_title(self) -> &'static str {
+        if self.is_tr() {
+            "Yarım kalmış bir tarama var"
+        } else {
+            "Unfinished scan found"
+        }
+    }
+
+    pub fn resume_body(self, name: &str, percent: u32, found: usize, saved: &str) -> String {
+        if self.is_tr() {
+            format!(
+                "{} için yapılan bir tarama %{} noktasında yarım kalmış ({} dosya bulundu, kayıt: {}).\n\nKaldığı yerden devam edebilir ya da baştan başlayabilirsiniz.",
+                name, percent, found, saved
+            )
+        } else {
+            format!(
+                "A scan of {} stopped at {}% ({} files found so far, saved {}).\n\nContinue where it left off, or start over?",
+                name, percent, found, saved
+            )
+        }
+    }
+
+    pub fn resume_continue(self, percent: u32, found: usize) -> String {
+        if self.is_tr() {
+            format!("Önceki taramaya devam et (%{}, {} dosya)", percent, found)
+        } else {
+            format!(
+                "Continue the previous scan ({}% done, {} files found)",
+                percent, found
+            )
+        }
+    }
+
+    pub fn resume_start_over(self) -> &'static str {
+        if self.is_tr() {
+            "Baştan başla"
+        } else {
+            "Start over"
+        }
+    }
+
+    pub fn resume_cancel(self) -> &'static str {
+        if self.is_tr() {
+            "Vazgeç"
+        } else {
+            "Cancel"
+        }
+    }
+
+    pub fn resume_home_notice(self, name: &str, percent: u32) -> String {
+        if self.is_tr() {
+            format!(
+                "Yarım kalmış bir tarama var: {} (%{}). Bu kaynağı seçip aynı ayarlarla taramayı başlatınca kaldığı yerden devam edebilirsiniz.",
+                name, percent
+            )
+        } else {
+            format!(
+                "An unfinished scan of {} ({}% done) can be continued: select that source and start the scan again with the same settings.",
+                name, percent
+            )
+        }
+    }
+
     pub fn opt_index_names(self) -> &'static str {
         if self.is_tr() {
             "Yalnızca adı kalmış dosyaları da bul (NTFS, ext4)"
@@ -795,6 +858,8 @@ impl Lang {
                     } else {
                         warning.to_string()
                     }
+                } else if warning.starts_with("Deep scan stopped early") {
+                    "Derin tarama erken durdu (ilerleme kaydedildi): aynı kaynağı aynı ayarlarla yeniden taradığınızda kaldığı yerden devam edebilirsiniz.".to_string()
                 } else if warning.starts_with("Free space map unavailable") {
                     "Boş alan haritası okunamadı (bilinmeyen ya da bozuk dosya sistemi); diskin tamamı tarandı.".to_string()
                 } else if let Some(rest) = warning.strip_prefix("Unreadable sectors skipped: ") {

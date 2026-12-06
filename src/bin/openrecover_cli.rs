@@ -10,7 +10,8 @@ use openrecover::core::imaging::create_image;
 use openrecover::core::lost_partitions::{as_devices, find_lost_partitions, probe_at};
 use openrecover::core::ptbackup::backup_partition_table;
 use openrecover::core::recover::{recover_entries_with, RecoverOptions};
-use openrecover::core::run_scan_with;
+use openrecover::core::resume;
+use openrecover::core::run_scan_resumable;
 use openrecover::core::session::save_session;
 use openrecover::core::shadow;
 use openrecover::core::types::{
@@ -29,6 +30,11 @@ fn print_usage() {
     println!("        [--names]  NTFS / ext4: also list names left in folder indexes (data gone)");
     println!("        [--snapshot]  read a drive Windows won't read raw (BitLocker) through a temporary shadow copy");
     println!("        [--verify]  open each recovered file to check it, SHA-256 in the report");
+    println!("        [--resume]  continue an interrupted carve / combined scan of the same drive and options");
+    println!(
+        r"                    (progress is saved every ~30 s under %LOCALAPPDATA%\OpenRecover\resume, or"
+    );
+    println!("                    ~/.local/state/openrecover/resume; not for --snapshot scans; kept for 30 days)");
     println!(
         r"  (<source> can also be a folder such as C:\Users\me\Desktop: its drive is scanned, results limited to it)"
     );
@@ -229,6 +235,7 @@ fn scan_cmd(args: &[String]) {
     let mut opts = ScanOptions::default();
     let mut verify = false;
     let mut snapshot = false;
+    let mut resume_flag = false;
 
     let mut i = 3;
     while i < args.len() {
@@ -259,6 +266,10 @@ fn scan_cmd(args: &[String]) {
             }
             "--verify" => {
                 verify = true;
+                i += 1;
+            }
+            "--resume" => {
+                resume_flag = true;
                 i += 1;
             }
             "--types" if i + 1 < args.len() => {
@@ -346,25 +357,64 @@ fn scan_cmd(args: &[String]) {
         device
     };
 
-    println!("Scanning {} ({:?})...", device.display_name, mode);
-    let cancel = Arc::new(AtomicBool::new(false));
-    let res = run_scan_with(&device, mode, &opts, &cancel, &mut |ev| {
-        if let ScanEvent::Progress {
-            stage,
-            fraction,
-            found_count,
-            detail,
-        } = ev
-        {
+    let resume_cfg = if mode == ScanMode::QuickTree || !resume::checkpointable(&device) {
+        if resume_flag {
             eprintln!(
-                "[{:>12}] {:>5.1}% | found={} | {}",
-                stage,
-                fraction * 100.0,
-                found_count,
-                detail
+                "Note: --resume only applies to carve / combined scans of a drive, not to quick or --snapshot scans."
             );
         }
-    });
+        None
+    } else {
+        resume::ResumeConfig::in_state_dir(resume_flag)
+    };
+    if let Some(cfg) = &resume_cfg {
+        resume::cleanup_old(&cfg.dir, resume::MAX_AGE);
+        match resume::probe(&cfg.dir, &device, mode, &opts) {
+            Some(info) if resume_flag => println!(
+                "Resuming the interrupted scan of {} from {}% ({} files found so far).",
+                info.device_name,
+                resume::percent(info.fraction),
+                info.found
+            ),
+            Some(info) => println!(
+                "An interrupted scan of {} stopped at {}% ({} files found). Add --resume to continue it; this run starts over.",
+                info.device_name,
+                resume::percent(info.fraction),
+                info.found
+            ),
+            None if resume_flag => {
+                println!("No interrupted scan with these options to resume; starting over.")
+            }
+            None => {}
+        }
+    }
+
+    println!("Scanning {} ({:?})...", device.display_name, mode);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let res = run_scan_resumable(
+        &device,
+        mode,
+        &opts,
+        resume_cfg.as_ref(),
+        &cancel,
+        &mut |ev| {
+            if let ScanEvent::Progress {
+                stage,
+                fraction,
+                found_count,
+                detail,
+            } = ev
+            {
+                eprintln!(
+                    "[{:>12}] {:>5.1}% | found={} | {}",
+                    stage,
+                    fraction * 100.0,
+                    found_count,
+                    detail
+                );
+            }
+        },
+    );
 
     let (entries, elapsed_secs, warnings) = match res {
         ScanEvent::Failed(err) => fail(&err, 2),

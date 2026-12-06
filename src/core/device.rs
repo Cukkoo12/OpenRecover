@@ -343,6 +343,15 @@ pub fn detect_filesystem(dev: &dyn BlockDevice) -> FileSystemKind {
     if boot.len() >= 2048 && crate::core::ext4::is_ext_superblock(&boot[1024..2048]) {
         return FileSystemKind::Ext4;
     }
+    // A wiped or damaged primary superblock: ext keeps backups in later groups.
+    // Only for a volume with no partition table / boot signature of its own
+    // (a disk's table must not be taken for a file system), and only after
+    // everything cheaper has said no.
+    let has_table = (boot[510] == 0x55 && boot[511] == 0xAA)
+        || (boot.len() >= 520 && &boot[512..520] == b"EFI PART");
+    if !has_table && crate::core::ext4::has_backup_superblock(dev) {
+        return FileSystemKind::Ext4;
+    }
     // Backup FAT32 detection by BPB signature
     let bytes_per_sec = u16::from_le_bytes([boot[11], boot[12]]);
     let fat_sz16 = u16::from_le_bytes([boot[22], boot[23]]);

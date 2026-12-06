@@ -716,6 +716,20 @@ impl Lang {
             _ => {
                 if let Some(rest) = warning.strip_prefix("NTFS scan note: ") {
                     format!("NTFS tarama notu: {}", rest)
+                } else if let Some(group) =
+                    warning.strip_prefix("Primary superblock damaged; using backup from group ")
+                {
+                    format!(
+                        "Birincil süper blok hasarlı; {} numaralı gruptaki yedek kullanıldı",
+                        group
+                    )
+                } else if let Some(group) = warning
+                    .strip_prefix("Primary group descriptors damaged; using backup from group ")
+                {
+                    format!(
+                        "Birincil grup tanımlayıcıları hasarlı; {} numaralı gruptaki yedek süper blok ve tanımlayıcılar kullanıldı",
+                        group
+                    )
                 } else if let Some(rest) = warning.strip_prefix("ext2/3/4 scan note: ") {
                     format!("ext2/3/4 tarama notu: {}", rest)
                 } else if let Some(rest) = warning.strip_prefix("exFAT scan note: ") {

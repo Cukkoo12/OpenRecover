@@ -56,6 +56,9 @@ struct Opts {
     /// Group descriptor size (32, or 64 and up with the 64bit feature).
     desc: usize,
     meta_bg: bool,
+    /// Room for superblock + descriptor copies in the groups that keep one
+    /// (filled in by [`Img::write_backups`]); not with `meta_bg`.
+    backups: bool,
 }
 
 impl Opts {
@@ -66,6 +69,7 @@ impl Opts {
             groups: 2,
             desc: 32,
             meta_bg: false,
+            backups: false,
         }
     }
 }
@@ -123,10 +127,19 @@ impl Img {
     fn per_desc_block(&self) -> u32 {
         (self.o.bs / self.o.desc) as u32
     }
+    fn gdt_blocks(&self) -> u32 {
+        self.o.groups.div_ceil(self.per_desc_block())
+    }
     /// Blocks before the bitmaps: superblock copy and descriptor block.
     fn pre_blocks(&self, g: u32) -> u32 {
         if !self.o.meta_bg {
-            return if g == 0 { 2 } else { 0 };
+            return if g == 0 {
+                2
+            } else if self.o.backups && sb_in_group(g) {
+                1 + self.gdt_blocks()
+            } else {
+                0
+            };
         }
         u32::from(sb_in_group(g)) + u32::from(g.is_multiple_of(self.per_desc_block()))
     }
@@ -193,6 +206,59 @@ impl Img {
             put_le32(&mut self.d, at + 4, ib);
             put_le32(&mut self.d, at + 8, it);
             put_le16(&mut self.d, at + 0x10, 1);
+        }
+    }
+
+    /// Turns on `metadata_csum` and checksums the superblock and descriptors.
+    fn enable_metadata_csum(&mut self) {
+        let rc = le32(&self.d, 1024 + 0x64) | RO_COMPAT_METADATA_CSUM;
+        put_le32(&mut self.d, 1024 + 0x64, rc);
+        for i in 0..16 {
+            self.d[1024 + 0x68 + i] = 0xA0 + i as u8;
+        }
+        self.seal();
+    }
+
+    /// Recomputes the checksums of the primary superblock and descriptors.
+    fn seal(&mut self) {
+        if le32(&self.d, 1024 + 0x64) & RO_COMPAT_METADATA_CSUM == 0 {
+            return;
+        }
+        let seed = crc32c_raw(!0, &self.d[1024 + 0x68..1024 + 0x78]);
+        for g in 0..self.o.groups {
+            let at = self.desc_pos(g);
+            let mut c = crc32c_raw(seed, &g.to_le_bytes());
+            c = crc32c_raw(c, &self.d[at..at + 0x1E]);
+            c = crc32c_raw(c, &[0, 0]);
+            c = crc32c_raw(c, &self.d[at + 0x20..at + self.o.desc]);
+            put_le16(&mut self.d, at + 0x1E, c as u16);
+        }
+        let c = crc32c_raw(!0, &self.d[1024..1024 + 0x3FC]);
+        put_le32(&mut self.d, 1024 + 0x3FC, c);
+    }
+
+    /// Copies the superblock and the descriptor table into every group that
+    /// keeps a backup (call last: the copies are taken as they are now).
+    fn write_backups(&mut self) {
+        assert!(self.o.backups && !self.o.meta_bg);
+        self.seal();
+        let sb = self.d[1024..2048].to_vec();
+        let gdt: Vec<u8> = (0..self.gdt_blocks())
+            .flat_map(|i| self.block(self.first_data + 1 + i))
+            .collect();
+        for g in 1..self.o.groups {
+            if !sb_in_group(g) {
+                continue;
+            }
+            let mut copy = sb.clone();
+            put_le16(&mut copy, 0x5A, g as u16);
+            if le32(&copy, 0x64) & RO_COMPAT_METADATA_CSUM != 0 {
+                let c = crc32c_raw(!0, &copy[..0x3FC]);
+                put_le32(&mut copy, 0x3FC, c);
+            }
+            let at = self.blk(self.first(g));
+            self.d[at..at + 1024].copy_from_slice(&copy);
+            self.put(self.first(g) + 1, &gdt);
         }
     }
 
@@ -1507,4 +1573,338 @@ fn names_of_an_inline_folder_come_back_from_its_journaled_inode() {
     assert_eq!(e.health, FileHealth::Intact);
     assert_eq!(img.content(e), content);
     assert!(!has(&entries, "docs/keep.txt"));
+}
+
+// ---------------------------------------------------- backup superblocks
+
+/// 1 KiB blocks with the real mke2fs group size (8192 blocks = 8 MiB), four
+/// groups so that groups 1 and 3 both keep a superblock copy.
+fn backup_opts() -> Opts {
+    let mut o = Opts::new(1024);
+    o.bpg = 8192;
+    o.groups = 4;
+    o.backups = true;
+    o
+}
+
+/// A volume with existing files in two groups, a deleted file whose name and
+/// map survive, and one that only the journal remembers. Backups are written.
+fn backup_img(csum: bool) -> Img {
+    let bs = 1024;
+    let mut img = Img::new(backup_opts());
+    img.dir(
+        2,
+        0,
+        &[
+            (2, ".", FT_DIR),
+            (2, "..", FT_DIR),
+            (12, "docs", FT_DIR),
+            (13, "hello.txt", FT_REG),
+            (IPG + 3, "far.txt", FT_REG),
+        ],
+    );
+    let docs = img.dir(
+        12,
+        0,
+        &[
+            (12, ".", FT_DIR),
+            (2, "..", FT_DIR),
+            (30, "gone.txt", FT_REG),
+            (31, "photo.jpg", FT_REG),
+        ],
+    );
+    img.file(13, 0, b"Hello ext4!");
+    img.file(IPG + 3, 1, b"second group");
+    let gone = pattern(3 * bs + 17, 1);
+    let b30 = img.file(30, 0, &gone);
+    let mut photo = vec![0xFF, 0xD8, 0xFF, 0xE0];
+    photo.extend(pattern(2 * bs, 4));
+    let b31 = img.file(31, 0, &photo);
+    let table = img.itable_block_of(31);
+    let alive = img.block(table);
+    img.delete_clear_map(31, b31..b31 + 3);
+    let wiped = img.block(table);
+    img.unlink_entry(docs, "photo.jpg");
+    img.unlink_entry(docs, "gone.txt");
+    img.delete_keep_map(30, b30..b30 + 4);
+    img.add_journal(
+        0,
+        &[(5, vec![(table, alive)]), (6, vec![(table, wiped)])],
+        0,
+    );
+    if csum {
+        img.enable_metadata_csum();
+    }
+    img.write_backups();
+    img
+}
+
+type Listing = Vec<(String, String, u64, String)>;
+
+fn scan_bytes(d: &[u8], existing: bool) -> (Listing, Vec<String>) {
+    let dev: Arc<dyn BlockDevice> = Arc::new(MemDev(d.to_vec()));
+    let (entries, warnings) = crate::core::scan_filesystem(
+        &dev,
+        FileSystemKind::Ext4,
+        existing,
+        true,
+        &AtomicBool::new(false),
+        &mut |_| {},
+    )
+    .expect("ext4 has a scanner")
+    .expect("scan succeeds");
+    let mut list: Listing = entries
+        .iter()
+        .map(|e| {
+            (
+                e.rel_path.clone(),
+                format!("{:?}", e.health),
+                e.size,
+                format!("{:?}", e.source),
+            )
+        })
+        .collect();
+    list.sort();
+    (list, warnings)
+}
+
+fn used_backup(warnings: &[String], group: u32) -> bool {
+    warnings.iter().any(|w| {
+        w.ends_with(&format!("using backup from group {group}")) && w.starts_with("Primary ")
+    })
+}
+
+#[test]
+fn checksums_match_known_values() {
+    // The standard CRC-32C check value (the ext4 form skips the final inversion).
+    assert_eq!(!crc32c_raw(!0, b"123456789"), 0xE306_9283);
+    // CRC-16/MODBUS, the checksum of `uninit_bg` descriptors.
+    assert_eq!(crc16(0xFFFF, b"123456789"), 0x4B37);
+}
+
+#[test]
+fn wiped_primary_superblock_is_replaced_by_a_backup() {
+    for csum in [false, true] {
+        let img = backup_img(csum);
+        let (want, quiet) = scan_bytes(&img.d, true);
+        assert!(
+            quiet.iter().all(|w| !w.starts_with("Primary ")),
+            "{quiet:?}"
+        );
+        // Existing and deleted files all show up on the intact volume.
+        for p in ["hello.txt", "far.txt", "docs/gone.txt", "docs/photo.jpg"] {
+            assert!(want.iter().any(|e| e.0 == p), "{p} in {want:?}");
+        }
+
+        let mut d = img.d.clone();
+        d[1024..2048].fill(0);
+        assert_eq!(
+            detect_filesystem(&MemDev(d.clone())),
+            FileSystemKind::Ext4,
+            "a backup superblock identifies the volume"
+        );
+        let (got, warnings) = scan_bytes(&d, true);
+        assert_eq!(got, want, "csum={csum}");
+        assert!(used_backup(&warnings, 1), "{warnings:?}");
+        assert!(warnings
+            .iter()
+            .any(|w| w == "Primary superblock damaged; using backup from group 1"));
+        // The content of the journal-recovered file is readable too.
+        let dev: Arc<dyn BlockDevice> = Arc::new(MemDev(d.clone()));
+        let (entries, _) = crate::core::scan_filesystem(
+            &dev,
+            FileSystemKind::Ext4,
+            false,
+            false,
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+        .unwrap()
+        .unwrap();
+        let photo = find(&entries, "docs/photo.jpg");
+        assert_eq!(photo.health, FileHealth::Intact);
+        assert_eq!(photo.source, EntrySource::Ext4Journal(31));
+        assert_eq!(
+            read_entry_bytes(&MemDev(d.clone()), photo, usize::MAX)
+                .unwrap()
+                .len(),
+            2 * 1024 + 4
+        );
+
+        // The free-space map comes out the same.
+        assert_eq!(
+            volume_allocation(&MemDev(d)),
+            volume_allocation(&MemDev(img.d.clone()))
+        );
+    }
+}
+
+#[test]
+fn a_garbled_primary_superblock_falls_back_too() {
+    let img = backup_img(true);
+    let (want, _) = scan_bytes(&img.d, true);
+    // Checksum no longer matches (the geometry still looks fine).
+    let mut d = img.d.clone();
+    d[1024 + 0x30] ^= 0x55;
+    let (got, warnings) = scan_bytes(&d, true);
+    assert_eq!(got, want);
+    assert!(used_backup(&warnings, 1), "{warnings:?}");
+    // Without metadata_csum a half-overwritten superblock: the geometry is junk.
+    let img = backup_img(false);
+    let mut d = img.d.clone();
+    d[1024 + 0x20..1024 + 0x30].fill(0xEE);
+    let (got, warnings) = scan_bytes(&d, true);
+    assert_eq!(got, want);
+    assert!(used_backup(&warnings, 1), "{warnings:?}");
+}
+
+#[test]
+fn damaged_primary_descriptors_fall_back_to_the_backup_table() {
+    for csum in [false, true] {
+        let img = backup_img(csum);
+        let (want, _) = scan_bytes(&img.d, true);
+        let gdt = img.blk(img.first_data + 1);
+
+        // Zeroed table.
+        let mut d = img.d.clone();
+        d[gdt..gdt + 1024].fill(0);
+        let (got, warnings) = scan_bytes(&d, true);
+        assert_eq!(got, want, "zeroed table, csum={csum}");
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w == "Primary group descriptors damaged; using backup from group 1"),
+            "{warnings:?}"
+        );
+
+        // Pointers that still point inside the volume, but out of line with
+        // the checksum (only visible with metadata_csum).
+        if csum {
+            let mut d = img.d.clone();
+            let at = gdt + 32; // group 1
+            let ib = le32(&d, at + 4);
+            put_le32(&mut d, at + 4, ib + 1);
+            let (got, warnings) = scan_bytes(&d, true);
+            assert_eq!(got, want);
+            assert!(used_backup(&warnings, 1), "{warnings:?}");
+        }
+
+        // Superblock and table both gone, and the first backup's table too:
+        // the next backup (group 3) is used.
+        let mut d = img.d.clone();
+        d[1024..2048].fill(0);
+        d[gdt..gdt + 1024].fill(0);
+        let g1_table = img.blk(img.first(1) + 1);
+        d[g1_table..g1_table + 1024].fill(0xFF);
+        let (got, warnings) = scan_bytes(&d, true);
+        assert_eq!(got, want, "second backup, csum={csum}");
+        assert!(used_backup(&warnings, 3), "{warnings:?}");
+    }
+}
+
+#[test]
+fn an_intact_volume_does_not_touch_its_backups() {
+    let img = backup_img(true);
+    // Trash every backup: the primary is fine, so nothing is said.
+    let mut d = img.d.clone();
+    for g in [1u32, 3] {
+        let at = img.blk(img.first(g));
+        d[at..at + 2048].fill(0x5A);
+    }
+    let (_, warnings) = scan_bytes(&d, true);
+    assert!(warnings.iter().all(|w| !w.starts_with("Primary ")));
+    // A bad primary with no backup left is what it was before: an error or
+    // whatever the primary gives.
+    d[1024..2048].fill(0);
+    assert_eq!(
+        detect_filesystem(&MemDev(d.clone())),
+        FileSystemKind::Unknown
+    );
+    assert!(Fs::open(&MemDev(d)).is_err());
+}
+
+#[test]
+fn backups_work_for_other_block_sizes_with_the_primary_geometry() {
+    // 4 KiB blocks with small groups (not what mke2fs picks): the damaged
+    // primary still says so, which the probing uses.
+    let mut o = Opts::new(4096);
+    o.groups = 3;
+    o.backups = true;
+    let mut img = Img::new(o);
+    img.dir(
+        2,
+        0,
+        &[
+            (2, ".", FT_DIR),
+            (2, "..", FT_DIR),
+            (13, "hello.txt", FT_REG),
+            (IPG + 3, "far.txt", FT_REG),
+        ],
+    );
+    img.file(13, 0, b"Hello ext4!");
+    img.file(IPG + 3, 1, b"second group");
+    img.write_backups();
+    let (want, _) = scan_bytes(&img.d, true);
+    let gdt = img.blk(1);
+    let mut d = img.d.clone();
+    d[gdt..gdt + 4096].fill(0);
+    let (got, warnings) = scan_bytes(&d, true);
+    assert_eq!(got, want);
+    assert!(used_backup(&warnings, 1), "{warnings:?}");
+    assert!(want.iter().any(|e| e.0 == "far.txt"));
+}
+
+/// Deterministic noise.
+fn noise(n: usize, mut x: u64) -> Vec<u8> {
+    (0..n)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 24) as u8
+        })
+        .collect()
+}
+
+#[test]
+fn random_data_is_not_taken_for_a_volume_with_backups() {
+    // Big enough for the probes of the small block sizes to land inside.
+    assert_eq!(
+        detect_filesystem(&MemDev(noise(48 << 20, 0x1234_5678_9ABC_DEF1))),
+        FileSystemKind::Unknown
+    );
+    assert_eq!(
+        detect_filesystem(&MemDev(vec![0u8; 48 << 20])),
+        FileSystemKind::Unknown
+    );
+    assert!(!has_backup_superblock(&MemDev(noise(
+        48 << 20,
+        0x0F0F_1234_5678_9ABD
+    ))));
+
+    // The magic where a backup would be, but nothing else that fits.
+    let mut d = vec![0u8; 48 << 20];
+    d[8 << 20..(8 << 20) + 1024].copy_from_slice(&noise(1024, 99));
+    let at = (8 << 20) + 56;
+    d[at] = 0x53;
+    d[at + 1] = 0xEF;
+    assert_eq!(detect_filesystem(&MemDev(d)), FileSystemKind::Unknown);
+
+    // A real backup, but the volume starts with a partition table / boot
+    // signature: a disk, not this volume.
+    let img = backup_img(false);
+    let mut d = img.d.clone();
+    d[1024..2048].fill(0);
+    d[510] = 0x55;
+    d[511] = 0xAA;
+    assert_eq!(detect_filesystem(&MemDev(d)), FileSystemKind::Unknown);
+
+    // A backup that belongs to another group number is not one.
+    let mut d = img.d.clone();
+    d[1024..2048].fill(0);
+    let at = img.blk(img.first(1)) + 0x5A;
+    d[at] = 2;
+    let at3 = img.blk(img.first(3)) + 0x5A;
+    d[at3] = 2;
+    assert_eq!(detect_filesystem(&MemDev(d)), FileSystemKind::Unknown);
 }

@@ -16,8 +16,13 @@
 //!    technique). This is what works on current kernels; without a journal
 //!    (ext2, `^has_journal`) nothing of a deleted file is left to find.
 //!
+//! A damaged primary superblock or group descriptor table is survived by
+//! reading a backup copy (groups 1, 3, 5, 7, 9, 25, ... keep one): the backup
+//! is found by probing, checked (magic, group number, geometry, checksum) and
+//! its descriptors are used instead; see [`find_backups`] and [`Fs::open`].
+//!
 //! Not supported: `bigalloc`, encryption (skipped), external journals,
-//! compression, a damaged primary superblock / descriptor table.
+//! compression.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -43,6 +48,7 @@ const INCOMPAT_RECOVER: u32 = 0x4;
 const INCOMPAT_JOURNAL_DEV: u32 = 0x8;
 const INCOMPAT_META_BG: u32 = 0x10;
 const INCOMPAT_64BIT: u32 = 0x80;
+const INCOMPAT_CSUM_SEED: u32 = 0x2000;
 const RO_COMPAT_SPARSE_SUPER: u32 = 0x1;
 const RO_COMPAT_GDT_CSUM: u32 = 0x10;
 const RO_COMPAT_BIGALLOC: u32 = 0x200;
@@ -92,6 +98,66 @@ fn bad(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.to_string())
 }
 
+/// A valid volume this scanner cannot read (the caller must not look for a
+/// backup superblock: it would say the same).
+fn unsupported(msg: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::Unsupported, msg.to_string())
+}
+
+// ----------------------------------------------------------------- checksums
+
+const fn crc32c_table() -> [u32; 256] {
+    let mut t = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut k = 0;
+        while k < 8 {
+            c = if c & 1 != 0 {
+                (c >> 1) ^ 0x82F6_3B78
+            } else {
+                c >> 1
+            };
+            k += 1;
+        }
+        t[i] = c;
+        i += 1;
+    }
+    t
+}
+
+static CRC32C_TABLE: [u32; 256] = crc32c_table();
+
+/// CRC-32C (Castagnoli) the way ext4 uses it: the running value is passed
+/// through as is, with no final inversion.
+fn crc32c_raw(mut crc: u32, data: &[u8]) -> u32 {
+    for &b in data {
+        crc = CRC32C_TABLE[((crc ^ u32::from(b)) & 0xFF) as usize] ^ (crc >> 8);
+    }
+    crc
+}
+
+/// CRC-16 (reflected, polynomial 0x8005) of `uninit_bg` descriptor checksums.
+fn crc16(mut crc: u16, data: &[u8]) -> u16 {
+    for &b in data {
+        crc ^= u16::from(b);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xA001
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    crc
+}
+
+/// Whether the superblock's own checksum holds (always true without
+/// `metadata_csum`).
+fn sb_csum_ok(sb: &[u8]) -> bool {
+    le32(sb, 0x64) & RO_COMPAT_METADATA_CSUM == 0 || crc32c_raw(!0, &sb[..0x3FC]) == le32(sb, 0x3FC)
+}
+
 // ---------------------------------------------------------------- superblock
 
 /// Whether `sb` (the 1024 bytes at offset 1024 of a volume) looks like an
@@ -128,6 +194,10 @@ struct Superblock {
     journal_dev: u32,
     jnl_backup_type: u8,
     jnl_blocks: [u32; 17],
+    uuid: [u8; 16],
+    /// Seed of the metadata checksums.
+    csum_seed: u32,
+    wtime: u32,
 }
 
 fn parse_superblock(b: &[u8]) -> io::Result<Superblock> {
@@ -137,13 +207,17 @@ fn parse_superblock(b: &[u8]) -> io::Result<Superblock> {
     let incompat = le32(b, 0x60);
     let ro_compat = le32(b, 0x64);
     if incompat & INCOMPAT_COMPRESSION != 0 {
-        return Err(bad("ext volumes with compression are not supported"));
+        return Err(unsupported(
+            "ext volumes with compression are not supported",
+        ));
     }
     if incompat & INCOMPAT_JOURNAL_DEV != 0 {
-        return Err(bad("This is an ext external journal device, not a volume"));
+        return Err(unsupported(
+            "This is an ext external journal device, not a volume",
+        ));
     }
     if ro_compat & RO_COMPAT_BIGALLOC != 0 {
-        return Err(bad("ext4 bigalloc volumes are not supported yet"));
+        return Err(unsupported("ext4 bigalloc volumes are not supported yet"));
     }
     let block_size = 1024u64 << le32(b, 24);
     let blocks_per_group = u64::from(le32(b, 0x20));
@@ -181,6 +255,13 @@ fn parse_superblock(b: &[u8]) -> io::Result<Superblock> {
     for (i, v) in jnl_blocks.iter_mut().enumerate() {
         *v = le32(b, 0x10C + i * 4);
     }
+    let mut uuid = [0u8; 16];
+    uuid.copy_from_slice(&b[0x68..0x78]);
+    let csum_seed = if incompat & INCOMPAT_CSUM_SEED != 0 {
+        le32(b, 0x270)
+    } else {
+        crc32c_raw(!0, &uuid)
+    };
     Ok(Superblock {
         inodes_count: le32(b, 0),
         blocks_count,
@@ -201,6 +282,9 @@ fn parse_superblock(b: &[u8]) -> io::Result<Superblock> {
         journal_dev: le32(b, 0xE4),
         jnl_backup_type: b.get(0xFD).copied().unwrap_or(0),
         jnl_blocks,
+        uuid,
+        csum_seed,
+        wtime: le32(b, 0x30),
     })
 }
 
@@ -214,6 +298,32 @@ struct GroupDesc {
     flags: u16,
     itable_unused: u32,
     used_dirs: u32,
+    /// The descriptor's checksum matches (true when the volume has none).
+    csum_ok: bool,
+}
+
+/// Whether descriptor `d` of group `g` carries the right checksum.
+fn group_desc_csum_ok(sb: &Superblock, g: u64, d: &[u8]) -> bool {
+    let group = (g as u32).to_le_bytes();
+    if sb.ro_compat & RO_COMPAT_METADATA_CSUM != 0 {
+        let mut c = crc32c_raw(sb.csum_seed, &group);
+        c = crc32c_raw(c, &d[..0x1E]);
+        c = crc32c_raw(c, &[0, 0]);
+        if d.len() > 0x20 {
+            c = crc32c_raw(c, &d[0x20..]);
+        }
+        (c & 0xFFFF) as u16 == le16(d, 0x1E)
+    } else if sb.ro_compat & RO_COMPAT_GDT_CSUM != 0 {
+        let mut c = crc16(0xFFFF, &sb.uuid);
+        c = crc16(c, &group);
+        c = crc16(c, &d[..0x1E]);
+        if sb.incompat & INCOMPAT_64BIT != 0 && d.len() > 0x20 {
+            c = crc16(c, &d[0x20..]);
+        }
+        c == le16(d, 0x1E)
+    } else {
+        true
+    }
 }
 
 fn parse_group_desc(d: &[u8], wide: bool) -> GroupDesc {
@@ -235,6 +345,7 @@ fn parse_group_desc(d: &[u8], wide: bool) -> GroupDesc {
             } else {
                 0
             },
+        csum_ok: true,
     }
 }
 
@@ -438,12 +549,183 @@ struct Fs<'a> {
     journal: Option<Journal>,
     jcache: RefCell<HashMap<u64, Rc<Vec<u8>>>>,
     jreads: Cell<u32>,
+    /// Set when the primary superblock or descriptor table was unusable.
+    backup: Option<BackupUse>,
+}
+
+/// Which backup copy a volume is read from, and why.
+#[derive(Debug, Clone, Copy)]
+struct BackupUse {
+    group: u64,
+    /// The primary superblock itself was damaged (else only its descriptors).
+    sb_damaged: bool,
+}
+
+/// Backup superblocks sit in the groups the sparse-super layout picks (1 and
+/// powers of 3, 5 and 7); this is the order they are probed in.
+const BACKUP_PROBE_GROUPS: [u64; 12] = [1, 3, 5, 7, 9, 25, 27, 49, 81, 125, 243, 343];
+/// Probed block sizes when the primary superblock says nothing, 1 KiB - 64 KiB.
+const PROBE_BLOCK_SIZES: [u64; 7] = [1024, 2048, 4096, 8192, 16384, 32768, 65536];
+/// Backup candidates whose descriptors are compared, at most.
+const BACKUPS_COMPARED: usize = 4;
+
+/// A backup superblock found by [`find_backups`].
+struct BackupSb {
+    group: u64,
+    raw: Vec<u8>,
+}
+
+/// Whether `sb`, read from group `g`'s first block, is a believable backup
+/// superblock of a volume with these block size / group geometry. Strict on
+/// purpose: it also decides whether random data "is" an ext volume.
+fn backup_sb_valid(sb: &[u8], g: u64, bs: u64, bpg: u64, first: u64) -> bool {
+    if !(is_ext_superblock(sb)
+        && 1024u64 << le32(sb, 24) == bs
+        && u64::from(le32(sb, 0x20)) == bpg
+        && u64::from(le32(sb, 0x14)) == first
+        && u64::from(le16(sb, 0x5A)) == g
+        && le32(sb, 0x4C) <= 1
+        && le16(sb, 0x3A) & !7 == 0
+        && sb_csum_ok(sb))
+    {
+        return false;
+    }
+    let mut blocks = u64::from(le32(sb, 4));
+    if le32(sb, 0x60) & INCOMPAT_64BIT != 0 {
+        blocks |= u64::from(le32(sb, 0x150)) << 32;
+    }
+    if blocks <= first + g * bpg {
+        return false;
+    }
+    // The invariant e2fsprogs checks too.
+    let groups = (blocks - first).div_ceil(bpg);
+    u64::from(le32(sb, 0)) == u64::from(le32(sb, 0x28)) * groups
+}
+
+/// Probes the places a backup superblock can be (the first block of groups 1,
+/// 3, 5, 7, 9, 25, ...) for every block size, or only for `hint` = the
+/// `(block size, blocks per group, first data block)` the damaged primary
+/// superblock still states. With `first_only` it stops at the first hit.
+fn find_backups(
+    dev: &dyn BlockDevice,
+    hint: Option<(u64, u64, u64)>,
+    first_only: bool,
+) -> Vec<BackupSb> {
+    let total = dev.total_size();
+    let mut geoms: Vec<(u64, u64, u64)> = hint.into_iter().collect();
+    for bs in PROBE_BLOCK_SIZES {
+        let g = (bs, bs * 8, u64::from(bs == 1024));
+        if !geoms.contains(&g) {
+            geoms.push(g);
+        }
+    }
+    let mut found = Vec::new();
+    for (bs, bpg, first) in geoms {
+        for g in BACKUP_PROBE_GROUPS {
+            let Some(off) = (first + g * bpg).checked_mul(bs) else {
+                break;
+            };
+            if off.saturating_add(1024) > total {
+                break;
+            }
+            let Ok(raw) = dev.read_at(off, 1024) else {
+                continue;
+            };
+            if raw.len() == 1024 && backup_sb_valid(&raw, g, bs, bpg, first) {
+                found.push(BackupSb { group: g, raw });
+                if first_only {
+                    return found;
+                }
+            }
+        }
+        if !found.is_empty() {
+            break;
+        }
+    }
+    found
+}
+
+/// Whether a volume with a wiped or damaged primary superblock still has a
+/// backup one: such a volume is an ext2/3/4 volume all the same.
+pub fn has_backup_superblock(dev: &dyn BlockDevice) -> bool {
+    !find_backups(dev, None, true).is_empty()
 }
 
 impl<'a> Fs<'a> {
+    /// Opens the volume. The primary superblock and descriptor table are used
+    /// when they check out; when they do not (wiped, overwritten, corrupt), the
+    /// backup copies in other groups are tried, and the one whose descriptors
+    /// are the most consistent (then the newest) wins over a worse primary.
     fn open(dev: &'a dyn BlockDevice) -> io::Result<Fs<'a>> {
-        let sbb = dev.read_at(SB_OFFSET, 1024)?;
-        let sb = parse_superblock(&sbb)?;
+        let raw = dev.read_at(SB_OFFSET, 1024).unwrap_or_default();
+        let sb_ok = is_ext_superblock(&raw) && sb_csum_ok(&raw);
+        let primary = parse_superblock(&raw).and_then(|sb| Fs::build(dev, sb, None));
+        if let Err(e) = &primary {
+            if e.kind() == io::ErrorKind::Unsupported {
+                return primary;
+            }
+        }
+        // Lower is better: damaged descriptors, then a damaged superblock.
+        let primary_score = primary
+            .as_ref()
+            .ok()
+            .map(|fs| (fs.bad_groups(), usize::from(!sb_ok)));
+        if primary_score == Some((0, 0)) {
+            return primary;
+        }
+
+        let hint = is_ext_superblock(&raw).then(|| {
+            (
+                1024u64 << le32(&raw, 24),
+                u64::from(le32(&raw, 0x20)),
+                u64::from(le32(&raw, 0x14)),
+            )
+        });
+        let mut unsupported_backup = None;
+        let mut best: Option<((usize, usize), std::cmp::Reverse<u32>, Fs<'a>)> = None;
+        for b in find_backups(dev, hint, false)
+            .into_iter()
+            .take(BACKUPS_COMPARED)
+        {
+            let sb = match parse_superblock(&b.raw) {
+                Ok(sb) => sb,
+                Err(e) => {
+                    unsupported_backup.get_or_insert(e);
+                    continue;
+                }
+            };
+            let wtime = std::cmp::Reverse(sb.wtime);
+            let Ok(mut fs) = Fs::build(dev, sb, Some(b.group)) else {
+                continue;
+            };
+            fs.backup = Some(BackupUse {
+                group: b.group,
+                sb_damaged: primary_score.is_none() || !sb_ok,
+            });
+            let key = (fs.bad_groups(), 0);
+            if best
+                .as_ref()
+                .is_none_or(|(k, w, _)| (key, wtime) < (*k, *w))
+            {
+                best = Some((key, wtime, fs));
+            }
+        }
+        let fs = match (primary, best) {
+            (Ok(_), Some((key, _, b))) if Some(key) < primary_score => b,
+            (Ok(p), _) => p,
+            (Err(_), Some((_, _, b))) => b,
+            (Err(e), None) => return Err(unsupported_backup.unwrap_or(e)),
+        };
+        if !(0..fs.groups.len()).any(|g| fs.group_ok(g as u64)) {
+            return Err(bad("ext group descriptors are unreadable"));
+        }
+        Ok(fs)
+    }
+
+    /// The file system as `sb` describes it, with the group descriptors of the
+    /// primary table, or (`backup` = group) of the copy that follows group
+    /// `backup`'s superblock copy.
+    fn build(dev: &'a dyn BlockDevice, sb: Superblock, backup: Option<u64>) -> io::Result<Fs<'a>> {
         let bs = sb.block_size;
         let dev_blocks = dev.total_size() / bs;
         let first = sb.first_data_block;
@@ -468,13 +750,27 @@ impl<'a> Fs<'a> {
             journal: None,
             jcache: RefCell::new(HashMap::new()),
             jreads: Cell::new(0),
+            backup: None,
         };
-        fs.read_group_descriptors(n);
-        if !(0..fs.groups.len()).any(|g| fs.group_ok(g as u64)) {
-            return Err(bad("ext group descriptors are unreadable"));
+        fs.read_group_descriptors(n, backup);
+        if backup.is_some() {
+            // A backup table is as old as the last mkfs / resize / e2fsck: its
+            // "never used" flags and unused-inode counts are stale, so every
+            // group is read as used.
+            for d in &mut fs.groups {
+                d.flags = 0;
+                d.itable_unused = 0;
+            }
         }
         fs.index_metadata();
         Ok(fs)
+    }
+
+    /// Groups whose descriptor points outside the volume or fails its checksum.
+    fn bad_groups(&self) -> usize {
+        (0..self.groups.len() as u64)
+            .filter(|&g| !self.group_ok(g) || !self.groups[g as usize].csum_ok)
+            .count()
     }
 
     fn has_group_csum(&self) -> bool {
@@ -503,7 +799,7 @@ impl<'a> Fs<'a> {
         g == 1 || is_power_of(g, 3) || is_power_of(g, 5) || is_power_of(g, 7)
     }
 
-    fn read_group_descriptors(&mut self, n: u64) {
+    fn read_group_descriptors(&mut self, n: u64, backup: Option<u64>) {
         let bs = self.sb.block_size;
         let per_block = bs / self.sb.desc_size as u64;
         let wide = self.sb.incompat & INCOMPAT_64BIT != 0 && self.sb.desc_size >= 64;
@@ -514,7 +810,8 @@ impl<'a> Fs<'a> {
                 let g = i * per_block;
                 self.group_first_block(g) + u64::from(self.has_super(g))
             } else {
-                self.sb.first_data_block + 1 + i
+                // Right behind the superblock copy of its group.
+                backup.map_or(self.sb.first_data_block, |g| self.group_first_block(g)) + 1 + i
             };
             let blk = self.read_block(loc);
             for k in 0..per_block {
@@ -523,7 +820,10 @@ impl<'a> Fs<'a> {
                 }
                 let desc = blk.as_ref().map_or_else(GroupDesc::default, |b| {
                     let o = k as usize * self.sb.desc_size;
-                    parse_group_desc(&b[o..o + self.sb.desc_size], wide)
+                    let raw = &b[o..o + self.sb.desc_size];
+                    let mut d = parse_group_desc(raw, wide);
+                    d.csum_ok = group_desc_csum_ok(&self.sb, i * per_block + k, raw);
+                    d
                 });
                 groups.push(desc);
             }
@@ -540,12 +840,13 @@ impl<'a> Fs<'a> {
         let Some(d) = self.groups.get(g as usize) else {
             return false;
         };
+        let lim = self.dev_blocks.min(self.sb.blocks_count);
         d.inode_table != 0
-            && d.inode_table + self.itable_blocks() <= self.dev_blocks
+            && d.inode_table + self.itable_blocks() <= lim
             && d.block_bitmap != 0
-            && d.block_bitmap < self.dev_blocks
+            && d.block_bitmap < lim
             && d.inode_bitmap != 0
-            && d.inode_bitmap < self.dev_blocks
+            && d.inode_bitmap < lim
     }
 
     fn index_metadata(&mut self) {
@@ -1930,6 +2231,19 @@ pub fn scan_ext4(
 ) -> io::Result<(Vec<RecoveredEntry>, Vec<String>)> {
     let mut fs = Fs::open(dev.as_ref())?;
     let mut warnings = Vec::new();
+    if let Some(b) = fs.backup {
+        warnings.push(if b.sb_damaged {
+            format!(
+                "Primary superblock damaged; using backup from group {}",
+                b.group
+            )
+        } else {
+            format!(
+                "Primary group descriptors damaged; using backup from group {}",
+                b.group
+            )
+        });
+    }
     if fs.truncated {
         warnings.push(
             "ext4: the device is smaller than the file system; the missing part was not scanned"

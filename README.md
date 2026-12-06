@@ -70,7 +70,7 @@ Geliştirirken yapay zekâ desteği (Claude) kullandım ve bunu saklamıyorum. K
 - **Yarım Kalan Taramaya Devam:** Derin / Birleşik tarama ilerlemesi yaklaşık 30 sn'de bir kaydedilir; uygulama kapansa, çökse, tarama durdurulsa ya da bilgisayar yeniden başlasa bile aynı kaynağı aynı ayarlarla tekrar taradığınızda "Kaldığı yerden devam et" seçeneği sunulur (CLI: `--resume`). Kayıt tarama bitince ya da 30 gün sonra silinir; geçici gölge kopya (`--snapshot`) taramaları devam ettirilemez.
 - **Kurtarma Öncesi Canlı Önizleme:** Fotoğraflar (`PNG`, `JPG`, `GIF`, `BMP`, `WEBP`), UTF-8 metin/JSON/kod dosyaları ve Hex dökümü uygulama içinden canlı görüntülenir.
 - **Aynı Disk Koruması:** Taranan diskin (harf atanmamış fiziksel diskler dahil) üzerine kurtarma veya imaj yazmayı engeller.
-- **Modern Turuncu-Beyaz Arayüz & Çift Dil (`TR | EN`):** Uygulama içinden anlık Türkçe / İngilizce geçiş.
+- **Modern Turuncu-Beyaz Arayüz & 7 Dil:** Türkçe, İngilizce, Almanca, İspanyolca, Brezilya Portekizcesi, Fransızca ve Rusça arayüz; ilk açılışta sistem dilinden seçilir, uygulama içinden anlık değiştirilir ve seçiminiz hatırlanır.
 - **Otomasyon İçin CLI (`openrecover-cli`):** Tarama, kurtarma, kayıp bölüm arama, bölüm tablosu yedeği ve imaj alma için küçük (~1 MB) komut satırı aracı (`--verify`, `--free-space`, `--types`, `--include-existing`, `--names`, `--snapshot`, `--resume`). CLI'daki `--verify` fotoğrafların yapısını kontrol eder (PNG parça CRC'leri, JPEG/GIF işaretleri, BMP/WebP boyutları); arayüzdeki "Doğrula" fotoğrafları ayrıca tamamen çözerek dener.
 
 ### Kaynaktan Derleme
@@ -172,7 +172,7 @@ I built it with AI assistance (Claude) and I don't hide that. The code is open, 
 - **Resume Interrupted Scans:** Deep / Combined scan progress is saved about every 30 s; after the app was closed, crashed, the scan was stopped or the PC restarted, scanning the same source with the same settings offers "Continue the previous scan" (CLI: `--resume`). The saved progress is deleted when the scan completes or after 30 days; scans through a temporary shadow copy (`--snapshot`) can't be resumed.
 - **Live Preview Before Recovery:** Renders recovered photos (`PNG`, `JPG`, `GIF`, `BMP`, `WEBP`), UTF-8 text/JSON/code files, and Hex/ASCII headers inside the UI.
 - **Same-Disk Safety Guard:** Blocks recovering or imaging onto the disk being scanned, including physical disks without a drive letter.
-- **Bilingual UI:** Switch live between **TR** and **EN** inside the app.
+- **7 UI languages:** English, Türkçe, Deutsch, Español, Português (Brasil), Français and Русский; picked from your system language on first run, switchable live in the app, and your choice is remembered.
 - **CLI (`openrecover-cli`):** A small (~1 MB) tool to scan, recover, find lost partitions, back up the partition table and create images from scripts (`--verify`, `--free-space`, `--types`, `--include-existing`, `--names`, `--snapshot`, `--resume`). In the CLI, `--verify` checks photo structure (PNG chunk CRCs, JPEG/GIF markers, BMP/WebP sizes); the GUI's "Verify" also fully decodes photos.
 
 ### Building from Source

@@ -11,7 +11,7 @@ use crate::core::device::{
     BlockDevice,
 };
 use crate::core::imaging::{create_image, map_path, ImageOptions, ImageProgress, ImageSummary};
-use crate::core::lost_partitions::{as_devices, find_lost_partitions, FoundPartition};
+use crate::core::lost_partitions::{as_devices_labeled, find_lost_partitions, FoundPartition};
 use crate::core::recover::{read_entry_bytes, recover_entries_with, RecoverOptions};
 use crate::core::session::{load_session, save_session};
 use crate::core::shadow::{self, ShadowCopy};
@@ -20,7 +20,8 @@ use crate::core::types::{
     FileHealth, RecoverEvent, RecoverSummary, RecoveredEntry, ScanEvent, ScanMode, ScanOptions,
 };
 use crate::core::{resume, run_scan_resumable, FolderNode};
-use crate::i18n::Lang;
+use crate::i18n::{self, Lang};
+use crate::ui::fonts;
 use crate::ui::thumbs::{self, Thumb, ThumbLoader};
 
 // Warm Orange + Crisp White Design System
@@ -324,7 +325,7 @@ type SnapshotResult = mpsc::Receiver<Result<DeviceInfo, (DeviceInfo, std::io::Er
 
 impl OpenRecoverApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        load_system_fonts(&cc.egui_ctx);
+        fonts::install(&cc.egui_ctx);
         apply_theme(&cc.egui_ctx);
 
         let mut devices = enumerate_devices();
@@ -335,7 +336,8 @@ impl OpenRecoverApp {
 
         let mut pending_auto_scan = false;
         let mut pending_preview_first = false;
-        let mut initial_lang = Lang::Tr;
+        // Saved choice, else the OS UI language, else English; `--en` / `--lang=xx` override it.
+        let mut initial_lang = i18n::initial_language();
         let mut initial_mode = ScanMode::QuickTree;
         for arg in std::env::args().skip(1) {
             if arg == "--scan" {
@@ -344,6 +346,8 @@ impl OpenRecoverApp {
                 pending_preview_first = true;
             } else if arg == "--en" {
                 initial_lang = Lang::En;
+            } else if let Some(lang) = arg.strip_prefix("--lang=").and_then(Lang::from_tag) {
+                initial_lang = lang;
             } else if arg == "--deep" {
                 initial_mode = ScanMode::DeepCarve;
             } else if arg == "--combined" {
@@ -832,26 +836,19 @@ impl OpenRecoverApp {
                     finished = true;
                 }
                 PartEvent::Done(found) => {
-                    let tr = self.lang.is_tr();
                     if found.is_empty() {
-                        self.scan_error = Some(
-                            if tr {
-                                "Kayıp NTFS / FAT32 / exFAT bölümü bulunamadı."
-                            } else {
-                                "No lost NTFS / FAT32 / exFAT partitions were found."
-                            }
-                            .to_string(),
-                        );
+                        self.scan_error = Some(self.lang.no_lost_partitions().to_string());
                     } else if let Some(parent) = &self.part_parent {
                         let first_new = self.devices.len();
-                        self.devices.extend(as_devices(parent, &found, tr));
+                        self.devices.extend(as_devices_labeled(
+                            parent,
+                            &found,
+                            self.lang.found_partition_label(),
+                            self.lang.found_partition_from_backup(),
+                        ));
                         self.selected_device_idx = Some(first_new);
                         self.show_physical_disks = true;
-                        self.home_notice = Some(if tr {
-                            format!("{} bölüm bulundu ve kaynak listesine eklendi. İlki seçildi; şimdi taratabilirsiniz.", found.len())
-                        } else {
-                            format!("Found {} partition(s) and added them to the sources. The first one is selected; scan it now.", found.len())
-                        });
+                        self.home_notice = Some(self.lang.partitions_found_notice(found.len()));
                     }
                     finished = true;
                 }
@@ -875,7 +872,6 @@ impl OpenRecoverApp {
         else {
             return;
         };
-        let tr = self.lang.is_tr();
         let Some(path) = rfd::FileDialog::new()
             .add_filter("Text", &["txt"])
             .set_file_name(format!("{}_partition_table.txt", file_stem(&device)))
@@ -903,29 +899,17 @@ impl OpenRecoverApp {
                 &path,
             )
         });
-        self.home_notice = Some(match (result, tr) {
-            (Ok(b), true) => format!(
-                "Bölüm tablosu kaydedildi ({}, {} bölüm): {}  +  {}",
+        self.home_notice = Some(match result {
+            Ok(b) => self.lang.partition_table_saved(
                 b.table,
                 b.partitions,
-                b.report.display(),
-                b.sectors
+                &b.report.display().to_string(),
+                &b.sectors
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default()
+                    .unwrap_or_default(),
             ),
-            (Ok(b), false) => format!(
-                "Partition table saved ({}, {} partitions): {}  +  {}",
-                b.table,
-                b.partitions,
-                b.report.display(),
-                b.sectors
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default()
-            ),
-            (Err(e), true) => format!("Bölüm tablosu kaydedilemedi: {}", e),
-            (Err(e), false) => format!("Could not save the partition table: {}", e),
+            Err(e) => self.lang.partition_table_failed(&e.to_string()),
         });
     }
 
@@ -1058,7 +1042,6 @@ impl OpenRecoverApp {
 
     /// Saves the current results to a `.orscan` file the user picks.
     fn save_scan_dialog(&mut self) {
-        let tr = self.lang.is_tr();
         let Some(device) = self.selected_device_idx.and_then(|i| self.devices.get(i)) else {
             return;
         };
@@ -1077,17 +1060,14 @@ impl OpenRecoverApp {
             &self.scan_warnings,
             &self.entries,
         );
-        self.home_notice = Some(match (result, tr) {
-            (Ok(()), true) => format!("Tarama kaydedildi: {}", path.display()),
-            (Ok(()), false) => format!("Scan saved: {}", path.display()),
-            (Err(e), true) => format!("Tarama kaydedilemedi: {}", e),
-            (Err(e), false) => format!("Could not save the scan: {}", e),
+        self.home_notice = Some(match result {
+            Ok(()) => self.lang.scan_saved(&path.display().to_string()),
+            Err(e) => self.lang.scan_save_failed(&e.to_string()),
         });
     }
 
     /// Opens a `.orscan` file and shows its results as if the scan just finished.
     fn open_scan_dialog(&mut self) {
-        let tr = self.lang.is_tr();
         let Some(path) = rfd::FileDialog::new()
             .add_filter("OpenRecover scan", &["orscan"])
             .pick_file()
@@ -1097,11 +1077,7 @@ impl OpenRecoverApp {
         let session = match load_session(&path) {
             Ok(s) => s,
             Err(e) => {
-                self.scan_error = Some(if tr {
-                    format!("Tarama dosyası açılamadı: {}", e)
-                } else {
-                    format!("Could not open the scan file: {}", e)
-                });
+                self.scan_error = Some(self.lang.scan_open_failed(&e.to_string()));
                 self.show_home = true;
                 return;
             }
@@ -1126,11 +1102,8 @@ impl OpenRecoverApp {
         self.active_reader = open_device_reader(&dev).ok();
         self.scan_warnings = session.warnings;
         if self.active_reader.is_none() {
-            self.scan_warnings.push(if tr {
-                format!("Kaynak şu an açılamıyor ({}). Önizleme ve kurtarma için diski / imajı bağlayın.", dev.display_name)
-            } else {
-                format!("The source cannot be opened right now ({}). Connect the disk / image to preview and recover.", dev.display_name)
-            });
+            self.scan_warnings
+                .push(self.lang.source_unavailable(&dev.display_name));
         }
         self.selected = vec![false; session.entries.len()];
         self.folder_tree = FolderNode::build(&session.entries);
@@ -1139,11 +1112,7 @@ impl OpenRecoverApp {
         self.scan_elapsed = Some(session.elapsed_secs);
         self.scan_found = self.entries.len();
         self.scan_error = None;
-        self.home_notice = Some(if tr {
-            format!("Tarama açıldı: {}", path.display())
-        } else {
-            format!("Scan opened: {}", path.display())
-        });
+        self.home_notice = Some(self.lang.scan_opened(&path.display().to_string()));
         self.focused_entry_idx = None;
         self.drawer_last_idx = None;
         self.preview = PreviewData::None;
@@ -1160,22 +1129,11 @@ impl OpenRecoverApp {
     /// "Scan a Folder": deleted files are listed volume-wide, so scan the volume
     /// that holds the folder (quick scan) and open the results filtered to it.
     fn scan_folder_dialog(&mut self, ctx: &egui::Context) {
-        let tr = self.lang.is_tr();
         let Some(folder) = rfd::FileDialog::new().pick_folder() else {
             return;
         };
         let Some((idx, rel)) = locate_folder(&self.devices, &folder) else {
-            self.scan_error = Some(if tr {
-                format!(
-                    "{} bağlı bir sürücüde bulunamadı. Sürücüyü veya imajı kaynak listesinden seçin.",
-                    folder.display()
-                )
-            } else {
-                format!(
-                    "{} is not on a mounted drive. Pick the drive or image from the source list instead.",
-                    folder.display()
-                )
-            });
+            self.scan_error = Some(self.lang.folder_not_mounted(&folder.display().to_string()));
             return;
         };
         self.selected_device_idx = Some(idx);
@@ -1732,23 +1690,24 @@ impl OpenRecoverApp {
 
                     let right =
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            // Segmented TR | EN switch
-                            egui::Frame::NONE
-                                .fill(BG_SUBTLE)
-                                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                                .corner_radius(8.0)
-                                .inner_margin(egui::Margin::same(2))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 2.0;
-                                        if pill_button(ui, self.lang == Lang::En, "EN").clicked() {
-                                            self.lang = Lang::En;
-                                        }
-                                        if pill_button(ui, self.lang == Lang::Tr, "TR").clicked() {
-                                            self.lang = Lang::Tr;
-                                        }
-                                    });
+                            // Language picker: every language in its own name.
+                            let mut picked = self.lang;
+                            egui::ComboBox::from_id_salt("language_picker")
+                                .selected_text(RichText::new(self.lang.native_name()).size(12.0))
+                                .width(128.0)
+                                .show_ui(ui, |ui| {
+                                    for lang in Lang::ALL {
+                                        ui.selectable_value(
+                                            &mut picked,
+                                            lang,
+                                            RichText::new(lang.native_name()).size(12.5),
+                                        );
+                                    }
                                 });
+                            if picked != self.lang {
+                                self.lang = picked;
+                                i18n::save_language(picked);
+                            }
 
                             ui.add_space(6.0);
 
@@ -1788,12 +1747,7 @@ impl OpenRecoverApp {
                             }
 
                             if !self.scanning {
-                                let open_scan = if self.lang.is_tr() {
-                                    "Tarama Aç"
-                                } else {
-                                    "Open Scan"
-                                };
-                                if subtle_button(ui, open_scan).clicked() {
+                                if subtle_button(ui, self.lang.btn_open_scan()).clicked() {
                                     self.open_scan_dialog();
                                 }
                                 if subtle_button(ui, self.lang.btn_open_img()).clicked() {
@@ -1961,14 +1915,7 @@ impl OpenRecoverApp {
                                     .collect();
                                 if !phys_indices.is_empty() {
                                     ui.add_space(12.0);
-                                    section_header(
-                                        ui,
-                                        if self.lang.is_tr() {
-                                            "Ham Fiziksel Bölümler"
-                                        } else {
-                                            "Raw Physical Partitions"
-                                        },
-                                    );
+                                    section_header(ui, self.lang.sec_physical_header());
                                     self.render_device_grid(ui, &phys_indices);
                                 }
                             }
@@ -2064,13 +2011,13 @@ impl OpenRecoverApp {
                                                         .size(11.5)
                                                         .color(TEXT_MUTED),
                                                 );
-                                                let tr = self.lang.is_tr();
+                                                let lang = self.lang;
                                                 ui.horizontal_wrapped(|ui| {
                                                     ui.spacing_mut().item_spacing.x = 4.0;
                                                     for cat in FileCategory::CARVABLE {
                                                         let on =
                                                             self.carve_categories.contains(&cat);
-                                                        if pill_button(ui, on, cat.label(tr))
+                                                        if pill_button(ui, on, lang.category(cat))
                                                             .clicked()
                                                         {
                                                             if !on {
@@ -2283,7 +2230,7 @@ impl OpenRecoverApp {
                             };
                             pill_badge(
                                 ui,
-                                dev.bus_kind.label(lang.is_tr()),
+                                lang.bus_kind(dev.bus_kind),
                                 bus_color,
                                 Color32::from_rgba_unmultiplied(
                                     bus_color.r(),
@@ -2303,7 +2250,7 @@ impl OpenRecoverApp {
                                 |ui| {
                                     pill_badge(
                                         ui,
-                                        dev.fs_kind.label(lang.is_tr()),
+                                        lang.fs_kind(dev.fs_kind),
                                         TEXT_SEC,
                                         BG_SUBTLE,
                                         BORDER_SUBTLE,
@@ -2398,13 +2345,9 @@ impl OpenRecoverApp {
                             );
                             ui.add_space(2.0);
                             ui.label(
-                                RichText::new(if lang.is_tr() {
-                                    "Yönetici izni olmadan doğrudan tarar"
-                                } else {
-                                    "Opens directly without Admin rights"
-                                })
-                                .size(11.0)
-                                .color(TEXT_MUTED),
+                                RichText::new(lang.open_img_card_note())
+                                    .size(11.0)
+                                    .color(TEXT_MUTED),
                             );
                         });
                     },
@@ -2444,13 +2387,9 @@ impl OpenRecoverApp {
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     ui.label(
-                                        RichText::new(if lang.is_tr() {
-                                            "Yönetici izni olmadan doğrudan açılır"
-                                        } else {
-                                            "Opens directly without Admin rights"
-                                        })
-                                        .size(11.5)
-                                        .color(TEXT_MUTED),
+                                        RichText::new(lang.open_img_card_note_wide())
+                                            .size(11.5)
+                                            .color(TEXT_MUTED),
                                     );
                                 },
                             );
@@ -2489,7 +2428,7 @@ impl OpenRecoverApp {
                             );
                             pill_badge(
                                 ui,
-                                dev.fs_kind.label(self.lang.is_tr()),
+                                self.lang.fs_kind(dev.fs_kind),
                                 TEXT_SEC,
                                 BG_SUBTLE,
                                 BORDER_SUBTLE,
@@ -2541,16 +2480,12 @@ impl OpenRecoverApp {
                     ui.horizontal(|ui| {
                         pill_badge(
                             ui,
-                            &match (self.lang.is_tr(), self.busy_task) {
-                                (true, BusyTask::Scan) => format!("Bulunan: {} dosya", found_shown),
-                                (false, BusyTask::Scan) => format!("Found: {} files", found_shown),
-                                (true, BusyTask::PartitionSearch) => {
-                                    format!("Bulunan: {} bölüm", found_shown)
+                            &match self.busy_task {
+                                BusyTask::Scan => self.lang.found_files_pill(found_shown),
+                                BusyTask::PartitionSearch => {
+                                    self.lang.found_partitions_pill(found_shown)
                                 }
-                                (false, BusyTask::PartitionSearch) => {
-                                    format!("Found: {} partitions", found_shown)
-                                }
-                                (_, BusyTask::Imaging) => {
+                                BusyTask::Imaging => {
                                     self.lang.img_bad_pill(&format_bytes(self.img_bad_bytes))
                                 }
                             },
@@ -2676,12 +2611,7 @@ impl OpenRecoverApp {
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let save_label = if self.lang.is_tr() {
-                    "Taramayı Kaydet"
-                } else {
-                    "Save Scan"
-                };
-                if subtle_button(ui, save_label).clicked() {
+                if subtle_button(ui, self.lang.btn_save_scan()).clicked() {
                     self.save_scan_dialog();
                 }
                 if subtle_button(ui, self.lang.btn_clear_sel()).clicked() {
@@ -2723,20 +2653,14 @@ impl OpenRecoverApp {
                 FileCategory::CodeConfig,
                 FileCategory::Other,
             ] {
-                if pill_button(
-                    ui,
-                    self.category_filter == cat,
-                    cat.label(self.lang.is_tr()),
-                )
-                .clicked()
-                {
+                if pill_button(ui, self.category_filter == cat, self.lang.category(cat)).clicked() {
                     self.category_filter = cat;
                     self.filters_dirty = true;
                 }
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let unit = if self.lang.is_tr() { "sn" } else { "s" };
+                let unit = self.lang.secs_unit();
                 let count_txt = if let Some(secs) = self.scan_elapsed {
                     format!(
                         "{} / {} ({:.2} {})",
@@ -2844,15 +2768,10 @@ impl OpenRecoverApp {
                         let mut clicked_row: Option<usize> = None;
                         let mut toggled_selection = false;
                         let mut sort_clicked: Option<SortKey> = None;
-                        let date_label = if self.lang.is_tr() {
-                            "Değiştirilme"
-                        } else {
-                            "Modified"
-                        };
                         let headers: [(SortKey, &str); 6] = [
                             (SortKey::Name, self.lang.col_name()),
                             (SortKey::Size, self.lang.col_size()),
-                            (SortKey::Date, date_label),
+                            (SortKey::Date, self.lang.col_modified()),
                             (SortKey::Health, self.lang.col_health()),
                             (SortKey::Source, self.lang.col_source()),
                             (SortKey::Path, self.lang.col_path()),
@@ -2955,7 +2874,7 @@ impl OpenRecoverApp {
                                             health_color(e.health),
                                             RichText::new(format!(
                                                 "● {}",
-                                                e.health.label(self.lang.is_tr())
+                                                self.lang.health(e.health)
                                             ))
                                             .size(11.5),
                                         );
@@ -3020,7 +2939,7 @@ impl OpenRecoverApp {
         let mut visible: Vec<usize> = Vec::new();
         let mut clicked: Option<usize> = None;
         let mut toggled = false;
-        let tr = self.lang.is_tr();
+        let lang = self.lang;
         let (entries, filtered, thumbs, selected, focused) = (
             &self.entries,
             &self.filtered_indices,
@@ -3124,7 +3043,7 @@ impl OpenRecoverApp {
                             painter.text(
                                 egui::pos2(rect.center().x, img_rect.bottom() + 20.0),
                                 egui::Align2::CENTER_TOP,
-                                format!("{} · {}", format_bytes(e.size), e.health.label(tr)),
+                                format!("{} · {}", format_bytes(e.size), lang.health(e.health)),
                                 egui::FontId::proportional(10.5),
                                 TEXT_MUTED,
                             );
@@ -3256,7 +3175,7 @@ impl OpenRecoverApp {
                                     let hcol = health_color(entry.health);
                                     pill_badge(
                                         ui,
-                                        entry.health.label(self.lang.is_tr()),
+                                        self.lang.health(entry.health),
                                         hcol,
                                         Color32::from_rgba_unmultiplied(
                                             hcol.r(),
@@ -3348,7 +3267,10 @@ impl OpenRecoverApp {
                 let same_vol = self.dest_on_source_volume();
 
                 if same_vol {
-                    ui.colored_label(RED, RichText::new(self.lang.same_drive_warning()).size(12.0));
+                    ui.colored_label(
+                        RED,
+                        RichText::new(self.lang.same_drive_warning()).size(12.0),
+                    );
                     ui.add_space(6.0);
                 }
 
@@ -3368,41 +3290,11 @@ impl OpenRecoverApp {
                         success_check(ui, done_t);
                         let checked = if sum.verified_ok + sum.verified_bad == 0 {
                             String::new()
-                        } else if self.lang.is_tr() {
-                            format!(
-                                " · doğrulama: {} sağlam, {} bozuk",
-                                sum.verified_ok, sum.verified_bad
-                            )
                         } else {
-                            format!(
-                                " · check: {} OK, {} corrupt",
-                                sum.verified_ok, sum.verified_bad
-                            )
+                            self.lang
+                                .recovered_checked(sum.verified_ok, sum.verified_bad)
                         };
-                        let msg = if self.lang.is_tr() {
-                            format!(
-                                "Kurtarıldı: {} sağlam ({}) · {} eksik · {} sıfır bayt · {} TRIM ayrıldı · {} hata ({:.1} sn)",
-                                sum.recovered_intact,
-                                format_bytes(sum.bytes_written),
-                                sum.recovered_partial,
-                                sum.recovered_zero_size,
-                                sum.separated_trimmed,
-                                sum.skipped_errors,
-                                sum.elapsed_secs
-                            )
-                        } else {
-                            format!(
-                                "Recovered: {} intact ({}) · {} partial · {} zero-byte · {} TRIM separated · {} errors ({:.1}s)",
-                                sum.recovered_intact,
-                                format_bytes(sum.bytes_written),
-                                sum.recovered_partial,
-                                sum.recovered_zero_size,
-                                sum.separated_trimmed,
-                                sum.skipped_errors,
-                                sum.elapsed_secs
-                            )
-                        };
-                        let msg = msg + &checked;
+                        let msg = self.lang.recovered_summary(sum) + &checked;
                         let problems =
                             sum.recovered_partial + sum.skipped_errors + sum.verified_bad;
                         let color = if problems > 0 { AMBER } else { EMERALD };
@@ -3414,8 +3306,7 @@ impl OpenRecoverApp {
                                 .spawn();
                         }
                         if let Some(report) = &sum.report_path {
-                            let label = if self.lang.is_tr() { "Raporu Aç" } else { "Open Report" };
-                            if subtle_button(ui, label)
+                            if subtle_button(ui, self.lang.btn_open_report())
                                 .on_hover_text(report.as_str())
                                 .clicked()
                             {
@@ -3429,23 +3320,17 @@ impl OpenRecoverApp {
                 }
 
                 ui.horizontal(|ui| {
-                    let sel_text = if self.lang.is_tr() {
-                        format!(
-                            "Seçili: {} dosya ({})",
-                            self.selected_count,
-                            format_bytes(self.selected_bytes)
-                        )
-                    } else {
-                        format!(
-                            "Selected: {} files ({})",
-                            self.selected_count,
-                            format_bytes(self.selected_bytes)
-                        )
-                    };
+                    let sel_text = self
+                        .lang
+                        .selected_files(self.selected_count, &format_bytes(self.selected_bytes));
                     pill_badge(ui, &sel_text, TEXT_PRI, BG_SUBTLE, BORDER_SUBTLE);
                     ui.add_space(8.0);
 
-                    ui.label(RichText::new(self.lang.dest_label()).size(12.5).color(TEXT_SEC));
+                    ui.label(
+                        RichText::new(self.lang.dest_label())
+                            .size(12.5)
+                            .color(TEXT_SEC),
+                    );
                     ui.add(
                         egui::TextEdit::singleline(&mut self.dest_dir)
                             .desired_width(250.0)
@@ -3457,10 +3342,17 @@ impl OpenRecoverApp {
                             self.dest_dir = folder.to_string_lossy().to_string();
                         }
                     }
-                    ui.checkbox(&mut self.separate_trimmed, RichText::new(self.lang.separate_trim_opt()).size(12.0).color(TEXT_SEC));
+                    ui.checkbox(
+                        &mut self.separate_trimmed,
+                        RichText::new(self.lang.separate_trim_opt())
+                            .size(12.0)
+                            .color(TEXT_SEC),
+                    );
                     ui.checkbox(
                         &mut self.verify_recovered,
-                        RichText::new(self.lang.verify_opt()).size(12.0).color(TEXT_SEC),
+                        RichText::new(self.lang.verify_opt())
+                            .size(12.0)
+                            .color(TEXT_SEC),
                     )
                     .on_hover_text(self.lang.verify_opt_hint());
 
@@ -3483,10 +3375,13 @@ impl OpenRecoverApp {
                             }
                             let frac = self.recover_done as f32 / self.recover_total.max(1) as f32;
                             ui.label(
-                                RichText::new(format!("{}/{}", self.recover_done, self.recover_total))
-                                    .size(12.0)
-                                    .strong()
-                                    .color(TEXT_PRI),
+                                RichText::new(format!(
+                                    "{}/{}",
+                                    self.recover_done, self.recover_total
+                                ))
+                                .size(12.0)
+                                .strong()
+                                .color(TEXT_PRI),
                             );
                             smooth_progress_bar(
                                 ui,
@@ -3976,51 +3871,6 @@ fn format_hex_dump(bytes: &[u8]) -> String {
         out.push('\n');
     }
     out
-}
-
-fn load_system_fonts(ctx: &egui::Context) {
-    // Only Windows adds fonts below; other platforms keep egui's bundled ones.
-    #[cfg_attr(not(windows), allow(unused_mut))]
-    let mut fonts = egui::FontDefinitions::default();
-
-    #[cfg(windows)]
-    {
-        if let Ok(bytes) = std::fs::read("C:\\Windows\\Fonts\\segoeui.ttf") {
-            fonts.font_data.insert(
-                "segoe_ui".to_owned(),
-                Arc::new(egui::FontData::from_owned(bytes)),
-            );
-            fonts
-                .families
-                .entry(egui::FontFamily::Proportional)
-                .or_default()
-                .insert(0, "segoe_ui".to_owned());
-        }
-        if let Ok(bytes) = std::fs::read("C:\\Windows\\Fonts\\seguisym.ttf") {
-            fonts.font_data.insert(
-                "segoe_sym".to_owned(),
-                Arc::new(egui::FontData::from_owned(bytes)),
-            );
-            fonts
-                .families
-                .entry(egui::FontFamily::Proportional)
-                .or_default()
-                .insert(1, "segoe_sym".to_owned());
-        }
-        if let Ok(bytes) = std::fs::read("C:\\Windows\\Fonts\\consola.ttf") {
-            fonts.font_data.insert(
-                "consolas".to_owned(),
-                Arc::new(egui::FontData::from_owned(bytes)),
-            );
-            fonts
-                .families
-                .entry(egui::FontFamily::Monospace)
-                .or_default()
-                .insert(0, "consolas".to_owned());
-        }
-    }
-
-    ctx.set_fonts(fonts);
 }
 
 fn apply_theme(ctx: &egui::Context) {

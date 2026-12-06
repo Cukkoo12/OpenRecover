@@ -1,0 +1,561 @@
+//! Dialogs, notices and status lines with values filled in.
+
+use super::{plain_strings, t, tf, Lang, Noun};
+use crate::core::imaging::ImageSummary;
+use crate::core::types::{format_bytes, RecoverSummary};
+
+plain_strings! {
+    plain_messages;
+
+    volume_blocked_title {
+        en: "This drive can't be read directly",
+        tr: "Sürücü doğrudan okunamıyor",
+        de: "Dieses Laufwerk kann nicht direkt gelesen werden",
+        es: "Esta unidad no se puede leer directamente",
+        pt: "Não é possível ler esta unidade diretamente",
+        fr: "Ce lecteur ne peut pas être lu directement",
+        ru: "Этот диск нельзя прочитать напрямую",
+    }
+
+    volume_blocked_accept {
+        en: "Scan through a temporary snapshot",
+        tr: "Geçici gölge kopya ile tara",
+        de: "Über temporäre Schattenkopie scannen",
+        es: "Analizar mediante instantánea temporal",
+        pt: "Verificar por cópia de sombra temporária",
+        fr: "Analyser via un cliché temporaire",
+        ru: "Сканировать через временный снимок",
+    }
+
+    volume_blocked_cancel {
+        en: "Cancel",
+        tr: "Vazgeç",
+        de: "Abbrechen",
+        es: "Cancelar",
+        pt: "Cancelar",
+        fr: "Annuler",
+        ru: "Отмена",
+    }
+
+    volume_blocked_working {
+        en: "Taking a temporary snapshot...",
+        tr: "Geçici gölge kopya oluşturuluyor...",
+        de: "Temporäre Schattenkopie wird erstellt...",
+        es: "Creando instantánea temporal...",
+        pt: "Criando cópia de sombra temporária...",
+        fr: "Création d'un cliché temporaire...",
+        ru: "Создание временного снимка...",
+    }
+
+    // Goes into the "(…)" of `volume_blocked_failed`.
+    volume_blocked_declined {
+        en: "no snapshot was wanted",
+        tr: "gölge kopya istenmedi",
+        de: "es wurde keine Schattenkopie gewünscht",
+        es: "no se quiso crear una instantánea",
+        pt: "a cópia de sombra não foi solicitada",
+        fr: "aucun cliché n'a été demandé",
+        ru: "снимок не был запрошен",
+    }
+
+    resume_title {
+        en: "Unfinished scan found",
+        tr: "Yarım kalmış bir tarama var",
+        de: "Unvollständiger Scan gefunden",
+        es: "Hay un análisis sin terminar",
+        pt: "Há uma varredura incompleta",
+        fr: "Analyse inachevée détectée",
+        ru: "Найдено незавершённое сканирование",
+    }
+
+    resume_start_over {
+        en: "Start over",
+        tr: "Baştan başla",
+        de: "Neu beginnen",
+        es: "Empezar de nuevo",
+        pt: "Recomeçar",
+        fr: "Recommencer",
+        ru: "Начать заново",
+    }
+
+    resume_cancel {
+        en: "Cancel",
+        tr: "Vazgeç",
+        de: "Abbrechen",
+        es: "Cancelar",
+        pt: "Cancelar",
+        fr: "Annuler",
+        ru: "Отмена",
+    }
+}
+
+impl Lang {
+    pub fn volume_blocked_body(self, drive: &str) -> String {
+        tf!(self, (drive);
+            en: "Windows won't let {0} be read raw. This happens on drives encrypted with BitLocker.\n\nOpenRecover can take a temporary shadow copy (snapshot) of the drive and scan that instead. It has everything, deleted files included. It takes a few seconds, uses almost no space and is deleted when the program closes.",
+            tr: "Windows {0} sürücüsünün ham okunmasına izin vermiyor. Bu, BitLocker ile şifrelenmiş sürücülerde olur.\n\nOpenRecover sürücünün geçici bir gölge kopyasını (anlık görüntüsünü) alıp onu tarayabilir. Silinmiş dosyalar dahil her şey onda bulunur. Birkaç saniyede oluşur, neredeyse yer kaplamaz ve program kapanınca silinir.",
+            de: "Windows erlaubt kein Rohlesen von {0}. Das passiert bei Laufwerken, die mit BitLocker verschlüsselt sind.\n\nOpenRecover kann stattdessen eine temporäre Schattenkopie (Momentaufnahme) des Laufwerks erstellen und diese scannen. Sie enthält alles, auch gelöschte Dateien. Das dauert nur wenige Sekunden, belegt fast keinen Speicherplatz und wird beim Beenden des Programms gelöscht.",
+            es: "Windows no permite leer {0} en bruto. Esto ocurre en las unidades cifradas con BitLocker.\n\nOpenRecover puede crear una instantánea temporal (copia de sombra) de la unidad y analizarla en su lugar. Contiene todo, incluidos los archivos eliminados. Tarda unos segundos, apenas ocupa espacio y se elimina al cerrar el programa.",
+            pt: "O Windows não permite a leitura bruta de {0}. Isso acontece em unidades criptografadas com BitLocker.\n\nO OpenRecover pode criar uma cópia de sombra (instantâneo) temporária da unidade e verificá-la no lugar. Ela contém tudo, inclusive os arquivos excluídos. Leva alguns segundos, quase não ocupa espaço e é excluída quando o programa é fechado.",
+            fr: "Windows n'autorise pas la lecture brute de {0}. Cela arrive avec les lecteurs chiffrés par BitLocker.\n\nOpenRecover peut créer un cliché instantané temporaire du lecteur et l'analyser à la place. Il contient tout, fichiers supprimés compris. Cela prend quelques secondes, n'occupe presque aucune place et le cliché est supprimé à la fermeture du programme.",
+            ru: "Windows не позволяет читать {0} напрямую. Так бывает с дисками, зашифрованными BitLocker.\n\nOpenRecover может создать временную теневую копию (снимок) диска и просканировать её. В ней есть всё, включая удалённые файлы. Это занимает несколько секунд, почти не требует места и удаляется при закрытии программы.",
+        )
+    }
+
+    pub fn volume_blocked_failed(self, drive: &str, why: &str) -> String {
+        tf!(self, (drive, why);
+            en: "{0} couldn't be scanned: Windows won't read this drive raw (it is most likely encrypted with BitLocker) and a temporary snapshot couldn't be used ({1}). You can scan an existing shadow copy (Previous Versions) instead.",
+            tr: "{0} taranamadı: Windows bu sürücünün (büyük ihtimalle BitLocker ile şifreli) ham okunmasına izin vermiyor ve geçici gölge kopya kullanılamadı ({1}). Bunun yerine var olan bir gölge kopyayı (Önceki Sürümler) tarayabilirsiniz.",
+            de: "{0} konnte nicht gescannt werden: Windows erlaubt kein Rohlesen dieses Laufwerks (wahrscheinlich ist es mit BitLocker verschlüsselt) und eine temporäre Schattenkopie konnte nicht verwendet werden ({1}). Stattdessen können Sie eine vorhandene Schattenkopie (Vorherige Versionen) scannen.",
+            es: "No se pudo analizar {0}: Windows no permite leer esta unidad en bruto (lo más probable es que esté cifrada con BitLocker) y no se pudo usar una instantánea temporal ({1}). En su lugar, puedes analizar una instantánea existente (Versiones anteriores).",
+            pt: "Não foi possível verificar {0}: o Windows não permite a leitura bruta desta unidade (provavelmente ela está criptografada com BitLocker) e não foi possível usar uma cópia de sombra temporária ({1}). Você pode verificar uma cópia de sombra existente (Versões anteriores).",
+            fr: "Impossible d'analyser {0}\u{a0}: Windows n'autorise pas la lecture brute de ce lecteur (il est très probablement chiffré par BitLocker) et un cliché temporaire n'a pas pu être utilisé ({1}). Vous pouvez analyser à la place un cliché existant (Versions précédentes).",
+            ru: "Не удалось просканировать {0}: Windows не позволяет читать этот диск напрямую (скорее всего, он зашифрован BitLocker), а временный снимок использовать не удалось ({1}). Вместо этого можно просканировать существующую теневую копию (Предыдущие версии).",
+        )
+    }
+
+    pub fn resume_body(self, name: &str, percent: u32, found: usize, saved: &str) -> String {
+        let files = self.count(found as u64, Noun::File);
+        t!(self;
+            en: format!(
+                "A scan of {} stopped at {}% ({} files found so far, saved {}).\n\nContinue where it left off, or start over?",
+                name, percent, found, saved
+            ),
+            tr: format!(
+                "{} için yapılan bir tarama %{} noktasında yarım kalmış ({} dosya bulundu, kayıt: {}).\n\nKaldığı yerden devam edebilir ya da baştan başlayabilirsiniz.",
+                name, percent, found, saved
+            ),
+            de: format!(
+                "Ein Scan von {} wurde bei {}\u{a0}% unterbrochen (bisher {} gefunden, gespeichert: {}).\n\nMöchten Sie dort fortfahren, wo er aufgehört hat, oder neu beginnen?",
+                name, percent, files, saved
+            ),
+            es: format!(
+                "Un análisis de {} se detuvo al {}\u{a0}% (hasta ahora, {} encontrados; guardado: {}).\n\n¿Quieres continuar donde se quedó o empezar de nuevo?",
+                name, percent, files, saved
+            ),
+            pt: format!(
+                "Uma varredura de {} parou em {}% (até agora, {} encontrados; salva em: {}).\n\nContinuar de onde parou ou recomeçar?",
+                name, percent, files, saved
+            ),
+            fr: format!(
+                "Une analyse de {} s'est arrêtée à {}\u{a0}% ({} trouvés jusqu'ici, sauvegarde\u{a0}: {}).\n\nReprendre là où elle s'est arrêtée ou recommencer\u{a0}?",
+                name, percent, files, saved
+            ),
+            ru: format!(
+                "Сканирование {} остановилось на {}\u{a0}% (пока найдено: {}, сохранено: {}).\n\nПродолжить с места остановки или начать заново?",
+                name, percent, files, saved
+            ),
+        )
+    }
+
+    pub fn resume_continue(self, percent: u32, found: usize) -> String {
+        let files = self.count(found as u64, Noun::File);
+        t!(self;
+            en: format!(
+                "Continue the previous scan ({}% done, {} files found)",
+                percent, found
+            ),
+            tr: format!("Önceki taramaya devam et (%{}, {} dosya)", percent, found),
+            de: format!("Vorherigen Scan fortsetzen ({}\u{a0}% fertig, {} gefunden)", percent, files),
+            es: format!("Continuar el análisis anterior ({}\u{a0}% completado, {} encontrados)", percent, files),
+            pt: format!("Continuar a varredura anterior ({}% concluída, {} encontrados)", percent, files),
+            fr: format!("Reprendre l'analyse précédente ({}\u{a0}% effectué, {} trouvés)", percent, files),
+            ru: format!("Продолжить предыдущее сканирование ({}\u{a0}% выполнено, найдено: {})", percent, files),
+        )
+    }
+
+    pub fn resume_home_notice(self, name: &str, percent: u32) -> String {
+        tf!(self, (name, percent);
+            en: "An unfinished scan of {0} ({1}% done) can be continued: select that source and start the scan again with the same settings.",
+            tr: "Yarım kalmış bir tarama var: {0} (%{1}). Bu kaynağı seçip aynı ayarlarla taramayı başlatınca kaldığı yerden devam edebilirsiniz.",
+            de: "Ein unvollständiger Scan von {0} ({1}\u{a0}% fertig) kann fortgesetzt werden: Wählen Sie diese Quelle und starten Sie den Scan mit denselben Einstellungen erneut.",
+            es: "Se puede continuar un análisis sin terminar de {0} ({1}\u{a0}% completado): selecciona ese origen y vuelve a iniciar el análisis con los mismos ajustes.",
+            pt: "Uma varredura incompleta de {0} ({1}% concluída) pode ser continuada: selecione essa origem e inicie a varredura de novo com as mesmas configurações.",
+            fr: "Une analyse inachevée de {0} ({1}\u{a0}% effectué) peut être reprise\u{a0}: sélectionnez cette source et relancez l'analyse avec les mêmes réglages.",
+            ru: "Незавершённое сканирование {0} (выполнено {1}\u{a0}%) можно продолжить: выберите этот источник и снова запустите сканирование с теми же настройками.",
+        )
+    }
+
+    pub fn img_pass_label(self, pass: u8, round: u32, rounds: u32) -> String {
+        match pass {
+            1 => t!(self;
+                en: "Pass 1/3: copying".to_string(),
+                tr: "Tur 1/3: kopyalama".to_string(),
+                de: "Durchgang 1/3: Kopieren".to_string(),
+                es: "Pasada 1/3: copiando".to_string(),
+                pt: "Passagem 1/3: copiando".to_string(),
+                fr: "Passe 1/3\u{a0}: copie".to_string(),
+                ru: "Проход 1/3: копирование".to_string(),
+            ),
+            2 => t!(self;
+                en: "Pass 2/3: skipped areas".to_string(),
+                tr: "Tur 2/3: atlanan alanlar".to_string(),
+                de: "Durchgang 2/3: übersprungene Bereiche".to_string(),
+                es: "Pasada 2/3: zonas omitidas".to_string(),
+                pt: "Passagem 2/3: áreas puladas".to_string(),
+                fr: "Passe 2/3\u{a0}: zones ignorées".to_string(),
+                ru: "Проход 2/3: пропущенные участки".to_string(),
+            ),
+            _ => tf!(self, (round, rounds);
+                en: "Pass 3/3: retrying bad sectors ({0}/{1})",
+                tr: "Tur 3/3: bozuk sektörleri yeniden dene ({0}/{1})",
+                de: "Durchgang 3/3: fehlerhafte Sektoren erneut versuchen ({0}/{1})",
+                es: "Pasada 3/3: reintentando sectores dañados ({0}/{1})",
+                pt: "Passagem 3/3: tentando de novo os setores ruins ({0}/{1})",
+                fr: "Passe 3/3\u{a0}: nouvelle tentative sur les secteurs défectueux ({0}/{1})",
+                ru: "Проход 3/3: повтор для сбойных секторов ({0}/{1})",
+            ),
+        }
+    }
+
+    /// Imaging progress line; the sizes are already formatted.
+    pub fn img_detail(self, pass: &str, good: &str, left: &str, speed: &str) -> String {
+        tf!(self, (pass, good, left, speed);
+            en: "{0} · {1} read · {2} left · {3}/s",
+            tr: "{0} · {1} okundu · {2} kaldı · {3}/sn",
+            de: "{0} · {1} gelesen · {2} übrig · {3}/s",
+            es: "{0} · {1} leídos · {2} restantes · {3}/s",
+            pt: "{0} · {1} lidos · {2} restantes · {3}/s",
+            fr: "{0} · {1} lus · {2} restants · {3}/s",
+            ru: "{0} · прочитано {1} · осталось {2} · {3}/с",
+        )
+    }
+
+    pub fn img_bad_pill(self, bad: &str) -> String {
+        tf!(self, (bad);
+            en: "Unreadable: {0}",
+            tr: "Okunamayan: {0}",
+            de: "Nicht lesbar: {0}",
+            es: "Ilegible: {0}",
+            pt: "Ilegível: {0}",
+            fr: "Illisible\u{a0}: {0}",
+            ru: "Не читается: {0}",
+        )
+    }
+
+    pub fn img_resume_notice(self, good: &str) -> String {
+        tf!(self, (good);
+            en: "Continuing an earlier imaging run ({0} already read).",
+            tr: "Önceki imaj alma sürüyor ({0} zaten okunmuş).",
+            de: "Ein früherer Imaging-Lauf wird fortgesetzt ({0} bereits gelesen).",
+            es: "Se continúa una creación de imagen anterior ({0} ya leídos).",
+            pt: "Continuando uma criação de imagem anterior ({0} já lidos).",
+            fr: "Reprise d'une création d'image précédente ({0} déjà lus).",
+            ru: "Продолжается прерванное создание образа (уже прочитано {0}).",
+        )
+    }
+
+    pub fn img_exists_no_map(self, path: &str) -> String {
+        tf!(self, (path);
+            en: "{0} already exists without a .map file and will not be overwritten. Pick another name.",
+            tr: "{0} zaten var ve yanında .map dosyası yok; üzerine yazılmaz. Başka bir ad seçin.",
+            de: "{0} existiert bereits ohne .map-Datei und wird nicht überschrieben. Wählen Sie einen anderen Namen.",
+            es: "{0} ya existe sin archivo .map y no se sobrescribirá. Elige otro nombre.",
+            pt: "{0} já existe sem um arquivo .map e não será sobrescrito. Escolha outro nome.",
+            fr: "{0} existe déjà sans fichier .map et ne sera pas écrasé. Choisissez un autre nom.",
+            ru: "{0} уже существует без файла .map и не будет перезаписан. Выберите другое имя.",
+        )
+    }
+
+    /// First part of the final imaging notice (sizes already formatted).
+    pub(crate) fn img_summary_head(
+        self,
+        complete: bool,
+        out: &str,
+        read: &str,
+        total: &str,
+    ) -> String {
+        if complete {
+            tf!(self, (out, read, total);
+                en: "Image ready: {0}. {1} of {2} read",
+                tr: "İmaj hazır: {0}. {1} / {2} okundu",
+                de: "Image fertig: {0}. {1} von {2} gelesen",
+                es: "Imagen lista: {0}. {1} de {2} leídos",
+                pt: "Imagem pronta: {0}. {1} de {2} lidos",
+                fr: "Image prête\u{a0}: {0}. {1} lus sur {2}",
+                ru: "Образ готов: {0}. Прочитано {1} из {2}",
+            )
+        } else {
+            tf!(self, (out, read, total);
+                en: "Imaging stopped (partial image): {0}. {1} of {2} read",
+                tr: "İmaj alma durdu (eksik imaj): {0}. {1} / {2} okundu",
+                de: "Imaging abgebrochen (unvollständiges Image): {0}. {1} von {2} gelesen",
+                es: "Creación de imagen detenida (imagen parcial): {0}. {1} de {2} leídos",
+                pt: "Criação de imagem interrompida (imagem parcial): {0}. {1} de {2} lidos",
+                fr: "Création d'image interrompue (image partielle)\u{a0}: {0}. {1} lus sur {2}",
+                ru: "Создание образа остановлено (неполный образ): {0}. Прочитано {1} из {2}",
+            )
+        }
+    }
+
+    pub(crate) fn img_summary_bad(self, bad: &str) -> String {
+        tf!(self, (bad);
+            en: ", {0} unreadable (zeros in the image)",
+            tr: ", {0} okunamadı (imajda sıfır)",
+            de: ", {0} nicht lesbar (im Image mit Nullen gefüllt)",
+            es: ", {0} ilegibles (ceros en la imagen)",
+            pt: ", {0} ilegíveis (zeros na imagem)",
+            fr: ", {0} illisibles (des zéros dans l'image)",
+            ru: ", не удалось прочитать {0} (в образе нули)",
+        )
+    }
+
+    pub(crate) fn img_summary_left(self, left: &str) -> String {
+        tf!(self, (left);
+            en: ", {0} not read yet; pick the same image to continue",
+            tr: ", {0} henüz okunmadı; devam etmek için aynı imajı seçin",
+            de: ", {0} noch nicht gelesen; wählen Sie dasselbe Image, um fortzufahren",
+            es: ", {0} sin leer todavía; elige la misma imagen para continuar",
+            pt: ", {0} ainda não lidos; escolha a mesma imagem para continuar",
+            fr: ", {0} pas encore lus\u{a0}; sélectionnez la même image pour reprendre",
+            ru: ", ещё не прочитано {0}; чтобы продолжить, выберите тот же образ",
+        )
+    }
+
+    pub(crate) fn img_summary_slow(self, events: u32) -> String {
+        t!(self;
+            en: format!(", {} slow reads", events),
+            tr: format!(", {} yavaş okuma", events),
+            de: format!(", {}", self.count(u64::from(events), Noun::SlowRead)),
+            es: format!(", {}", self.count(u64::from(events), Noun::SlowRead)),
+            pt: format!(", {}", self.count(u64::from(events), Noun::SlowRead)),
+            fr: format!(", {}", self.count(u64::from(events), Noun::SlowRead)),
+            ru: format!(", {}", self.count(u64::from(events), Noun::SlowRead)),
+        )
+    }
+
+    pub(crate) fn img_summary_map(self, map: &str) -> String {
+        tf!(self, (map);
+            en: ". Map: {0}.",
+            tr: ". Harita: {0}.",
+            de: ". Map-Datei: {0}.",
+            es: ". Mapa: {0}.",
+            pt: ". Mapa: {0}.",
+            fr: ". Fichier .map\u{a0}: {0}.",
+            ru: ". Карта: {0}.",
+        )
+    }
+
+    pub(crate) fn img_summary_ready(self) -> &'static str {
+        t!(self;
+            en: " It was added to the sources and selected; scan it now.",
+            tr: " Kaynak listesine eklendi ve seçildi; şimdi taratabilirsiniz.",
+            de: " Es wurde zu den Quellen hinzugefügt und ausgewählt; Sie können es jetzt scannen.",
+            es: " Se añadió a las fuentes y quedó seleccionada; ya puedes analizarla.",
+            pt: " Ela foi adicionada às fontes e selecionada; já dá para verificá-la.",
+            fr: " Elle a été ajoutée aux sources et sélectionnée\u{a0}; vous pouvez l'analyser maintenant.",
+            ru: " Образ добавлен в источники и выбран; теперь его можно сканировать.",
+        )
+    }
+
+    /// Final notice after imaging; the sizes are formatted here.
+    pub fn img_summary(self, s: &ImageSummary, out: &str) -> String {
+        let mut t = self.img_summary_head(
+            s.complete(),
+            out,
+            &format_bytes(s.good_bytes),
+            &format_bytes(s.total_bytes),
+        );
+        t.push_str(&self.img_summary_bad(&format_bytes(s.bad_bytes)));
+        if !s.complete() {
+            t.push_str(&self.img_summary_left(&format_bytes(s.remaining_bytes)));
+        }
+        if s.slow_events > 0 {
+            t.push_str(&self.img_summary_slow(s.slow_events));
+        }
+        t.push_str(&self.img_summary_map(&s.map_path.display().to_string()));
+        if s.complete() {
+            t.push_str(self.img_summary_ready());
+        }
+        t
+    }
+
+    /// "Found: N files" pill of the scan progress screen.
+    pub fn found_files_pill(self, n: usize) -> String {
+        t!(self;
+            en: format!("Found: {} files", n),
+            tr: format!("Bulunan: {} dosya", n),
+            de: format!("Gefunden: {}", self.count(n as u64, Noun::File)),
+            es: format!("Encontrados: {}", self.count(n as u64, Noun::File)),
+            pt: format!("Encontrados: {}", self.count(n as u64, Noun::File)),
+            fr: format!("Trouvés\u{a0}: {}", self.count(n as u64, Noun::File)),
+            ru: format!("Найдено файлов: {}", n),
+        )
+    }
+
+    /// "Found: N partitions" pill of the partition search screen.
+    pub fn found_partitions_pill(self, n: usize) -> String {
+        t!(self;
+            en: format!("Found: {} partitions", n),
+            tr: format!("Bulunan: {} bölüm", n),
+            de: format!("Gefunden: {}", self.count(n as u64, Noun::Partition)),
+            es: format!("Encontradas: {}", self.count(n as u64, Noun::Partition)),
+            pt: format!("Encontradas: {}", self.count(n as u64, Noun::Partition)),
+            fr: format!("Trouvées\u{a0}: {}", self.count(n as u64, Noun::Partition)),
+            ru: format!("Найдено разделов: {}", n),
+        )
+    }
+
+    pub fn partitions_found_notice(self, n: usize) -> String {
+        t!(self;
+            en: format!("Found {} partition(s) and added them to the sources. The first one is selected; scan it now.", n),
+            tr: format!("{} bölüm bulundu ve kaynak listesine eklendi. İlki seçildi; şimdi taratabilirsiniz.", n),
+            de: format!("{} gefunden und zu den Quellen hinzugefügt. Die erste ist ausgewählt; Sie können sie jetzt scannen.", self.count(n as u64, Noun::Partition)),
+            es: format!("Se han añadido a las fuentes: {}. Se seleccionó la primera; ya puedes analizarla.", self.count(n as u64, Noun::Partition)),
+            pt: format!("Adicionadas às fontes: {}. A primeira foi selecionada; já dá para verificá-la.", self.count(n as u64, Noun::Partition)),
+            fr: format!("Ajoutées aux sources\u{a0}: {}. La première est sélectionnée\u{a0}; vous pouvez l'analyser maintenant.", self.count(n as u64, Noun::Partition)),
+            ru: format!("Найдено разделов и добавлено в источники: {}. Первый выбран; теперь его можно сканировать.", n),
+        )
+    }
+
+    /// `sectors_file` is the file name of the saved sector dump next to the report.
+    pub fn partition_table_saved(
+        self,
+        table: &str,
+        partitions: usize,
+        report: &str,
+        sectors_file: &str,
+    ) -> String {
+        let parts = self.count(partitions as u64, Noun::Partition);
+        t!(self;
+            en: format!("Partition table saved ({}, {} partitions): {}  +  {}", table, partitions, report, sectors_file),
+            tr: format!("Bölüm tablosu kaydedildi ({}, {} bölüm): {}  +  {}", table, partitions, report, sectors_file),
+            de: format!("Partitionstabelle gespeichert ({}, {}): {}  +  {}", table, parts, report, sectors_file),
+            es: format!("Tabla de particiones guardada ({}, {}): {}  +  {}", table, parts, report, sectors_file),
+            pt: format!("Tabela de partições salva ({}, {}): {}  +  {}", table, parts, report, sectors_file),
+            fr: format!("Table de partitions enregistrée ({}, {})\u{a0}: {}  +  {}", table, parts, report, sectors_file),
+            ru: format!("Таблица разделов сохранена ({}, {}): {}  +  {}", table, parts, report, sectors_file),
+        )
+    }
+
+    pub fn partition_table_failed(self, err: &str) -> String {
+        tf!(self, (err);
+            en: "Could not save the partition table: {0}",
+            tr: "Bölüm tablosu kaydedilemedi: {0}",
+            de: "Die Partitionstabelle konnte nicht gespeichert werden: {0}",
+            es: "No se pudo guardar la tabla de particiones: {0}",
+            pt: "Não foi possível salvar a tabela de partições: {0}",
+            fr: "Impossible d'enregistrer la table de partitions\u{a0}: {0}",
+            ru: "Не удалось сохранить таблицу разделов: {0}",
+        )
+    }
+
+    pub fn scan_saved(self, path: &str) -> String {
+        tf!(self, (path);
+            en: "Scan saved: {0}",
+            tr: "Tarama kaydedildi: {0}",
+            de: "Scan gespeichert: {0}",
+            es: "Análisis guardado: {0}",
+            pt: "Varredura salva: {0}",
+            fr: "Analyse enregistrée\u{a0}: {0}",
+            ru: "Сканирование сохранено: {0}",
+        )
+    }
+
+    pub fn scan_save_failed(self, err: &str) -> String {
+        tf!(self, (err);
+            en: "Could not save the scan: {0}",
+            tr: "Tarama kaydedilemedi: {0}",
+            de: "Der Scan konnte nicht gespeichert werden: {0}",
+            es: "No se pudo guardar el análisis: {0}",
+            pt: "Não foi possível salvar a varredura: {0}",
+            fr: "Impossible d'enregistrer l'analyse\u{a0}: {0}",
+            ru: "Не удалось сохранить сканирование: {0}",
+        )
+    }
+
+    pub fn scan_opened(self, path: &str) -> String {
+        tf!(self, (path);
+            en: "Scan opened: {0}",
+            tr: "Tarama açıldı: {0}",
+            de: "Scan geöffnet: {0}",
+            es: "Análisis abierto: {0}",
+            pt: "Varredura aberta: {0}",
+            fr: "Analyse ouverte\u{a0}: {0}",
+            ru: "Сканирование открыто: {0}",
+        )
+    }
+
+    pub fn scan_open_failed(self, err: &str) -> String {
+        tf!(self, (err);
+            en: "Could not open the scan file: {0}",
+            tr: "Tarama dosyası açılamadı: {0}",
+            de: "Die Scan-Datei konnte nicht geöffnet werden: {0}",
+            es: "No se pudo abrir el archivo de análisis: {0}",
+            pt: "Não foi possível abrir o arquivo de varredura: {0}",
+            fr: "Impossible d'ouvrir le fichier d'analyse\u{a0}: {0}",
+            ru: "Не удалось открыть файл сканирования: {0}",
+        )
+    }
+
+    pub fn source_unavailable(self, name: &str) -> String {
+        tf!(self, (name);
+            en: "The source cannot be opened right now ({0}). Connect the disk / image to preview and recover.",
+            tr: "Kaynak şu an açılamıyor ({0}). Önizleme ve kurtarma için diski / imajı bağlayın.",
+            de: "Die Quelle kann derzeit nicht geöffnet werden ({0}). Verbinden Sie den Datenträger bzw. das Image, um Vorschau und Wiederherstellung zu nutzen.",
+            es: "No se puede abrir el origen en este momento ({0}). Conecta el disco o la imagen para previsualizar y recuperar.",
+            pt: "A origem não pode ser aberta agora ({0}). Conecte o disco ou a imagem para pré-visualizar e recuperar.",
+            fr: "La source est inaccessible pour le moment ({0}). Connectez le disque ou l'image pour prévisualiser et récupérer.",
+            ru: "Сейчас источник открыть не удаётся ({0}). Подключите диск или образ, чтобы использовать просмотр и восстановление.",
+        )
+    }
+
+    pub fn folder_not_mounted(self, folder: &str) -> String {
+        tf!(self, (folder);
+            en: "{0} is not on a mounted drive. Pick the drive or image from the source list instead.",
+            tr: "{0} bağlı bir sürücüde bulunamadı. Sürücüyü veya imajı kaynak listesinden seçin.",
+            de: "{0} befindet sich nicht auf einem eingebundenen Laufwerk. Wählen Sie stattdessen das Laufwerk oder Image aus der Quellenliste.",
+            es: "{0} no está en una unidad montada. Elige en su lugar la unidad o la imagen de la lista de fuentes.",
+            pt: "{0} não está em uma unidade montada. Escolha a unidade ou a imagem na lista de fontes.",
+            fr: "{0} ne se trouve pas sur un lecteur monté. Choisissez plutôt le lecteur ou l'image dans la liste des sources.",
+            ru: "{0} не находится на подключённом диске. Выберите диск или образ в списке источников.",
+        )
+    }
+
+    /// Result line of a finished recovery (the checked part is added separately).
+    pub fn recovered_summary(self, s: &RecoverSummary) -> String {
+        let bytes = format_bytes(s.bytes_written);
+        tf!(self, (
+            s.recovered_intact,
+            bytes,
+            s.recovered_partial,
+            s.recovered_zero_size,
+            s.separated_trimmed,
+            s.skipped_errors,
+            s.elapsed_secs
+        );
+            en: "Recovered: {0} intact ({1}) · {2} partial · {3} zero-byte · {4} TRIM separated · {5} errors ({6:.1}s)",
+            tr: "Kurtarıldı: {0} sağlam ({1}) · {2} eksik · {3} sıfır bayt · {4} TRIM ayrıldı · {5} hata ({6:.1} sn)",
+            de: "Wiederhergestellt: {0} intakt ({1}) · {2} teilweise · {3} Nullbyte · {4} TRIM getrennt · {5} Fehler ({6:.1} s)",
+            es: "Recuperados: {0} intactos ({1}) · {2} parciales · {3} de cero bytes · {4} TRIM separados · {5} errores ({6:.1} s)",
+            pt: "Recuperados: {0} íntegros ({1}) · {2} parciais · {3} com zero byte · {4} TRIM separados · {5} erros ({6:.1} s)",
+            fr: "Récupérés\u{a0}: {0} intacts ({1}) · {2} partiels · {3} de zéro octet · {4} TRIM séparés · {5} erreurs ({6:.1} s)",
+            ru: "Восстановлено: целых — {0} ({1}) · частично — {2} · нулевого размера — {3} · отделено TRIM — {4} · ошибок — {5} ({6:.1} с)",
+        )
+    }
+
+    /// Verification part appended to the recovery result line.
+    pub fn recovered_checked(self, ok: usize, bad: usize) -> String {
+        tf!(self, (ok, bad);
+            en: " · check: {0} OK, {1} corrupt",
+            tr: " · doğrulama: {0} sağlam, {1} bozuk",
+            de: " · Prüfung: {0} in Ordnung, {1} defekt",
+            es: " · comprobación: {0} correctos, {1} dañados",
+            pt: " · verificação: {0} ok, {1} corrompidos",
+            fr: " · vérification\u{a0}: {0} valides, {1} corrompus",
+            ru: " · проверка: целых — {0}, повреждённых — {1}",
+        )
+    }
+
+    pub fn selected_files(self, n: usize, size: &str) -> String {
+        t!(self;
+            en: format!("Selected: {} files ({})", n, size),
+            tr: format!("Seçili: {} dosya ({})", n, size),
+            de: format!("Ausgewählt: {} ({})", self.count(n as u64, Noun::File), size),
+            es: format!("Seleccionados: {} ({})", self.count(n as u64, Noun::File), size),
+            pt: format!("Selecionados: {} ({})", self.count(n as u64, Noun::File), size),
+            fr: format!("Sélectionnés\u{a0}: {} ({})", self.count(n as u64, Noun::File), size),
+            ru: format!("Выбрано файлов: {} ({})", n, size),
+        )
+    }
+}

@@ -104,20 +104,26 @@ pub fn probe_at(dev: &dyn BlockDevice, offset: u64) -> Option<FoundPartition> {
 /// Turns search results into scan sources that read the parent device at the
 /// found offsets (same raw path, shifted base offset, own length).
 pub fn as_devices(parent: &DeviceInfo, found: &[FoundPartition], tr: bool) -> Vec<DeviceInfo> {
+    if tr {
+        as_devices_labeled(parent, found, "Bulunan bölüm", ", yedekten")
+    } else {
+        as_devices_labeled(parent, found, "Found partition", ", from backup")
+    }
+}
+
+/// [`as_devices`] with the display name's wording given: `label` starts it and
+/// `from_backup` is appended for partitions found through a backup boot sector.
+pub fn as_devices_labeled(
+    parent: &DeviceInfo,
+    found: &[FoundPartition],
+    label: &str,
+    from_backup: &str,
+) -> Vec<DeviceInfo> {
     found
         .iter()
         .map(|p| {
             let base = parent.base_offset + p.offset;
-            let label = if tr {
-                "Bulunan bölüm"
-            } else {
-                "Found partition"
-            };
-            let backup = match (p.from_backup, tr) {
-                (true, true) => ", yedekten",
-                (true, false) => ", from backup",
-                _ => "",
-            };
+            let backup = if p.from_backup { from_backup } else { "" };
             DeviceInfo {
                 id: format!("lost:{}:{}", parent.id, base),
                 display_name: format!(

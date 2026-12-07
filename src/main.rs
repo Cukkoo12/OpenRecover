@@ -53,7 +53,12 @@ fn build_app_icon() -> Arc<eframe::egui::IconData> {
     })
 }
 
-fn main() -> eframe::Result<()> {
+fn run() -> eframe::Result<()> {
+    #[cfg(debug_assertions)]
+    if let Some(error) = openrecover::crash::debug_startup_error() {
+        return Err(error);
+    }
+
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("OpenRecover")
@@ -66,6 +71,29 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "OpenRecover",
         options,
-        Box::new(|cc| Ok(Box::new(openrecover::ui::OpenRecoverApp::new(cc)))),
+        Box::new(|cc| {
+            // The graphics driver is loaded by now.
+            openrecover::crash::watch_hard_crashes();
+            Ok(Box::new(openrecover::ui::OpenRecoverApp::new(cc)))
+        }),
     )
+}
+
+fn main() {
+    use openrecover::crash::{self, Fatal};
+
+    crash::install();
+    // The release build has no console: without this, a renderer that cannot
+    // start or a panic would make the window vanish without a word.
+    match std::panic::catch_unwind(run) {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            crash::report_fatal(Fatal::Error(&error));
+            std::process::exit(1);
+        }
+        Err(payload) => {
+            crash::report_fatal(Fatal::Panic(payload.as_ref()));
+            std::process::exit(101);
+        }
+    }
 }

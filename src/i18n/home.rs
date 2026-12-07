@@ -50,6 +50,66 @@ plain_strings! {
         ru: "Запуск от админа",
     }
 
+    crash_notice_title {
+        en: "OpenRecover closed unexpectedly last time",
+        tr: "OpenRecover geçen sefer beklenmedik şekilde kapandı",
+        de: "OpenRecover wurde beim letzten Mal unerwartet beendet",
+        es: "OpenRecover se cerró inesperadamente la última vez",
+        pt: "O OpenRecover fechou inesperadamente da última vez",
+        fr: "OpenRecover s'est fermé de façon inattendue la dernière fois",
+        ru: "В прошлый раз OpenRecover неожиданно закрылся",
+    }
+
+    crash_notice_body {
+        en: "Nothing was sent. To report it, copy the report and paste it into a new GitHub issue. It can contain file or folder names, so read it before you post it.",
+        tr: "Hiçbir şey gönderilmedi. Bildirmek için raporu kopyalayıp yeni bir GitHub issue'suna yapıştırın. Raporda dosya veya klasör adları olabilir; göndermeden önce okuyun.",
+        de: "Es wurde nichts gesendet. Um das Problem zu melden, kopieren Sie den Bericht in ein neues GitHub-Issue. Er kann Datei- oder Ordnernamen enthalten, lesen Sie ihn daher vor dem Absenden.",
+        es: "No se ha enviado nada. Para informar del problema, copia el informe y pégalo en una nueva incidencia de GitHub. Puede contener nombres de archivos o carpetas: léelo antes de publicarlo.",
+        pt: "Nada foi enviado. Para relatar o problema, copie o relatório e cole em uma nova issue do GitHub. Ele pode conter nomes de arquivos ou pastas: leia antes de publicar.",
+        fr: "Rien n'a été envoyé. Pour signaler le problème, copiez le rapport et collez-le dans une nouvelle issue GitHub. Il peut contenir des noms de fichiers ou de dossiers : relisez-le avant de le publier.",
+        ru: "Ничего не отправлено. Чтобы сообщить о проблеме, скопируйте отчёт и вставьте его в новый issue на GitHub. В нём могут быть имена файлов или папок, поэтому прочтите его перед публикацией.",
+    }
+
+    btn_copy_report {
+        en: "Copy report",
+        tr: "Raporu kopyala",
+        de: "Bericht kopieren",
+        es: "Copiar informe",
+        pt: "Copiar relatório",
+        fr: "Copier le rapport",
+        ru: "Копировать отчёт",
+    }
+
+    btn_report_copied {
+        en: "Report copied",
+        tr: "Rapor kopyalandı",
+        de: "Bericht kopiert",
+        es: "Informe copiado",
+        pt: "Relatório copiado",
+        fr: "Rapport copié",
+        ru: "Отчёт скопирован",
+    }
+
+    btn_github_issues {
+        en: "Open GitHub issues",
+        tr: "GitHub issues'u aç",
+        de: "GitHub-Issues öffnen",
+        es: "Abrir GitHub Issues",
+        pt: "Abrir issues no GitHub",
+        fr: "Ouvrir GitHub Issues",
+        ru: "Открыть GitHub Issues",
+    }
+
+    btn_dismiss {
+        en: "Dismiss",
+        tr: "Kapat",
+        de: "Ausblenden",
+        es: "Descartar",
+        pt: "Dispensar",
+        fr: "Ignorer",
+        ru: "Скрыть",
+    }
+
     btn_refresh {
         en: "Refresh",
         tr: "Yenile",

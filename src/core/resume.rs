@@ -66,10 +66,16 @@ impl ResumeConfig {
 /// `%LOCALAPPDATA%\OpenRecover\resume` on Windows, `$XDG_STATE_HOME/openrecover/resume`
 /// (default `~/.local/state/openrecover/resume`) elsewhere.
 pub fn state_dir() -> Option<PathBuf> {
+    Some(app_dir()?.join("resume"))
+}
+
+/// The per-user folder for what the app keeps between runs:
+/// `%LOCALAPPDATA%\OpenRecover` or `$XDG_STATE_HOME/openrecover`.
+pub fn app_dir() -> Option<PathBuf> {
     #[cfg(windows)]
     {
         let base = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty())?;
-        Some(PathBuf::from(base).join("OpenRecover").join("resume"))
+        Some(PathBuf::from(base).join("OpenRecover"))
     }
     #[cfg(not(windows))]
     {
@@ -81,7 +87,7 @@ pub fn state_dir() -> Option<PathBuf> {
                     .filter(|v| !v.is_empty())
                     .map(|h| PathBuf::from(h).join(".local").join("state"))
             })?;
-        Some(base.join("openrecover").join("resume"))
+        Some(base.join("openrecover"))
     }
 }
 

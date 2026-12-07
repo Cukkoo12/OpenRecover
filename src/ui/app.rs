@@ -20,6 +20,7 @@ use crate::core::types::{
     FileHealth, RecoverEvent, RecoverSummary, RecoveredEntry, ScanEvent, ScanMode, ScanOptions,
 };
 use crate::core::{resume, run_scan_resumable, FolderNode};
+use crate::crash;
 use crate::i18n::{self, Lang};
 use crate::ui::fonts;
 use crate::ui::thumbs::{self, Thumb, ThumbLoader};
@@ -317,6 +318,9 @@ pub struct OpenRecoverApp {
     /// temporary shadow copy of it.
     snapshot_offer: Option<DeviceInfo>,
     snapshot_rx: Option<SnapshotResult>,
+    /// Report of the crash that ended the previous run, until dismissed.
+    crash_report: Option<String>,
+    crash_copied: bool,
 }
 
 /// Result of taking a temporary shadow copy: the source to scan, or the
@@ -461,6 +465,8 @@ impl OpenRecoverApp {
             shadow_rx: list_shadows_in_background(&cc.egui_ctx),
             snapshot_offer: None,
             snapshot_rx: None,
+            crash_report: crash::take_report(),
+            crash_copied: false,
         }
     }
 
@@ -1552,6 +1558,8 @@ impl eframe::App for OpenRecoverApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = &ui.ctx().clone();
+        #[cfg(debug_assertions)]
+        crash::debug_trigger(ctx);
         if self.pending_auto_scan {
             self.pending_auto_scan = false;
             self.start_scan(ctx);
@@ -1821,6 +1829,19 @@ impl OpenRecoverApp {
                                         .color(TEXT_SEC),
                                 );
                             });
+
+                            if let Some(report) = &self.crash_report {
+                                ui.add_space(14.0);
+                                if crash_notice(
+                                    ui,
+                                    self.lang,
+                                    report,
+                                    &mut self.crash_copied,
+                                    max_w,
+                                ) {
+                                    self.crash_report = None;
+                                }
+                            }
 
                             if !self.is_admin {
                                 ui.add_space(14.0);
@@ -3517,6 +3538,61 @@ fn file_stem(dev: &DeviceInfo) -> String {
     }
 }
 
+/// "The app closed unexpectedly last time". The report only leaves through the
+/// clipboard, and the link carries none of it. Returns true when dismissed.
+fn crash_notice(
+    ui: &mut egui::Ui,
+    lang: Lang,
+    report: &str,
+    copied: &mut bool,
+    width: f32,
+) -> bool {
+    let mut dismissed = false;
+    egui::Frame::NONE
+        .fill(RED_SOFT)
+        .stroke(Stroke::new(
+            1.0,
+            Color32::from_rgba_unmultiplied(239, 68, 68, 90),
+        ))
+        .corner_radius(10.0)
+        .inner_margin(egui::Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            ui.set_width((width - 28.0).max(120.0));
+            ui.label(
+                RichText::new(lang.crash_notice_title())
+                    .size(13.0)
+                    .strong()
+                    .color(RED),
+            );
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(lang.crash_notice_body())
+                    .size(12.0)
+                    .color(TEXT_SEC),
+            );
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let copy_label = if *copied {
+                    lang.btn_report_copied()
+                } else {
+                    lang.btn_copy_report()
+                };
+                if subtle_button(ui, copy_label).clicked() {
+                    ui.ctx().copy_text(report.to_string());
+                    *copied = true;
+                }
+                if subtle_button(ui, lang.btn_github_issues()).clicked() {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(crash::ISSUES_URL));
+                }
+                if subtle_button(ui, lang.btn_dismiss()).clicked() {
+                    dismissed = true;
+                }
+            });
+        });
+    dismissed
+}
+
 fn section_header(ui: &mut egui::Ui, title: &str) {
     ui.label(RichText::new(title).size(12.0).strong().color(TEXT_SEC));
     ui.add_space(6.0);
@@ -3914,4 +3990,72 @@ fn apply_theme(ctx: &egui::Context) {
         v.widgets.active.fg_stroke = Stroke::new(1.0, TEXT_PRI);
         v.widgets.active.corner_radius = r;
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Drives the crash notice without a window, so no real clipboard or
+    /// browser is touched: egui only reports what it would have done.
+    #[test]
+    fn crash_notice_copies_the_report_links_the_issues_and_goes_away() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(fonts::definitions());
+        ctx.enable_accesskit();
+        let mut copied = false;
+        let mut frame = |events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(900.0, 400.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut dismissed = false;
+            let mut out = ctx.run_ui(input, |ui| {
+                dismissed |= crash_notice(ui, Lang::En, "REPORT", &mut copied, 860.0);
+            });
+            out.textures_delta.clear();
+            (out.platform_output, dismissed)
+        };
+        // Moves to the button with this label and clicks it.
+        let mut click = |label: &str| {
+            let tree = frame(Vec::new()).0.accesskit_update.expect("widget tree");
+            let bounds = tree
+                .nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some(label))
+                .and_then(|(_, node)| node.bounds())
+                .unwrap_or_else(|| panic!("no button {label:?}"));
+            let pos = egui::pos2(
+                ((bounds.x0 + bounds.x1) / 2.0) as f32,
+                ((bounds.y0 + bounds.y1) / 2.0) as f32,
+            );
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            frame(vec![egui::Event::PointerMoved(pos), button(true)]);
+            frame(vec![button(false)])
+        };
+
+        let (out, dismissed) = click(Lang::En.btn_copy_report());
+        assert!(!dismissed);
+        assert!(matches!(
+            out.commands.as_slice(),
+            [egui::OutputCommand::CopyText(text)] if text == "REPORT"
+        ));
+        let (out, dismissed) = click(Lang::En.btn_github_issues());
+        assert!(!dismissed);
+        assert!(matches!(
+            out.commands.as_slice(),
+            [egui::OutputCommand::OpenUrl(open)] if open.url == crash::ISSUES_URL
+        ));
+        assert!(click(Lang::En.btn_dismiss()).1);
+        assert!(copied);
+    }
 }

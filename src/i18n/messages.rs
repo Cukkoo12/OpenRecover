@@ -58,6 +58,46 @@ plain_strings! {
         ru: "снимок не был запрошен",
     }
 
+    crash_dialog_graphics {
+        en: "OpenRecover could not start its graphics. The graphics driver must support OpenGL 2.0 or newer. Update the graphics driver from your PC or graphics card maker and try again.",
+        tr: "OpenRecover grafik arayüzünü başlatamadı. Ekran kartı sürücüsünün OpenGL 2.0 veya üstünü desteklemesi gerekiyor. Sürücüyü bilgisayarınızın ya da ekran kartınızın üreticisinden güncelleyip tekrar deneyin.",
+        de: "OpenRecover konnte die Grafikausgabe nicht starten. Der Grafiktreiber muss OpenGL 2.0 oder neuer unterstützen. Aktualisieren Sie den Grafiktreiber beim Hersteller Ihres PCs oder Ihrer Grafikkarte und versuchen Sie es erneut.",
+        es: "OpenRecover no ha podido iniciar los gráficos. El controlador gráfico debe ser compatible con OpenGL 2.0 o posterior. Actualízalo desde el fabricante de tu PC o de tu tarjeta gráfica y vuelve a intentarlo.",
+        pt: "O OpenRecover não conseguiu iniciar os gráficos. O driver de vídeo precisa ser compatível com OpenGL 2.0 ou superior. Atualize o driver pelo fabricante do seu PC ou da placa de vídeo e tente novamente.",
+        fr: "OpenRecover n'a pas pu démarrer l'affichage graphique. Le pilote graphique doit prendre en charge OpenGL 2.0 ou une version plus récente. Mettez-le à jour auprès du fabricant de votre PC ou de votre carte graphique, puis réessayez.",
+        ru: "OpenRecover не смог запустить графику. Видеодрайвер должен поддерживать OpenGL 2.0 или новее. Обновите драйвер с сайта производителя компьютера или видеокарты и повторите попытку.",
+    }
+
+    crash_dialog_error {
+        en: "OpenRecover ran into an error and has to close.",
+        tr: "OpenRecover bir hatayla karşılaştı ve kapanması gerekiyor.",
+        de: "In OpenRecover ist ein Fehler aufgetreten, die App muss beendet werden.",
+        es: "OpenRecover ha encontrado un error y tiene que cerrarse.",
+        pt: "O OpenRecover encontrou um erro e precisa ser fechado.",
+        fr: "OpenRecover a rencontré une erreur et doit se fermer.",
+        ru: "В OpenRecover произошла ошибка, и программа будет закрыта.",
+    }
+
+    crash_dialog_details {
+        en: "Technical details:",
+        tr: "Teknik ayrıntılar:",
+        de: "Technische Details:",
+        es: "Detalles técnicos:",
+        pt: "Detalhes técnicos:",
+        fr: "Détails techniques :",
+        ru: "Технические сведения:",
+    }
+
+    crash_dialog_question {
+        en: "Press Ctrl+C to copy this message. Nothing is sent automatically.\n\nOpen the GitHub issues page to report the problem?",
+        tr: "Bu iletiyi kopyalamak için Ctrl+C tuşlarına basın. Hiçbir şey kendiliğinden gönderilmez.\n\nSorunu bildirmek için GitHub issues sayfası açılsın mı?",
+        de: "Mit Strg+C kopieren Sie diese Meldung. Es wird nichts automatisch gesendet.\n\nDie GitHub-Issues-Seite öffnen, um das Problem zu melden?",
+        es: "Pulsa Ctrl+C para copiar este mensaje. No se envía nada automáticamente.\n\n¿Abrir la página de incidencias de GitHub para informar del problema?",
+        pt: "Pressione Ctrl+C para copiar esta mensagem. Nada é enviado automaticamente.\n\nAbrir a página de issues do GitHub para relatar o problema?",
+        fr: "Appuyez sur Ctrl+C pour copier ce message. Rien n'est envoyé automatiquement.\n\nOuvrir la page des issues GitHub pour signaler le problème ?",
+        ru: "Нажмите Ctrl+C, чтобы скопировать это сообщение. Ничего не отправляется автоматически.\n\nОткрыть страницу GitHub Issues, чтобы сообщить о проблеме?",
+    }
+
     resume_title {
         en: "Unfinished scan found",
         tr: "Yarım kalmış bir tarama var",

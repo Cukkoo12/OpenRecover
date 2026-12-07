@@ -38,8 +38,8 @@ Geliştirirken yapay zekâ desteği (Claude) kullandım ve bunu saklamıyorum. K
 </a>
 
 - **Microsoft Store:** Tek tıkla kurulum ve otomatik güncellemeler için **[Microsoft Store sayfasından](https://apps.microsoft.com/detail/9p7107gzt7rv)** yükleyebilirsiniz.
-- **Taşınabilir Sürüm (Kurulum Gerektirmez):** **[GitHub Releases (v0.2.0)](https://github.com/Cukkoo12/OpenRecover/releases/latest)** sayfasından tek başına çalışan **[openrecover.exe](https://github.com/Cukkoo12/OpenRecover/releases/latest/download/openrecover.exe)** (`~6 MB`) dosyasını veya `OpenRecover-v0.2.0-windows-x64.zip` paketini indirebilirsiniz.
-- **Linux (ilk sürüm, deneysel):** Aynı sayfada `OpenRecover-v0.2.0-x86_64.AppImage` ve `OpenRecover-v0.2.0-linux-x86_64.tar.gz` var. AppImage'ı çalıştırılabilir yapıp açın (`chmod +x`); diskleri okumak için uygulamadaki **"Yönetici Olarak Aç"** düğmesi `pkexec` ile şifre ister. Sorun görürseniz lütfen bir issue açın.
+- **Taşınabilir Sürüm (Kurulum Gerektirmez):** **[GitHub Releases (v0.2.1)](https://github.com/Cukkoo12/OpenRecover/releases/latest)** sayfasından tek başına çalışan **[openrecover.exe](https://github.com/Cukkoo12/OpenRecover/releases/latest/download/openrecover.exe)** (`~7 MB`) dosyasını veya `OpenRecover-v0.2.1-windows-x64.zip` paketini indirebilirsiniz.
+- **Linux (ilk sürüm, deneysel):** Aynı sayfada `OpenRecover-v0.2.1-x86_64.AppImage` ve `OpenRecover-v0.2.1-linux-x86_64.tar.gz` var. AppImage'ı çalıştırılabilir yapıp açın (`chmod +x`); diskleri okumak için uygulamadaki **"Yönetici Olarak Aç"** düğmesi `pkexec` ile şifre ister. Sorun görürseniz lütfen bir issue açın.
 
 ### Özellikler
 
@@ -140,8 +140,8 @@ I built it with AI assistance (Claude) and I don't hide that. The code is open, 
 </a>
 
 - **Microsoft Store:** Install with one click and automatic updates from the **[Microsoft Store](https://apps.microsoft.com/detail/9p7107gzt7rv)**.
-- **Portable (No Installer):** Grab the standalone **[openrecover.exe](https://github.com/Cukkoo12/OpenRecover/releases/latest/download/openrecover.exe)** (`~6 MB`) or the full archive from **[GitHub Releases](https://github.com/Cukkoo12/OpenRecover/releases/latest)**.
-- **Linux (first release, experimental):** The same page has `OpenRecover-v0.2.0-x86_64.AppImage` and `OpenRecover-v0.2.0-linux-x86_64.tar.gz`. Make the AppImage executable (`chmod +x`) and run it; reading disks needs root, and the **"Run as Admin"** button asks for your password through `pkexec`. Please open an issue if something doesn't work.
+- **Portable (No Installer):** Grab the standalone **[openrecover.exe](https://github.com/Cukkoo12/OpenRecover/releases/latest/download/openrecover.exe)** (`~7 MB`) or the full archive from **[GitHub Releases](https://github.com/Cukkoo12/OpenRecover/releases/latest)**.
+- **Linux (first release, experimental):** The same page has `OpenRecover-v0.2.1-x86_64.AppImage` and `OpenRecover-v0.2.1-linux-x86_64.tar.gz`. Make the AppImage executable (`chmod +x`) and run it; reading disks needs root, and the **"Run as Admin"** button asks for your password through `pkexec`. Please open an issue if something doesn't work.
 
 ### Features
 

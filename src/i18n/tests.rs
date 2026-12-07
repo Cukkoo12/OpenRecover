@@ -452,6 +452,8 @@ const TOKENS: &[&str] = &[
     "USB",
     "SD",
     "Windows",
+    "OpenGL",
+    "GitHub",
     "OpenRecover",
     "openrecover",
     ".img",
@@ -863,6 +865,10 @@ fn button_labels_stay_short() {
         Lang::btn_open_report,
         Lang::resume_start_over,
         Lang::volume_blocked_cancel,
+        Lang::btn_copy_report,
+        Lang::btn_report_copied,
+        Lang::btn_github_issues,
+        Lang::btn_dismiss,
     ];
     for button in buttons {
         let en = button(Lang::En).chars().count();

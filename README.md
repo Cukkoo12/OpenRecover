@@ -7,10 +7,108 @@
 [![Rust](https://img.shields.io/badge/Built%20with-Pure%20Rust-18181b.svg)](Cargo.toml)
 [![Buy Me A Coffee](https://img.shields.io/badge/Buy%20Me%20A%20Coffee-Cukkoo-ea580c?logo=buy-me-a-coffee&logoColor=white)](https://buymeacoffee.com/Cukkoo)
 
-**[Türkçe](#türkçe) · [English](#english) · [Microsoft Store](https://apps.microsoft.com/detail/9p7107gzt7rv) · [Download Windows x64 (`openrecover.exe`)](https://github.com/Cukkoo12/OpenRecover/releases/latest/download/openrecover.exe)**
+**[English](#english) · [Türkçe](#türkçe) · [Microsoft Store](https://apps.microsoft.com/detail/9p7107gzt7rv) · [Download Windows x64 (`openrecover.exe`)](https://github.com/Cukkoo12/OpenRecover/releases/latest/download/openrecover.exe)**
 
 Free, fast, open-source data recovery for **SSDs, HDDs, USB flash drives, SD/microSD cards, and disk images** — a lightweight, zero-paywall open-source alternative to paid recovery software (built in Pure Rust with `eframe` / `egui`).  
 **SSD, HDD, USB bellek, SD/microSD kart ve disk imajları** için ücretsiz, kotasız ve açık kaynak veri/dosya kurtarma uygulaması.
+
+---
+
+## English
+
+**Zero paywalls. Zero 500 MB / 4,000-file limits.**  
+Full folder-tree reconstruction + sector-level signature carving + live preview before recovery — a free open-source alternative to paid data recovery tools.
+
+### Why I built it
+
+The recovery tools I tried started charging past a size limit, so I wrote my own. The first real run was on my own PC's SSD: OpenRecover recovered **268,000+ deleted files (~40 GB)**.
+
+I built it with AI assistance (Claude) and I don't hide that. The code is open, tests are in the repo, and bug reports are welcome.
+
+### Screenshots (English UI)
+
+| Drive Selection                                                  | Results & Live Preview                                                    |
+|:----------------------------------------------------------------:|:-------------------------------------------------------------------------:|
+| ![OpenRecover English Home Screen](docs/screenshots/home_en.png) | ![OpenRecover English Results & Preview](docs/screenshots/results_en.png) |
+
+### Download
+
+<a href="https://apps.microsoft.com/detail/9p7107gzt7rv?launch=true&mode=full">
+  <img src="https://get.microsoft.com/images/en-us%20dark.svg" width="200" alt="Get it from Microsoft" />
+</a>
+
+- **Microsoft Store:** Install with one click and automatic updates from the **[Microsoft Store](https://apps.microsoft.com/detail/9p7107gzt7rv)**.
+- **Portable (No Installer):** Grab the standalone **[openrecover.exe](https://github.com/Cukkoo12/OpenRecover/releases/latest/download/openrecover.exe)** (`~7 MB`) or the full archive from **[GitHub Releases](https://github.com/Cukkoo12/OpenRecover/releases/latest)**.
+- **Linux (first release, experimental):** The same page has `OpenRecover-v0.2.1-x86_64.AppImage` and `OpenRecover-v0.2.1-linux-x86_64.tar.gz`. Make the AppImage executable (`chmod +x`) and run it; reading disks needs root, and the **"Run as Admin"** button asks for your password through `pkexec`. Please open an issue if something doesn't work.
+
+### Features
+
+- **Multi-Device Support:** Internal SSD/HDD (`NVMe`, `SATA`), removable `USB` flash drives, `SD/microSD` memory cards, raw unmounted `PhysicalDrive` partitions (MBR & GPT), and `.img` / `.dd` / `.raw` / `.bin` disk images. Windows and (experimentally) Linux.
+- **Multi-Filesystem Engine (Pure Rust):**
+  - **NTFS:** High-speed buffered `$MFT` parser with USA fixup, `$ATTRIBUTE_LIST`, resident inline data, variable-length signed dataruns, sparse & LZNT1 compressed streams, and deleted directory `SequenceNumber + 1` folder-tree reconstruction.
+  - **exFAT:** Deleted `0x05 / 0x40 / 0x41` directory entries with UTF-16LE filenames and recursive deleted-subfolder traversal.
+  - **FAT32:** Deleted `0xE5` entries with Long File Name (`LFN`) UCS-2 reconstruction and FAT-chain / contiguous recovery.
+  - **ext2/3/4:** Deleted names left in the slack of directory blocks, the inode table, and older directory / inode copies in the journal (jbd2, the `extundelete` technique; since Linux 5.10 the kernel wipes a deleted name and block map, so on ext2 or `^has_journal` volumes neither names nor content come back and only Deep Carving helps); reads 64-bit group descriptors, `flex_bg`, extent trees, indirect blocks, inline data and htree directories. If the primary superblock or group descriptor table is wiped or corrupt, a backup superblock and its descriptors are used instead (best effort: they are as old as the last `mkfs` / resize / `fsck`, and a volume that was reformatted with `mkfs` shows the new, empty file system). `bigalloc`, encrypted files and external journals are not supported.
+  - **Deep Scan (signature carving, multi-core):** photos `JPG`, `PNG`, `GIF`, `BMP`, `WEBP`, `HEIC/AVIF`, `PSD`, `ICO`, camera RAW `CR2/CR3/NEF/ARW/DNG`; video/audio `MP4`, `MOV`, `MKV/WebM`, `AVI`, `WMV/WMA`, `FLV`, `WAV`, `MP3`, `FLAC`, `OGG/Opus`, `M4A`, `MIDI`, `3GP`; documents `PDF`, `DOCX/XLSX/PPTX`, `DOC/XLS/PPT`, `ODT/ODS/ODP`, `EPUB`, `RTF`; archives `ZIP`, `RAR`, `7z`, `APK`; plus `SQLite`. Each file's size is read from its own structure, so files come back neither cut short nor padded. You can limit the scan to some kinds of files (e.g. photos only). Videos and archives over 4 GB are found too, and all volumes of a split RAR set get the same base name (`carved_000001.part1.rar`, `carved_000001.part2.rar`, ...), so WinRAR / 7-Zip open the set without renaming. JPEG and PNG photos and MP4/MOV (H.264/HEVC) videos split into two pieces on disk are recovered by finding and joining the pieces (verified by the PNG chunk CRCs and the video's sample table).
+- **Honest File Status:** Reads the NTFS `$Bitmap`, the FAT table and the exFAT allocation bitmap; deleted files whose space was handed to another file are marked **Overwritten**. TRIM-zeroed files are separated into `_TRIM_Zeroed`.
+- **Bad Sector Handling:** Unreadable sectors are skipped and zero-filled; scans keep going and affected files show up as "partial" in the report.
+- **Lost Partition Search:** Finds NTFS, FAT32 and exFAT partitions on disks with a deleted or damaged partition table, from their boot sectors (for NTFS also from the backup at the partition's end).
+- **Files on Lost / RAW Partitions:** Found partitions also list files that were never deleted. A damaged boot sector is read from its backup (NTFS: last sector, FAT32: sector 6, exFAT: sector 12) and a damaged `$MFT` through `$MFTMirr`.
+- **Partition Table Backup:** With a whole physical disk selected, **"Save Partition Table"** (CLI: `backup-table <source> <out.txt> [--search]`) writes a `.txt` report: table type (MBR/GPT), partitions, lost partitions found by a search, and where each saved piece came from on the disk. Next to it goes a `.bin` with raw copies of the disk's first and last 1 MB and every EBR sector. It never writes to the disk; the report explains how a piece could be put back by hand. It's the safe half of TestDisk's "write".
+- **Disk Imaging (safe for failing drives):** Make an exact copy (`.img`) and scan the copy. Healthy parts are read first; on a read error the area is skipped and revisited in later passes (small blocks, then sector by sector, then retries), ddrescue-style. Unreadable bytes stay zero in the image. Progress is saved to `<image>.map`; if it stops, pick the same image (or run the same CLI command, optionally with `--resume`) to continue.
+- **Recycle Bin:** Files from an emptied Recycle Bin (`$R…`) get their original names and folders back.
+- **Shadow Copies (Previous Versions):** The dated snapshots Windows takes of C: are listed on the home screen. Scanning one lists the files deleted or changed since it was taken; even files TRIM wiped on an SSD can be intact there. (Needs Administrator.)
+- **BitLocker Drives:** Some Windows builds refuse raw reads of BitLocker-encrypted volumes. OpenRecover detects this and offers to scan through a temporary shadow copy (snapshot) of the drive, taken with your OK and deleted when the program closes. CLI: `--snapshot`. (Needs Administrator.)
+- **Recovery Report & Verification:** Every recovery writes a CSV to the destination with per-file status, size and error reason. With "Verify" on, each file is opened and tested (does the photo decode, do the ZIP/Office CRCs match, is the PDF / MP4 structure whole) and its SHA-256 goes into the report. Earlier recoveries are never overwritten.
+- **Thumbnail View:** Results can be shown as a photo grid, which makes finding the right one among thousands of `carved_…jpg` files much easier.
+- **Free-Space-Only Deep Scan:** The deep scan can skip space used by files that aren't deleted (NTFS, FAT32, exFAT, ext4): faster, and no copies of existing files in the results.
+- **Name-Only Files (NTFS, ext4):** The **"Also find files only their name is left of (NTFS, ext4)"** option (CLI: `--names`) reads leftover entries in the unused part of NTFS folder indexes (`$I30`) and ext4 directory blocks. These files' data now belongs to other files, so they can't be recovered, but their name, size and date are listed as "this file was here". Off by default because it makes the scan longer. Shown with the status **"Name Only"**; recovery never writes empty files for them.
+- **Light on Your PC:** Uses about half the memory on drives with millions of files, and scans/recoveries run at low priority so a game or video in the foreground doesn't stutter.
+- **Dates & Sorting:** "Modified" column, sort by any column; recovered files keep their original modified time.
+- **Scan a Folder:** Pick a folder (e.g. Desktop); its drive gets a quick scan and the results open filtered to that folder and its subfolders. You can also browse folder by folder in the results' folder tree.
+- **Save / Open Scans:** Long scans can be saved as `.orscan` and reopened later.
+- **Resume Interrupted Scans:** Deep / Combined scan progress is saved about every 30 s; after the app was closed, crashed, the scan was stopped or the PC restarted, scanning the same source with the same settings offers "Continue the previous scan" (CLI: `--resume`). The saved progress is deleted when the scan completes or after 30 days; scans through a temporary shadow copy (`--snapshot`) can't be resumed.
+- **Live Preview Before Recovery:** Renders recovered photos (`PNG`, `JPG`, `GIF`, `BMP`, `WEBP`), UTF-8 text/JSON/code files, and Hex/ASCII headers inside the UI.
+- **Same-Disk Safety Guard:** Blocks recovering or imaging onto the disk being scanned, including physical disks without a drive letter.
+- **7 UI languages:** English, Türkçe, Deutsch, Español, Português (Brasil), Français and Русский; picked from your system language on first run, switchable live in the app, and your choice is remembered.
+- **CLI (`openrecover-cli`):** A small (~1 MB) tool to scan, recover, find lost partitions, back up the partition table and create images from scripts (`--verify`, `--free-space`, `--types`, `--include-existing`, `--names`, `--snapshot`, `--resume`). In the CLI, `--verify` checks photo structure (PNG chunk CRCs, JPEG/GIF markers, BMP/WebP sizes); the GUI's "Verify" also fully decodes photos.
+
+### Building from Source
+
+```bash
+cargo test --locked
+cargo build --release --locked
+```
+
+Binaries are output to `target/release/openrecover.exe` and `target/release/openrecover-cli.exe`.
+
+> **Windows Note:** Reading live `C:`, `D:`, USB, or SD card block devices requires Administrator privileges (click **"Run as Admin / Yönetici Olarak Aç"** in the top bar). Opening `.img` / `.dd` disk image files works without Admin privileges — you can also launch `openrecover.exe path\to\disk.img --scan` directly.
+
+### CLI Usage
+
+```bash
+# List detected volumes & physical drives
+openrecover-cli list
+
+# Scan C: for deleted AppData/Roaming files and extract safely to D:\Restored
+openrecover-cli scan C: --mode quick --filter AppData/Roaming --out D:\Restored
+
+# Combined tree + deep carving on an SD card image, and save the scan
+openrecover-cli scan sdcard.img --mode combined --out D:\SD_Recovered --save D:\sd.orscan
+
+# Find partitions on a disk whose partition table was wiped, then scan one
+openrecover-cli find-partitions phys:1
+openrecover-cli scan phys:1 --at 1048576 --out D:\Lost_Partition
+
+# Image a failing disk first (progress in E:\failing_disk.img.map; re-run the same command to continue)
+openrecover-cli image phys:1 E:\failing_disk.img --retries 3
+
+# Back up a disk's partition table (and lost partitions) to a file; never writes to the disk
+openrecover-cli backup-table phys:1 D:\disk1_partitions.txt --search
+
+# Scan a BitLocker drive through a temporary shadow copy (needs Administrator)
+openrecover-cli scan C: --mode quick --snapshot --out D:\Restored
+```
 
 ---
 
@@ -111,104 +209,6 @@ openrecover-cli image phys:1 E:\arizali_disk.img --retries 3
 openrecover-cli backup-table phys:1 D:\disk1_bolumler.txt --search
 
 # BitLocker'lı sürücüyü geçici gölge kopya üzerinden tara (Yönetici gerekir)
-openrecover-cli scan C: --mode quick --snapshot --out D:\Restored
-```
-
----
-
-## English
-
-**Zero paywalls. Zero 500 MB / 4,000-file limits.**  
-Full folder-tree reconstruction + sector-level signature carving + live preview before recovery — a free open-source alternative to paid data recovery tools.
-
-### Why I built it
-
-The recovery tools I tried started charging past a size limit, so I wrote my own. The first real run was on my own PC's SSD: OpenRecover recovered **268,000+ deleted files (~40 GB)**.
-
-I built it with AI assistance (Claude) and I don't hide that. The code is open, tests are in the repo, and bug reports are welcome.
-
-### Screenshots (English UI)
-
-| Drive Selection                                                  | Results & Live Preview                                                    |
-|:----------------------------------------------------------------:|:-------------------------------------------------------------------------:|
-| ![OpenRecover English Home Screen](docs/screenshots/home_en.png) | ![OpenRecover English Results & Preview](docs/screenshots/results_en.png) |
-
-### Download
-
-<a href="https://apps.microsoft.com/detail/9p7107gzt7rv?launch=true&mode=full">
-  <img src="https://get.microsoft.com/images/en-us%20dark.svg" width="200" alt="Get it from Microsoft" />
-</a>
-
-- **Microsoft Store:** Install with one click and automatic updates from the **[Microsoft Store](https://apps.microsoft.com/detail/9p7107gzt7rv)**.
-- **Portable (No Installer):** Grab the standalone **[openrecover.exe](https://github.com/Cukkoo12/OpenRecover/releases/latest/download/openrecover.exe)** (`~7 MB`) or the full archive from **[GitHub Releases](https://github.com/Cukkoo12/OpenRecover/releases/latest)**.
-- **Linux (first release, experimental):** The same page has `OpenRecover-v0.2.1-x86_64.AppImage` and `OpenRecover-v0.2.1-linux-x86_64.tar.gz`. Make the AppImage executable (`chmod +x`) and run it; reading disks needs root, and the **"Run as Admin"** button asks for your password through `pkexec`. Please open an issue if something doesn't work.
-
-### Features
-
-- **Multi-Device Support:** Internal SSD/HDD (`NVMe`, `SATA`), removable `USB` flash drives, `SD/microSD` memory cards, raw unmounted `PhysicalDrive` partitions (MBR & GPT), and `.img` / `.dd` / `.raw` / `.bin` disk images. Windows and (experimentally) Linux.
-- **Multi-Filesystem Engine (Pure Rust):**
-  - **NTFS:** High-speed buffered `$MFT` parser with USA fixup, `$ATTRIBUTE_LIST`, resident inline data, variable-length signed dataruns, sparse & LZNT1 compressed streams, and deleted directory `SequenceNumber + 1` folder-tree reconstruction.
-  - **exFAT:** Deleted `0x05 / 0x40 / 0x41` directory entries with UTF-16LE filenames and recursive deleted-subfolder traversal.
-  - **FAT32:** Deleted `0xE5` entries with Long File Name (`LFN`) UCS-2 reconstruction and FAT-chain / contiguous recovery.
-  - **ext2/3/4:** Deleted names left in the slack of directory blocks, the inode table, and older directory / inode copies in the journal (jbd2, the `extundelete` technique; since Linux 5.10 the kernel wipes a deleted name and block map, so on ext2 or `^has_journal` volumes neither names nor content come back and only Deep Carving helps); reads 64-bit group descriptors, `flex_bg`, extent trees, indirect blocks, inline data and htree directories. If the primary superblock or group descriptor table is wiped or corrupt, a backup superblock and its descriptors are used instead (best effort: they are as old as the last `mkfs` / resize / `fsck`, and a volume that was reformatted with `mkfs` shows the new, empty file system). `bigalloc`, encrypted files and external journals are not supported.
-  - **Deep Scan (signature carving, multi-core):** photos `JPG`, `PNG`, `GIF`, `BMP`, `WEBP`, `HEIC/AVIF`, `PSD`, `ICO`, camera RAW `CR2/CR3/NEF/ARW/DNG`; video/audio `MP4`, `MOV`, `MKV/WebM`, `AVI`, `WMV/WMA`, `FLV`, `WAV`, `MP3`, `FLAC`, `OGG/Opus`, `M4A`, `MIDI`, `3GP`; documents `PDF`, `DOCX/XLSX/PPTX`, `DOC/XLS/PPT`, `ODT/ODS/ODP`, `EPUB`, `RTF`; archives `ZIP`, `RAR`, `7z`, `APK`; plus `SQLite`. Each file's size is read from its own structure, so files come back neither cut short nor padded. You can limit the scan to some kinds of files (e.g. photos only). Videos and archives over 4 GB are found too, and all volumes of a split RAR set get the same base name (`carved_000001.part1.rar`, `carved_000001.part2.rar`, ...), so WinRAR / 7-Zip open the set without renaming. JPEG and PNG photos and MP4/MOV (H.264/HEVC) videos split into two pieces on disk are recovered by finding and joining the pieces (verified by the PNG chunk CRCs and the video's sample table).
-- **Honest File Status:** Reads the NTFS `$Bitmap`, the FAT table and the exFAT allocation bitmap; deleted files whose space was handed to another file are marked **Overwritten**. TRIM-zeroed files are separated into `_TRIM_Zeroed`.
-- **Bad Sector Handling:** Unreadable sectors are skipped and zero-filled; scans keep going and affected files show up as "partial" in the report.
-- **Lost Partition Search:** Finds NTFS, FAT32 and exFAT partitions on disks with a deleted or damaged partition table, from their boot sectors (for NTFS also from the backup at the partition's end).
-- **Files on Lost / RAW Partitions:** Found partitions also list files that were never deleted. A damaged boot sector is read from its backup (NTFS: last sector, FAT32: sector 6, exFAT: sector 12) and a damaged `$MFT` through `$MFTMirr`.
-- **Partition Table Backup:** With a whole physical disk selected, **"Save Partition Table"** (CLI: `backup-table <source> <out.txt> [--search]`) writes a `.txt` report: table type (MBR/GPT), partitions, lost partitions found by a search, and where each saved piece came from on the disk. Next to it goes a `.bin` with raw copies of the disk's first and last 1 MB and every EBR sector. It never writes to the disk; the report explains how a piece could be put back by hand. It's the safe half of TestDisk's "write".
-- **Disk Imaging (safe for failing drives):** Make an exact copy (`.img`) and scan the copy. Healthy parts are read first; on a read error the area is skipped and revisited in later passes (small blocks, then sector by sector, then retries), ddrescue-style. Unreadable bytes stay zero in the image. Progress is saved to `<image>.map`; if it stops, pick the same image (or run the same CLI command, optionally with `--resume`) to continue.
-- **Recycle Bin:** Files from an emptied Recycle Bin (`$R…`) get their original names and folders back.
-- **Shadow Copies (Previous Versions):** The dated snapshots Windows takes of C: are listed on the home screen. Scanning one lists the files deleted or changed since it was taken; even files TRIM wiped on an SSD can be intact there. (Needs Administrator.)
-- **BitLocker Drives:** Some Windows builds refuse raw reads of BitLocker-encrypted volumes. OpenRecover detects this and offers to scan through a temporary shadow copy (snapshot) of the drive, taken with your OK and deleted when the program closes. CLI: `--snapshot`. (Needs Administrator.)
-- **Recovery Report & Verification:** Every recovery writes a CSV to the destination with per-file status, size and error reason. With "Verify" on, each file is opened and tested (does the photo decode, do the ZIP/Office CRCs match, is the PDF / MP4 structure whole) and its SHA-256 goes into the report. Earlier recoveries are never overwritten.
-- **Thumbnail View:** Results can be shown as a photo grid, which makes finding the right one among thousands of `carved_…jpg` files much easier.
-- **Free-Space-Only Deep Scan:** The deep scan can skip space used by files that aren't deleted (NTFS, FAT32, exFAT, ext4): faster, and no copies of existing files in the results.
-- **Name-Only Files (NTFS, ext4):** The **"Also find files only their name is left of (NTFS, ext4)"** option (CLI: `--names`) reads leftover entries in the unused part of NTFS folder indexes (`$I30`) and ext4 directory blocks. These files' data now belongs to other files, so they can't be recovered, but their name, size and date are listed as "this file was here". Off by default because it makes the scan longer. Shown with the status **"Name Only"**; recovery never writes empty files for them.
-- **Light on Your PC:** Uses about half the memory on drives with millions of files, and scans/recoveries run at low priority so a game or video in the foreground doesn't stutter.
-- **Dates & Sorting:** "Modified" column, sort by any column; recovered files keep their original modified time.
-- **Scan a Folder:** Pick a folder (e.g. Desktop); its drive gets a quick scan and the results open filtered to that folder and its subfolders. You can also browse folder by folder in the results' folder tree.
-- **Save / Open Scans:** Long scans can be saved as `.orscan` and reopened later.
-- **Resume Interrupted Scans:** Deep / Combined scan progress is saved about every 30 s; after the app was closed, crashed, the scan was stopped or the PC restarted, scanning the same source with the same settings offers "Continue the previous scan" (CLI: `--resume`). The saved progress is deleted when the scan completes or after 30 days; scans through a temporary shadow copy (`--snapshot`) can't be resumed.
-- **Live Preview Before Recovery:** Renders recovered photos (`PNG`, `JPG`, `GIF`, `BMP`, `WEBP`), UTF-8 text/JSON/code files, and Hex/ASCII headers inside the UI.
-- **Same-Disk Safety Guard:** Blocks recovering or imaging onto the disk being scanned, including physical disks without a drive letter.
-- **7 UI languages:** English, Türkçe, Deutsch, Español, Português (Brasil), Français and Русский; picked from your system language on first run, switchable live in the app, and your choice is remembered.
-- **CLI (`openrecover-cli`):** A small (~1 MB) tool to scan, recover, find lost partitions, back up the partition table and create images from scripts (`--verify`, `--free-space`, `--types`, `--include-existing`, `--names`, `--snapshot`, `--resume`). In the CLI, `--verify` checks photo structure (PNG chunk CRCs, JPEG/GIF markers, BMP/WebP sizes); the GUI's "Verify" also fully decodes photos.
-
-### Building from Source
-
-```bash
-cargo test --locked
-cargo build --release --locked
-```
-
-Binaries are output to `target/release/openrecover.exe` and `target/release/openrecover-cli.exe`.
-
-> **Windows Note:** Reading live `C:`, `D:`, USB, or SD card block devices requires Administrator privileges (click **"Run as Admin / Yönetici Olarak Aç"** in the top bar). Opening `.img` / `.dd` disk image files works without Admin privileges — you can also launch `openrecover.exe path\to\disk.img --scan` directly.
-
-### CLI Usage
-
-```bash
-# List detected volumes & physical drives
-openrecover-cli list
-
-# Scan C: for deleted AppData/Roaming files and extract safely to D:\Restored
-openrecover-cli scan C: --mode quick --filter AppData/Roaming --out D:\Restored
-
-# Combined tree + deep carving on an SD card image, and save the scan
-openrecover-cli scan sdcard.img --mode combined --out D:\SD_Recovered --save D:\sd.orscan
-
-# Find partitions on a disk whose partition table was wiped, then scan one
-openrecover-cli find-partitions phys:1
-openrecover-cli scan phys:1 --at 1048576 --out D:\Lost_Partition
-
-# Image a failing disk first (progress in E:\failing_disk.img.map; re-run the same command to continue)
-openrecover-cli image phys:1 E:\failing_disk.img --retries 3
-
-# Back up a disk's partition table (and lost partitions) to a file; never writes to the disk
-openrecover-cli backup-table phys:1 D:\disk1_partitions.txt --search
-
-# Scan a BitLocker drive through a temporary shadow copy (needs Administrator)
 openrecover-cli scan C: --mode quick --snapshot --out D:\Restored
 ```
 

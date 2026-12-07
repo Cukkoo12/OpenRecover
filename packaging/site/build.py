@@ -18,6 +18,7 @@ REPO = "https://github.com/Cukkoo12/OpenRecover"
 STORE = "https://apps.microsoft.com/detail/9p7107gzt7rv"
 PORTABLE = REPO + "/releases/latest/download/openrecover.exe"
 RELEASES = REPO + "/releases/latest"
+DONATE = "https://buymeacoffee.com/Cukkoo"
 
 # Proves ownership to Google Search Console; keep it on the root page.
 VERIFY = '<meta name="google-site-verification" content="bPQp0KdMr7LjBds7EpuGS8rWBGgvp1-UAKRZ0MSvZpE">'
@@ -60,6 +61,17 @@ def buttons(t):
         f'<a class="button" href="{PORTABLE}">{escape(t["portable"])}</a>'
         f'<a href="{RELEASES}">{escape(t["linux"])}</a>'
         f"</div>"
+    )
+
+
+def support(t):
+    return (
+        f'<section class="band" id="support"><div class="wrap">'
+        f'<h2>{escape(t["support_title"])}</h2>'
+        f'<p class="lead">{escape(t["support_text"])}</p>'
+        f'<div class="actions"><a class="button primary" href="{DONATE}">{escape(t["support_button"])}</a>'
+        f'<span>{escape(t["support_note"])}</span></div>'
+        f"</div></section>"
     )
 
 
@@ -162,6 +174,7 @@ def page(code, t):
 <h2>{e("faq_title")}</h2>
 {faq}
 </div></section>
+{support(t)}
 </main>
 <footer><div class="wrap">
 <h2>{e("cta_title")}</h2>
@@ -170,6 +183,7 @@ def page(code, t):
 <a href="{REPO}">{e("source")}</a>
 <a href="{REPO}/blob/main/PRIVACY.md">{e("privacy")}</a>
 <a href="{REPO}/issues">{e("issues")}</a>
+<a href="#support">{e("support_link")}</a>
 </div>
 </div></footer>
 </body>

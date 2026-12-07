@@ -146,6 +146,8 @@ details:last-of-type { border-bottom: 1px solid var(--line); }
 summary { cursor: pointer; padding: 1rem 0; font-weight: 600; }
 details p { margin: 0 0 1.1rem; color: var(--soft); }
 
+#support .actions span { color: var(--soft); font-size: 0.95rem; }
+
 footer { background: var(--ink); color: #fff; }
 footer .wrap { padding-block: 3rem; }
 footer h2 { margin-bottom: 1.25rem; }

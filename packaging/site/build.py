@@ -19,6 +19,9 @@ STORE = "https://apps.microsoft.com/detail/9p7107gzt7rv"
 PORTABLE = REPO + "/releases/latest/download/openrecover.exe"
 RELEASES = REPO + "/releases/latest"
 
+# Proves ownership to Google Search Console; keep it on the root page.
+VERIFY = '<meta name="google-site-verification" content="bPQp0KdMr7LjBds7EpuGS8rWBGgvp1-UAKRZ0MSvZpE">'
+
 COLS, ROWS = 24, 11
 
 
@@ -109,7 +112,7 @@ def page(code, t):
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{e("title")}</title>
-<meta name="description" content="{e("description")}">
+<meta name="description" content="{e("description")}">{(chr(10) + VERIFY) if code == "en" else ""}
 <link rel="canonical" href="{url(code)}">
 {alternates}
 <meta property="og:type" content="website">

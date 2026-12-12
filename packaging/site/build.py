@@ -9,6 +9,7 @@ import shutil
 from html import escape
 from pathlib import Path
 
+import compare
 from strings import LANGS
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -188,6 +189,7 @@ def page(code, t):
 <a href="{REPO}/blob/main/PRIVACY.md">{e("privacy")}</a>
 <a href="{REPO}/issues">{e("issues")}</a>
 <a href="#support">{e("support_link")}</a>
+<a href="{up}compare/index.html" lang="en">Compare with Recuva and PhotoRec</a>
 </div>
 </div></footer>
 </body>
@@ -219,7 +221,9 @@ def main():
     # Serve the files as they are, without Jekyll.
     write(DOCS / ".nojekyll", "")
     write(DOCS / f"{INDEXNOW_KEY}.txt", INDEXNOW_KEY)
-    urls = "".join(f"<url><loc>{url(code)}</loc></url>\n" for code in LANGS)
+    write(DOCS / "compare" / "index.html", compare.page(SITE, STORE))
+    addresses = [url(code) for code in LANGS] + [SITE + "compare/"]
+    urls = "".join(f"<url><loc>{address}</loc></url>\n" for address in addresses)
     write(
         DOCS / "sitemap.xml",
         '<?xml version="1.0" encoding="UTF-8"?>\n'

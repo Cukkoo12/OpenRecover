@@ -148,6 +148,15 @@ details p { margin: 0 0 1.1rem; color: var(--soft); }
 
 #support .actions span { color: var(--soft); font-size: 0.95rem; }
 
+/* comparison page */
+.table { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; min-width: 46rem; font-size: 0.95rem; }
+th, td { border-bottom: 1px solid var(--line); padding: 0.7rem 0.8rem; text-align: left; vertical-align: top; }
+thead th { font: 600 1.1rem var(--display); border-bottom: 3px solid var(--ink); }
+thead th:first-of-type { color: var(--orange-ink); }
+tbody th { font-weight: 600; width: 11rem; }
+.note { font-size: 0.9rem; color: var(--soft); margin: 2rem 0 0; }
+
 footer { background: var(--ink); color: #fff; }
 footer .wrap { padding-block: 3rem; }
 footer h2 { margin-bottom: 1.25rem; }

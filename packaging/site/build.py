@@ -23,6 +23,10 @@ DONATE = "https://buymeacoffee.com/Cukkoo"
 # Proves ownership to Google Search Console; keep it on the root page.
 VERIFY = '<meta name="google-site-verification" content="bPQp0KdMr7LjBds7EpuGS8rWBGgvp1-UAKRZ0MSvZpE">'
 
+# IndexNow (Bing and others): proves that address notices for this site come from us.
+# Public by design.
+INDEXNOW_KEY = "85772f4e12af04b7229100ff5b3daf80"
+
 COLS, ROWS = 24, 11
 
 
@@ -214,6 +218,7 @@ def main():
     shutil.copyfile(Path(__file__).with_name("style.css"), DOCS / "style.css")
     # Serve the files as they are, without Jekyll.
     write(DOCS / ".nojekyll", "")
+    write(DOCS / f"{INDEXNOW_KEY}.txt", INDEXNOW_KEY)
     urls = "".join(f"<url><loc>{url(code)}</loc></url>\n" for code in LANGS)
     write(
         DOCS / "sitemap.xml",

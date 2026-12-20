@@ -73,6 +73,10 @@ OpenRecover is a free, open-source, 100% offline data recovery application built
 
 Key capabilities:
 - NTFS, exFAT and FAT32: deleted files with their original names, folders and dates
+- Formatted NTFS drives: can find files from before a quick format, with their names and folders
+- Lists names and deletion times of deleted files from the NTFS change journals
+- Deep scan also finds text and code files, Windows programs, ISO and VHDX images
+- Opens VHD, VHDX and E01 disk images as well as raw ones
 - ext2/3/4 (Linux drives): finds deleted files from leftovers in directory blocks and the journal; uses backup superblocks if the main one is damaged
 - Deep scan for 30+ file types: photos (JPG, PNG, HEIC, camera RAW), videos (MP4, MOV, MKV), audio (MP3, WAV), documents (PDF, Word, Excel, PowerPoint), archives (ZIP, RAR, 7z)
 - Rejoins JPEG, PNG and MP4/MOV files that were split into two pieces on the disk
@@ -90,13 +94,21 @@ Key capabilities:
 - Interface in 7 languages: English, Türkçe, Deutsch, Español, Português (Brasil), Français, Русский
 
 **Product features:**
-- Recovers deleted files from NTFS, exFAT, FAT32 and ext2/3/4 drives with names, folders and dates, as far as the file system still holds them
-- Deep Scan for 30+ file types: photos, camera RAW, video, audio, documents and archives; rejoins JPEG, PNG and MP4 files that were split in two
+- Recovers deleted files from NTFS, exFAT, FAT32 and ext2/3/4 drives with names and folders, and can find files from before a quick NTFS format
+- Deep Scan for 40+ file types: photos, camera RAW, video, audio, documents, text, programs and archives; rejoins split JPEG, PNG and MP4 files
 - Marks files that were overwritten after deletion, so you know what is really recoverable
 - Safely images failing drives (ddrescue-style, resumable) and scans the copy; keeps going over bad sectors
 - Scans BitLocker drives through a temporary shadow copy, and Windows shadow copies (Previous Versions)
 - Verifies recovered files and writes SHA-256 hashes to a CSV report; never writes to the scanned disk
 - Free, open source, 100% offline, no file-size limits; interface in 7 languages
+
+**What's new in this version:**
+- Find files from before a format on NTFS drives
+- Names of deleted files from the NTFS change journals
+- Deep scan finds text files, programs, ISO and VHDX
+- Opens VHD, VHDX and E01 images
+- Faster deep scan on SSDs
+- Safer: nothing is saved onto the scanned drive
 
 **Search keywords:**
 - file recovery
@@ -116,6 +128,10 @@ OpenRecover; tamamen Pure Rust ile geliştirilmiş, %100 çevrimdışı çalış
 
 Özellikler:
 - NTFS, exFAT ve FAT32: silinen dosyalar orijinal adları, klasörleri ve tarihleriyle
+- Biçimlendirilmiş NTFS sürücüler: hızlı biçimlendirme öncesi dosyaları adları ve klasörleriyle bulabilir
+- Silinen dosyaların adlarını ve silinme zamanlarını NTFS değişiklik günlüklerinden listeler
+- Derin tarama metin ve kod dosyalarını, Windows programlarını, ISO ve VHDX imajlarını da bulur
+- Ham imajların yanında VHD, VHDX ve E01 disk imajlarını da açar
 - ext2/3/4 (Linux diskleri): silinen dosyaları dizin bloklarında ve günlükte kalan izlerden bulur; ana süper blok bozuksa yedek süper blokları kullanır
 - 30'dan fazla dosya türü için derin tarama: fotoğraf (JPG, PNG, HEIC, kamera RAW), video (MP4, MOV, MKV), ses (MP3, WAV), belge (PDF, Word, Excel, PowerPoint), arşiv (ZIP, RAR, 7z)
 - Diskte iki parçaya bölünmüş JPEG, PNG ve MP4/MOV dosyalarını parçalarını bularak birleştirir
@@ -133,13 +149,21 @@ OpenRecover; tamamen Pure Rust ile geliştirilmiş, %100 çevrimdışı çalış
 - 7 dilde arayüz: Türkçe, İngilizce, Almanca, İspanyolca, Portekizce (Brezilya), Fransızca, Rusça
 
 **Ürün özellikleri:**
-- NTFS, exFAT, FAT32 ve ext2/3/4 disklerindeki silinmiş dosyaları, dosya sistemi bildiği ölçüde adları, klasörleri ve tarihleriyle kurtarır
-- 30'dan fazla dosya türü için Derin Tarama: fotoğraf, kamera RAW, video, ses, belge, arşiv; ikiye bölünmüş JPEG, PNG ve MP4 dosyalarını birleştirir
+- NTFS, exFAT, FAT32 ve ext2/3/4 disklerinden silinen dosyaları adları ve klasörleriyle kurtarır; hızlı NTFS biçimlendirmesi öncesini de bulabilir
+- 40'tan fazla tür için Derin Tarama: fotoğraf, video, ses, belge, metin, program, arşiv; ikiye bölünmüş JPEG, PNG ve MP4 dosyalarını birleştirir
 - Silindikten sonra üzerine yazılmış dosyaları işaretler; neyin gerçekten kurtarılabileceğini gösterir
 - Arızalı diskin imajını güvenle alır (ddrescue tarzı, kaldığı yerden devam eder) ve kopyayı tarar; bozuk sektörlerde durmaz
 - BitLocker'lı sürücüleri geçici gölge kopya ile, Windows gölge kopyalarını (Önceki Sürümler) doğrudan tarar
 - Kurtarılan dosyaları doğrular, SHA-256 özetlerini CSV rapora yazar; taranan diske asla yazmaz
 - Ücretsiz, açık kaynaklı, %100 çevrimdışı, dosya boyutu sınırı yok; 7 dilde arayüz
+
+**Bu sürümdeki yenilikler:**
+- NTFS sürücülerde biçimlendirme öncesi dosyaları bulma
+- Silinen dosya adlarını NTFS günlüklerinden listeleme
+- Derin tarama metin dosyaları, programlar, ISO ve VHDX buluyor
+- VHD, VHDX ve E01 imajlarını açma
+- SSD'de daha hızlı derin tarama
+- Daha güvenli: taranan sürücüye hiçbir şey kaydedilmiyor
 
 **Arama anahtar kelimeleri:**
 - dosya kurtarma
@@ -159,6 +183,10 @@ OpenRecover ist eine kostenlose, quelloffene und zu 100 % offline arbeitende Dat
 
 Die wichtigsten Funktionen:
 - NTFS, exFAT und FAT32: gelöschte Dateien mit Originalnamen, Ordnern und Datum
+- Formatierte NTFS-Laufwerke: findet auf Wunsch Dateien von vor einer Schnellformatierung mit Namen und Ordnern
+- Listet Namen und Löschzeiten gelöschter Dateien aus den NTFS-Änderungsjournalen auf
+- Der Tiefenscan findet auch Text- und Codedateien, Windows-Programme, ISO- und VHDX-Abbilder
+- Öffnet neben Roh-Abbildern auch VHD-, VHDX- und E01-Abbilder
 - ext2/3/4 (Linux-Laufwerke): findet gelöschte Dateien anhand von Resten in Verzeichnisblöcken und im Journal; nutzt Backup-Superblöcke, wenn der primäre beschädigt ist
 - Tiefenscan für über 30 Dateitypen: Fotos (JPG, PNG, HEIC, Kamera-RAW), Videos (MP4, MOV, MKV), Audio (MP3, WAV), Dokumente (PDF, Word, Excel, PowerPoint), Archive (ZIP, RAR, 7z)
 - Fügt JPEG-, PNG- und MP4/MOV-Dateien wieder zusammen, die auf dem Datenträger in zwei Teile zerlegt wurden
@@ -176,13 +204,21 @@ Die wichtigsten Funktionen:
 - Oberfläche in 7 Sprachen: English, Türkçe, Deutsch, Español, Português (Brasil), Français, Русский
 
 **Produktfunktionen:**
-- Stellt gelöschte Dateien von NTFS-, exFAT-, FAT32- und ext2/3/4-Laufwerken wieder her, mit Namen, Ordnern und Datum, soweit das Dateisystem sie noch kennt
-- Tiefenscan für über 30 Dateitypen: Fotos, Kamera-RAW, Videos, Audio, Dokumente, Archive; fügt in zwei Teile zerlegte JPEG-, PNG- und MP4-Dateien wieder zusammen
+- Rettet gelöschte Dateien von NTFS, exFAT, FAT32 und ext2/3/4 mit Namen und Ordnern und kann Dateien von vor einer NTFS-Schnellformatierung finden
+- Tiefenscan für über 40 Dateitypen: Fotos, Videos, Audio, Dokumente, Text, Programme, Archive; fügt geteilte JPEG-, PNG- und MP4-Dateien zusammen
 - Markiert nach dem Löschen überschriebene Dateien – so sehen Sie, was wirklich noch zu retten ist
 - Erstellt von defekten Datenträgern sicher ein Image (im ddrescue-Stil, fortsetzbar) und scannt die Kopie; läuft über defekte Sektoren hinweg
 - Scannt BitLocker-Laufwerke über eine temporäre Schattenkopie sowie Windows-Schattenkopien (Vorherige Versionen)
 - Prüft wiederhergestellte Dateien und schreibt SHA-256-Prüfsummen in einen CSV-Bericht; schreibt nie auf den gescannten Datenträger
 - Kostenlos, quelloffen, 100 % offline, ohne Größenlimit; Oberfläche in 7 Sprachen
+
+**Neu in dieser Version:**
+- Dateien von vor einer Formatierung auf NTFS finden
+- Namen gelöschter Dateien aus den NTFS-Journalen
+- Tiefenscan findet Textdateien, Programme, ISO und VHDX
+- Öffnet VHD-, VHDX- und E01-Abbilder
+- Schnellerer Tiefenscan auf SSDs
+- Sicherer: nichts wird auf dem gescannten Laufwerk gespeichert
 
 **Suchbegriffe:**
 - Datenrettung
@@ -202,6 +238,10 @@ OpenRecover es una aplicación de recuperación de datos gratuita, de código ab
 
 Características principales:
 - NTFS, exFAT y FAT32: archivos eliminados con sus nombres originales, carpetas y fechas
+- Unidades NTFS formateadas: puede encontrar archivos anteriores a un formateo rápido, con sus nombres y carpetas
+- Lista nombres y fechas de borrado de archivos eliminados desde los diarios de cambios de NTFS
+- El análisis profundo también encuentra archivos de texto y código, programas de Windows e imágenes ISO y VHDX
+- Abre imágenes de disco VHD, VHDX y E01 además de las imágenes sin formato
 - ext2/3/4 (unidades de Linux): encuentra archivos eliminados a partir de los restos que quedan en los bloques de directorio y en el diario; usa los superbloques de respaldo si el principal está dañado
 - Análisis profundo de más de 30 tipos de archivo: fotos (JPG, PNG, HEIC, RAW de cámara), vídeos (MP4, MOV, MKV), audio (MP3, WAV), documentos (PDF, Word, Excel, PowerPoint), archivos comprimidos (ZIP, RAR, 7z)
 - Reúne los archivos JPEG, PNG y MP4/MOV que estaban divididos en dos partes en el disco
@@ -219,13 +259,21 @@ Características principales:
 - Interfaz en 7 idiomas: English, Türkçe, Deutsch, Español, Português (Brasil), Français, Русский
 
 **Características del producto:**
-- Recupera archivos eliminados de unidades NTFS, exFAT, FAT32 y ext2/3/4, con nombres, carpetas y fechas en la medida en que el sistema de archivos aún los conserve
-- Análisis profundo de más de 30 tipos de archivo: fotos, RAW, vídeo, audio, documentos y comprimidos; reúne archivos JPEG, PNG y MP4 divididos en dos partes
+- Recupera archivos eliminados de NTFS, exFAT, FAT32 y ext2/3/4 con nombres y carpetas, y puede hallar archivos anteriores a un formateo rápido NTFS
+- Análisis profundo de más de 40 tipos: fotos, vídeo, audio, documentos, texto, programas y comprimidos; reúne JPEG, PNG y MP4 divididos
 - Marca los archivos sobrescritos tras eliminarlos, para que sepas qué se puede recuperar de verdad
 - Crea con seguridad la imagen de discos que fallan (estilo ddrescue, reanudable) y analiza la copia; sigue adelante con sectores defectuosos
 - Analiza unidades BitLocker mediante una instantánea temporal y las instantáneas de Windows (Versiones anteriores)
 - Verifica los archivos recuperados y anota su SHA-256 en un informe CSV; nunca escribe en el disco analizado
 - Gratuito, de código abierto, 100 % sin conexión y sin límite de tamaño; interfaz en 7 idiomas
+
+**Novedades de esta versión:**
+- Encuentra archivos anteriores a un formateo en NTFS
+- Nombres de archivos borrados desde los diarios de NTFS
+- El análisis profundo halla textos, programas, ISO y VHDX
+- Abre imágenes VHD, VHDX y E01
+- Análisis profundo más rápido en SSD
+- Más seguro: no se guarda nada en la unidad analizada
 
 **Palabras clave:**
 - recuperar archivos
@@ -245,6 +293,10 @@ O OpenRecover é um aplicativo de recuperação de dados gratuito, de código ab
 
 Principais recursos:
 - NTFS, exFAT e FAT32: arquivos excluídos com nomes originais, pastas e datas
+- Unidades NTFS formatadas: pode achar arquivos de antes de uma formatação rápida, com nomes e pastas
+- Lista nomes e horários de exclusão de arquivos apagados a partir dos journals de alterações do NTFS
+- A varredura profunda também acha arquivos de texto e código, programas do Windows e imagens ISO e VHDX
+- Abre imagens de disco VHD, VHDX e E01, além das imagens brutas
 - ext2/3/4 (unidades Linux): encontra arquivos excluídos a partir de vestígios nos blocos de diretório e no journal; usa superblocos de backup se o principal estiver danificado
 - Varredura profunda para mais de 30 tipos de arquivo: fotos (JPG, PNG, HEIC, RAW de câmera), vídeos (MP4, MOV, MKV), áudio (MP3, WAV), documentos (PDF, Word, Excel, PowerPoint), arquivos compactados (ZIP, RAR, 7z)
 - Junta de volta arquivos JPEG, PNG e MP4/MOV que estavam divididos em duas partes no disco
@@ -262,13 +314,21 @@ Principais recursos:
 - Interface em 7 idiomas: English, Türkçe, Deutsch, Español, Português (Brasil), Français, Русский
 
 **Recursos do produto:**
-- Recupera arquivos excluídos de unidades NTFS, exFAT, FAT32 e ext2/3/4, com nomes, pastas e datas na medida em que o sistema de arquivos ainda os guarda
-- Varredura profunda para mais de 30 tipos de arquivo: fotos, RAW, vídeo, áudio, documentos e compactados; junta JPEG, PNG e MP4 divididos em duas partes
+- Recupera arquivos excluídos de NTFS, exFAT, FAT32 e ext2/3/4 com nomes e pastas, e pode achar arquivos de antes de uma formatação rápida NTFS
+- Varredura profunda para mais de 40 tipos: fotos, vídeo, áudio, documentos, texto, programas e compactados; junta JPEG, PNG e MP4 divididos
 - Marca os arquivos sobrescritos depois de excluídos, para você saber o que realmente dá para recuperar
 - Cria com segurança a imagem de discos com falhas (estilo ddrescue, retomável) e verifica a cópia; continua mesmo com setores defeituosos
 - Verifica unidades BitLocker por meio de uma cópia de sombra temporária e as cópias de sombra do Windows (Versões Anteriores)
 - Verifica os arquivos recuperados e grava o SHA-256 deles em um relatório CSV; nunca grava no disco verificado
 - Gratuito, de código aberto, 100% offline e sem limite de tamanho; interface em 7 idiomas
+
+**Novidades desta versão:**
+- Acha arquivos de antes de uma formatação em NTFS
+- Nomes de arquivos apagados pelos journals do NTFS
+- A varredura profunda acha textos, programas, ISO e VHDX
+- Abre imagens VHD, VHDX e E01
+- Varredura profunda mais rápida em SSDs
+- Mais seguro: nada é salvo na unidade verificada
 
 **Palavras-chave:**
 - recuperar arquivos
@@ -288,6 +348,10 @@ OpenRecover est une application de récupération de données gratuite, open sou
 
 Fonctions principales :
 - NTFS, exFAT et FAT32 : fichiers supprimés avec leurs noms d'origine, leurs dossiers et leurs dates
+- Disques NTFS formatés : peut retrouver les fichiers d’avant un formatage rapide, avec leurs noms et dossiers
+- Liste les noms et dates de suppression des fichiers effacés d’après les journaux de modifications NTFS
+- L’analyse approfondie trouve aussi les fichiers texte et code, les programmes Windows et les images ISO et VHDX
+- Ouvre les images disque VHD, VHDX et E01 en plus des images brutes
 - ext2/3/4 (disques Linux) : retrouve les fichiers supprimés grâce aux traces laissées dans les blocs de répertoire et dans le journal ; utilise les superblocs de secours si le principal est endommagé
 - Analyse approfondie de plus de 30 types de fichiers : photos (JPG, PNG, HEIC, RAW d'appareil photo), vidéos (MP4, MOV, MKV), audio (MP3, WAV), documents (PDF, Word, Excel, PowerPoint), archives (ZIP, RAR, 7z)
 - Réassemble les fichiers JPEG, PNG et MP4/MOV qui étaient coupés en deux morceaux sur le disque
@@ -305,13 +369,21 @@ Fonctions principales :
 - Interface en 7 langues : English, Türkçe, Deutsch, Español, Português (Brasil), Français, Русский
 
 **Fonctionnalités du produit :**
-- Récupère les fichiers supprimés de disques NTFS, exFAT, FAT32 et ext2/3/4, avec noms, dossiers et dates dans la mesure où le système de fichiers les conserve encore
-- Analyse approfondie de plus de 30 types de fichiers : photos, RAW, vidéo, audio, documents, archives ; réassemble les JPEG, PNG et MP4 coupés en deux morceaux
+- Récupère les fichiers supprimés de NTFS, exFAT, FAT32 et ext2/3/4 avec noms et dossiers, et peut retrouver ceux d’avant un formatage rapide NTFS
+- Analyse approfondie de plus de 40 types : photos, vidéo, audio, documents, texte, programmes, archives ; réassemble les JPEG, PNG et MP4 coupés
 - Signale les fichiers écrasés après leur suppression, pour savoir ce qui est réellement récupérable
 - Crée en toute sécurité l'image d'un disque défaillant (façon ddrescue, reprise possible) et analyse la copie ; continue malgré les secteurs défectueux
 - Analyse les lecteurs BitLocker via un cliché temporaire, ainsi que les clichés instantanés de Windows (Versions précédentes)
 - Vérifie les fichiers récupérés et inscrit leur SHA-256 dans un rapport CSV ; n'écrit jamais sur le disque analysé
 - Gratuit, open source, 100 % hors ligne, sans limite de taille ; interface en 7 langues
+
+**Nouveautés de cette version :**
+- Retrouve les fichiers d’avant un formatage sur NTFS
+- Noms des fichiers effacés d’après les journaux NTFS
+- L’analyse approfondie trouve textes, programmes, ISO et VHDX
+- Ouvre les images VHD, VHDX et E01
+- Analyse approfondie plus rapide sur SSD
+- Plus sûr : rien n’est enregistré sur le disque analysé
 
 **Mots-clés de recherche :**
 - récupération de fichiers
@@ -331,6 +403,10 @@ OpenRecover — бесплатная программа для восстано�
 
 Основные возможности:
 - NTFS, exFAT и FAT32: удалённые файлы с исходными именами, папками и датами
+- Отформатированные диски NTFS: может найти файлы, бывшие до быстрого форматирования, с именами и папками
+- Показывает имена и время удаления стёртых файлов по журналам изменений NTFS
+- Глубокое сканирование находит также текстовые файлы и код, программы Windows, образы ISO и VHDX
+- Открывает образы дисков VHD, VHDX и E01, а не только «сырые»
 - ext2/3/4 (диски Linux): находит удалённые файлы по остаткам в блоках каталогов и в журнале; если основной суперблок повреждён, использует резервные
 - Глубокое сканирование более 30 типов файлов: фото (JPG, PNG, HEIC, RAW камер), видео (MP4, MOV, MKV), аудио (MP3, WAV), документы (PDF, Word, Excel, PowerPoint), архивы (ZIP, RAR, 7z)
 - Склеивает файлы JPEG, PNG и MP4/MOV, которые на диске оказались разбиты на две части
@@ -348,13 +424,21 @@ OpenRecover — бесплатная программа для восстано�
 - Интерфейс на 7 языках: English, Türkçe, Deutsch, Español, Português (Brasil), Français, Русский
 
 **Возможности продукта:**
-- Восстанавливает удалённые файлы с дисков NTFS, exFAT, FAT32 и ext2/3/4 с именами, папками и датами — насколько их ещё хранит файловая система
-- Глубокое сканирование 30+ типов файлов: фото, RAW, видео, аудио, документы, архивы; склеивает JPEG, PNG и MP4, разбитые на две части
+- Восстанавливает удалённые файлы с NTFS, exFAT, FAT32 и ext2/3/4 с именами и папками; может найти файлы, бывшие до быстрого форматирования NTFS
+- Глубокое сканирование 40+ типов: фото, видео, аудио, документы, текст, программы, архивы; склеивает разбитые JPEG, PNG и MP4
 - Помечает перезаписанные после удаления файлы, чтобы вы знали, что действительно можно вернуть
 - Безопасно создаёт образ неисправного диска (как ddrescue, с возобновлением) и сканирует копию; не останавливается на сбойных секторах
 - Сканирует диски BitLocker через временный снимок, а также теневые копии Windows (Предыдущие версии)
 - Проверяет восстановленные файлы и записывает SHA-256 в CSV-отчёт; никогда не пишет на сканируемый диск
 - Бесплатно, с открытым кодом, полностью офлайн, без ограничений на размер; интерфейс на 7 языках
+
+**Что нового в этой версии:**
+- Поиск файлов, бывших до форматирования NTFS
+- Имена удалённых файлов из журналов NTFS
+- Глубокое сканирование находит тексты, программы, ISO и VHDX
+- Открывает образы VHD, VHDX и E01
+- Быстрее глубокое сканирование на SSD
+- Безопаснее: на сканируемый диск ничего не сохраняется
 
 **Ключевые слова:**
 - восстановление файлов

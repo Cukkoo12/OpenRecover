@@ -1729,6 +1729,14 @@ fn size_from_header(ext: &str) -> bool {
     )
 }
 
+/// Kinds told by their text alone, which is weak evidence of a separate file.
+fn is_text_kind(ext: &str) -> bool {
+    matches!(
+        ext,
+        "txt" | "csv" | "html" | "xml" | "svg" | "json" | "c" | "php" | "sh" | "py"
+    )
+}
+
 /// Checks the content of `hit`; reads from the device for MP4-like and AVI files.
 fn extent_of(dev: &dyn BlockDevice, hit: &Hit) -> Extent {
     let (off, ext, _, size, frag) = *hit;
@@ -2237,7 +2245,13 @@ pub(crate) fn scan_carve_resumable(
             let mut entry = hit_to_entry(i + 1, h, part);
             // Another file starting inside an unconfirmed one contradicts its size.
             let extent = extent_of(dev.as_ref(), &h);
-            let holds_others = hits.get(i + 1).is_some_and(|n| n.0 < h.0 + h.3);
+            // Programs and disk images really do hold other files, and text
+            // turns up inside many formats: neither speaks against the size.
+            let holds_others = !matches!(h.1, "exe" | "dll" | "iso" | "vhdx")
+                && hits[i + 1..]
+                    .iter()
+                    .take_while(|n| n.0 < h.0 + h.3)
+                    .any(|n| !is_text_kind(n.1));
             if extent == Extent::Broken || (extent == Extent::Claimed && holds_others) {
                 entry.health = FileHealth::PartialOrCorrupted;
             }

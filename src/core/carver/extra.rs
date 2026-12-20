@@ -437,6 +437,21 @@ mod tests {
     }
 
     #[test]
+    fn what_a_program_carries_inside_does_not_make_it_damaged() {
+        let mut exe = program(false);
+        put(
+            &mut exe,
+            2048,
+            b"<?xml version=\"1.0\"?><assembly></assembly>\n",
+        );
+        let mut disk = vec![0u8; 64 * 1024];
+        put(&mut disk, 4096, &exe);
+        let found = scan(disk);
+        let exe = found.iter().find(|e| e.ext == "exe").expect("the program");
+        assert_eq!(exe.health, FileHealth::Intact);
+    }
+
+    #[test]
     fn programs_and_disc_and_disk_images_get_their_full_size() {
         let mut disk = vec![0u8; 8 << 20];
         put(&mut disk, 4096, &program(false));

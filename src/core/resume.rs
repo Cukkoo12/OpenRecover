@@ -91,6 +91,19 @@ pub fn app_dir() -> Option<PathBuf> {
     }
 }
 
+/// The subfolder used when the user picks where checkpoints go because the
+/// usual folder is on the drive being scanned.
+pub const CHOSEN_SUBFOLDER: &str = "OpenRecover-resume";
+
+/// Where to keep checkpoints inside a folder the user picked.
+pub fn chosen_dir(picked: &Path) -> PathBuf {
+    if picked.file_name().is_some_and(|n| n == CHOSEN_SUBFOLDER) {
+        picked.to_path_buf()
+    } else {
+        picked.join(CHOSEN_SUBFOLDER)
+    }
+}
+
 /// Whether scans of this source can be resumed at all.
 pub fn checkpointable(device: &DeviceInfo) -> bool {
     !device.id.starts_with("snapshot:")

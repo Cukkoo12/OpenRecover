@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use crate::core::device::BlockDevice;
 use crate::core::ntfs::lznt1_decompress;
-use crate::core::types::{FilePayload, RecoverEvent, RecoverSummary, RecoveredEntry};
+use crate::core::types::{FileHealth, FilePayload, RecoverEvent, RecoverSummary, RecoveredEntry};
 use crate::core::verify::{self, Sha256, Verdict};
 
 /// Choices for [`recover_entries_with`].
@@ -330,6 +330,8 @@ struct ReportRow {
     error: String,
     sha256: String,
     check: String,
+    /// What the scan said about the file, so the report never loses it.
+    health: &'static str,
 }
 
 fn csv_field(s: &str) -> String {
@@ -355,11 +357,11 @@ pub(crate) fn utc_stamp() -> String {
 fn write_report(dest_dir: &Path, rows: &[ReportRow]) -> io::Result<PathBuf> {
     let path = dest_dir.join(format!("OpenRecover_Report_{}.csv", utc_stamp()));
     let mut out = String::from(
-        "\u{FEFF}status,expected_bytes,written_bytes,source,original_path,saved_to,error,check,sha256\r\n",
+        "\u{FEFF}status,expected_bytes,written_bytes,source,original_path,saved_to,error,check,sha256,health\r\n",
     );
     for r in rows {
         out.push_str(&format!(
-            "{},{},{},{},{},{},{},{},{}\r\n",
+            "{},{},{},{},{},{},{},{},{},{}\r\n",
             r.status,
             r.expected,
             r.written,
@@ -369,6 +371,7 @@ fn write_report(dest_dir: &Path, rows: &[ReportRow]) -> io::Result<PathBuf> {
             csv_field(&r.error),
             csv_field(&r.check),
             r.sha256,
+            csv_field(r.health),
         ));
     }
     fs::create_dir_all(to_long_path(dest_dir))?;
@@ -434,10 +437,11 @@ pub fn recover_entries_with(
             error: String::new(),
             sha256: String::new(),
             check: String::new(),
+            health: entry.health.label(false),
         };
         let mut hasher = opts.verify.then(Sha256::new);
 
-        if entry.health == crate::core::types::FileHealth::NameOnly {
+        if entry.health == FileHealth::NameOnly {
             // Only the name survived; writing an empty file would look like a
             // recovered one.
             row.status = "name_only";
@@ -551,6 +555,13 @@ pub fn recover_entries_with(
                     if separate_trimmed && !has_nonzero && wrote_bytes > 0 {
                         summary.separated_trimmed += 1;
                         row.status = "trim_zeroed";
+                    } else if entry.health == FileHealth::Overwritten {
+                        summary.recovered_overwritten += 1;
+                        summary.bytes_written += wrote_bytes;
+                        row.status = "overwritten";
+                        row.error =
+                            "another file uses this space now; the content is likely not this file's"
+                                .to_string();
                     } else if bad_in_file > 0 {
                         // Full length written, but some sectors are zeros from a bad area.
                         summary.recovered_partial += 1;
@@ -564,6 +575,12 @@ pub fn recover_entries_with(
                         row.status = "partial";
                         row.error =
                             format!("device returned {} of {} bytes", wrote_bytes, entry.size);
+                    } else if entry.health == FileHealth::PartialOrCorrupted {
+                        summary.recovered_partial += 1;
+                        summary.bytes_written += wrote_bytes;
+                        row.status = "partial";
+                        row.error =
+                            "the file system no longer describes the whole file".to_string();
                     } else {
                         summary.recovered_intact += 1;
                         summary.bytes_written += wrote_bytes;
@@ -576,7 +593,7 @@ pub fn recover_entries_with(
                 }
             }
             if let Some(h) = hasher.take() {
-                if matches!(row.status, "recovered" | "partial") {
+                if matches!(row.status, "recovered" | "partial" | "overwritten") {
                     row.sha256 = h.finish_hex();
                     if verify::can_verify(&entry.ext) {
                         match verify::verify_file_with(
@@ -700,6 +717,36 @@ mod tests {
             .lines()
             .map(str::to_string)
             .collect()
+    }
+
+    #[test]
+    fn overwritten_and_damaged_files_are_never_reported_as_intact() {
+        let dest = temp_dir("health");
+        let mut entries = [
+            entry(1, "good.bin", 0, 512),
+            entry(2, "reused.bin", 512, 512),
+            entry(3, "short.bin", 1024, 512),
+        ];
+        entries[1].health = FileHealth::Overwritten;
+        entries[2].health = FileHealth::PartialOrCorrupted;
+        let sum = run(
+            MemDev {
+                data: vec![0x5Au8; 4096],
+                readable: 4096,
+            },
+            &entries,
+            &dest,
+        );
+        assert_eq!(sum.recovered_intact, 1);
+        assert_eq!(sum.recovered_overwritten, 1);
+        assert_eq!(sum.recovered_partial, 1);
+        let lines = report_lines(&sum);
+        assert!(lines[0].ends_with(",sha256,health"), "{}", lines[0]);
+        let row = |name: &str| lines.iter().find(|l| l.contains(name)).expect(name);
+        assert!(row("good.bin").starts_with("recovered,"));
+        assert!(row("reused.bin").starts_with("overwritten,"));
+        assert!(row("short.bin").starts_with("partial,"));
+        let _ = fs::remove_dir_all(&dest);
     }
 
     #[test]
@@ -958,14 +1005,14 @@ mod verify_tests {
         assert_eq!((sum.verified_ok, sum.verified_bad), (1, 1));
         let report = fs::read_to_string(sum.report_path.unwrap()).unwrap();
         let lines: Vec<&str> = report.lines().collect();
-        assert!(lines[0].ends_with("error,check,sha256"));
+        assert!(lines[0].ends_with("error,check,sha256,health"));
         assert!(lines[1].contains(",ok,"), "{}", lines[1]);
         assert!(lines[2].contains("corrupt: not a JPEG"), "{}", lines[2]);
         let mut h = Sha256::new();
         h.update(&png);
-        assert!(lines[1].ends_with(&h.finish_hex()));
+        assert_eq!(lines[1].rsplit(',').nth(1), Some(h.finish_hex().as_str()));
         assert_eq!(
-            lines[3].rsplit(',').next().unwrap().len(),
+            lines[3].rsplit(',').nth(1).unwrap().len(),
             64,
             "unchecked type still hashed"
         );

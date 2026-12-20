@@ -22,6 +22,32 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use device::{detect_filesystem, open_device_reader};
+
+static LOW_POWER: AtomicBool = AtomicBool::new(false);
+
+/// Scans started from now on use few threads, to keep the CPU free and cool.
+pub fn set_low_power(on: bool) {
+    LOW_POWER.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Threads for the heavy part of a scan: one core stays free for the UI. In
+/// low-power mode, a quarter of the cores and two at most.
+pub(crate) fn worker_threads(max: usize) -> usize {
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    workers_for(
+        cores,
+        max,
+        LOW_POWER.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+fn workers_for(cores: usize, max: usize, low_power: bool) -> usize {
+    if low_power {
+        (cores / 4).clamp(1, 2)
+    } else {
+        cores.saturating_sub(1).clamp(1, max)
+    }
+}
 use types::{DeviceInfo, FileSystemKind, RecoveredEntry, ScanEvent, ScanMode, ScanOptions};
 
 /// Tree node representing a folder in the scanned results for fast UI folder browsing.
@@ -186,8 +212,13 @@ pub fn run_scan_resumable(
         Err(e) => return ScanEvent::Failed(e.to_string()),
     };
 
-    // Checkpoints only matter for the long part, the deep scan.
-    let resume = resume.filter(|_| mode != ScanMode::QuickTree && resume::checkpointable(device));
+    // Checkpoints only matter for the long part, the deep scan. They are never
+    // written onto the drive being scanned, whatever folder was asked for.
+    let resume = resume.filter(|c| {
+        mode != ScanMode::QuickTree
+            && resume::checkpointable(device)
+            && !device::is_same_volume(device, &c.dir)
+    });
     let fingerprint = resume.map_or(0, |_| resume::fingerprint(device, dev.as_ref()));
     let mut loaded = resume
         .filter(|c| c.resume)
@@ -572,5 +603,17 @@ mod tests {
             ]
         );
         assert_eq!(data_start(&carved[0]), Some(81_920));
+    }
+}
+
+#[cfg(test)]
+mod worker_tests {
+    #[test]
+    fn low_power_uses_at_most_two_threads() {
+        assert_eq!(super::workers_for(12, 7, false), 7);
+        assert_eq!(super::workers_for(4, 7, false), 3);
+        assert_eq!(super::workers_for(1, 7, false), 1);
+        assert_eq!(super::workers_for(16, 7, true), 2);
+        assert_eq!(super::workers_for(4, 7, true), 1);
     }
 }

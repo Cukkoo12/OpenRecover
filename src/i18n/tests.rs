@@ -156,6 +156,7 @@ fn recover_summary() -> RecoverSummary {
     RecoverSummary {
         recovered_intact: 4111,
         recovered_partial: 4222,
+        recovered_overwritten: 4666,
         recovered_zero_size: 4333,
         separated_trimmed: 4444,
         skipped_errors: 4555,
@@ -318,10 +319,18 @@ fn samples(lang: Lang) -> Vec<Sample> {
             "4333",
             "4444",
             "4555",
+            "4666",
             &bytes(7_000_000),
             "12.5",
             "TRIM",
         ],
+    ));
+
+    v.push(sample("time_left (minutes)", lang.time_left(720), &["12"]));
+    v.push(sample(
+        "time_left (hours)",
+        lang.time_left(7_500),
+        &["2", "5"],
     ));
 
     for (warning, needles) in WARNINGS {
@@ -709,11 +718,11 @@ fn turkish_and_english_wording_is_unchanged() {
     );
     assert_eq!(
         t.recovered_summary(&recover_summary()),
-        "Kurtarıldı: 4111 sağlam (6.7 MB) · 4222 eksik · 4333 sıfır bayt · 4444 TRIM ayrıldı · 4555 hata (12.5 sn)"
+        "Kurtarıldı: 4111 sağlam (6.7 MB) · 4222 eksik · 4666 üzerine yazılmış · 4333 sıfır bayt · 4444 TRIM ayrıldı · 4555 hata (12.5 sn)"
     );
     assert_eq!(
         Lang::En.recovered_summary(&recover_summary()),
-        "Recovered: 4111 intact (6.7 MB) · 4222 partial · 4333 zero-byte · 4444 TRIM separated · 4555 errors (12.5s)"
+        "Recovered: 4111 intact (6.7 MB) · 4222 partial · 4666 overwritten · 4333 zero-byte · 4444 TRIM separated · 4555 errors (12.5s)"
     );
     assert_eq!(t.selected_files(3, "1 MB"), "Seçili: 3 dosya (1 MB)");
     assert_eq!(

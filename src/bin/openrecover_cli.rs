@@ -3,8 +3,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use openrecover::core::device::{
-    enumerate_devices, inspect_image_file, is_same_volume, locate_folder, open_device_for_imaging,
-    open_device_reader, volume_read_blocked,
+    enumerate_devices, inspect_image_file, locate_folder, open_device_for_imaging,
+    open_device_reader, trims_deleted_data, volume_read_blocked, write_risk, WriteRisk,
 };
 use openrecover::core::imaging::{create_image, ImageOptions};
 use openrecover::core::lost_partitions::{as_devices, find_lost_partitions, probe_at};
@@ -30,11 +30,14 @@ fn print_usage() {
     println!("        [--names]  NTFS / ext4: also list names left in folder indexes (data gone)");
     println!("        [--snapshot]  read a drive Windows won't read raw (BitLocker) through a temporary shadow copy");
     println!("        [--verify]  open each recovered file to check it, SHA-256 in the report");
+    println!("        [--low-power]  scan with fewer threads: slower, less CPU");
     println!("        [--resume]  continue an interrupted carve / combined scan of the same drive and options");
     println!(
         r"                    (progress is saved every ~30 s under %LOCALAPPDATA%\OpenRecover\resume, or"
     );
     println!("                    ~/.local/state/openrecover/resume; not for --snapshot scans; kept for 30 days)");
+    println!("        [--resume-dir <folder>]  keep that progress elsewhere; needed when the folder above");
+    println!("                    is on the drive being scanned (nothing is written there then)");
     println!(
         r"  (<source> can also be a folder such as C:\Users\me\Desktop: its drive is scanned, results limited to it)"
     );
@@ -156,8 +159,54 @@ fn find_partitions_cmd(src: &str) {
 
 /// Saves the disk's partition layout; with `--search` also runs a lost
 /// partition search and lists what it finds in the report.
+/// Refuses to write onto the source; warns when that cannot be told.
+fn guard_write(source: &DeviceInfo, path: &Path, action: &str) {
+    match write_risk(source, path) {
+        WriteRisk::Safe => {}
+        WriteRisk::SourceVolume => fail(
+            &format!(
+                "Refusing to {action} onto the source disk: {}",
+                path.display()
+            ),
+            3,
+        ),
+        WriteRisk::Unknown => eprintln!(
+            "Warning: can't tell whether {} is on the source disk. If it is, writing there can \
+             overwrite deleted files.",
+            path.display()
+        ),
+    }
+}
+
+/// Where this scan saves its progress: never on the drive being scanned.
+fn checkpoint_config(
+    device: &DeviceInfo,
+    chosen: Option<&Path>,
+    resume: bool,
+) -> Option<resume::ResumeConfig> {
+    if let Some(dir) = chosen {
+        guard_write(device, dir, "save scan progress");
+        return Some(resume::ResumeConfig {
+            dir: resume::chosen_dir(dir),
+            resume,
+            interval: resume::DEFAULT_INTERVAL,
+        });
+    }
+    let cfg = resume::ResumeConfig::in_state_dir(resume)?;
+    if write_risk(device, &cfg.dir) == WriteRisk::Safe {
+        return Some(cfg);
+    }
+    eprintln!(
+        "Note: progress is not saved, because {} is (or may be) on the drive being scanned. \
+         Add --resume-dir <folder on another drive> to make this scan resumable.",
+        cfg.dir.display()
+    );
+    None
+}
+
 fn backup_table_cmd(src: &str, out: &str, search: bool) {
     let parent = resolve_source(src, true);
+    guard_write(&parent, Path::new(out), "save the partition table");
     let dev = open_device_reader(&parent).unwrap_or_else(|e| fail(&e.to_string(), 2));
     let lost = if search {
         eprintln!("Searching {} for lost partitions...", parent.display_name);
@@ -209,16 +258,7 @@ fn image_cmd(args: &[String]) {
     }
     let source = resolve_source(src, true);
     let out = PathBuf::from(out);
-    let out_dir = out.parent().map(PathBuf::from).unwrap_or_default();
-    if is_same_volume(&source, &out_dir) {
-        fail(
-            &format!(
-                "Refusing to write the image onto the source disk: {}",
-                out.display()
-            ),
-            3,
-        );
-    }
+    guard_write(&source, &out, "write the image");
     let dev = open_device_for_imaging(&source).unwrap_or_else(|e| fail(&e.to_string(), 2));
     println!("Imaging {} -> {}", source.display_name, out.display());
     println!(
@@ -296,6 +336,7 @@ fn scan_cmd(args: &[String]) {
     let mut verify = false;
     let mut snapshot = false;
     let mut resume_flag = false;
+    let mut resume_dir: Option<PathBuf> = None;
 
     let mut i = 3;
     while i < args.len() {
@@ -322,6 +363,10 @@ fn scan_cmd(args: &[String]) {
             }
             "--snapshot" => {
                 snapshot = true;
+                i += 1;
+            }
+            "--low-power" => {
+                openrecover::core::set_low_power(true);
                 i += 1;
             }
             "--verify" => {
@@ -354,6 +399,10 @@ fn scan_cmd(args: &[String]) {
             }
             "--out" if i + 1 < args.len() => {
                 out_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--resume-dir" if i + 1 < args.len() => {
+                resume_dir = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             "--save" if i + 1 < args.len() => {
@@ -417,6 +466,14 @@ fn scan_cmd(args: &[String]) {
         device
     };
 
+    // Checked before the scan: hours of work must not end in a refusal.
+    if let Some(path) = &save_to {
+        guard_write(&device, path, "save the scan");
+    }
+    if let Some(dest) = &out_dir {
+        guard_write(&device, dest, "recover");
+    }
+
     let resume_cfg = if mode == ScanMode::QuickTree || !resume::checkpointable(&device) {
         if resume_flag {
             eprintln!(
@@ -425,7 +482,7 @@ fn scan_cmd(args: &[String]) {
         }
         None
     } else {
-        resume::ResumeConfig::in_state_dir(resume_flag)
+        checkpoint_config(&device, resume_dir.as_deref(), resume_flag)
     };
     if let Some(cfg) = &resume_cfg {
         resume::cleanup_old(&cfg.dir, resume::MAX_AGE);
@@ -449,6 +506,12 @@ fn scan_cmd(args: &[String]) {
         }
     }
 
+    if trims_deleted_data(&device) {
+        eprintln!(
+            "Note: this is an SSD with TRIM; deleted files are usually wiped within minutes, \
+             so the scan may find little or nothing. A shadow copy of the drive is the best chance."
+        );
+    }
     println!("Scanning {} ({:?})...", device.display_name, mode);
     let cancel = Arc::new(AtomicBool::new(false));
     let res = run_scan_resumable(
@@ -529,15 +592,6 @@ fn scan_cmd(args: &[String]) {
         return;
     };
 
-    if is_same_volume(&device, &dest) {
-        fail(
-            &format!(
-                "Refusing to recover onto the scanned disk: {}",
-                dest.display()
-            ),
-            3,
-        );
-    }
     let dev = open_device_reader(&device).unwrap_or_else(|e| fail(&e.to_string(), 2));
     let rec_opts = RecoverOptions {
         separate_trimmed: true,
@@ -563,9 +617,10 @@ fn scan_cmd(args: &[String]) {
         }
     });
     println!(
-        "Recovered: intact={}, partial={}, zero={}, trimmed_sep={}, err={}, bytes={}, dest={}",
+        "Recovered: intact={}, partial={}, overwritten={}, zero={}, trimmed_sep={}, err={}, bytes={}, dest={}",
         sum.recovered_intact,
         sum.recovered_partial,
+        sum.recovered_overwritten,
         sum.recovered_zero_size,
         sum.separated_trimmed,
         sum.skipped_errors,

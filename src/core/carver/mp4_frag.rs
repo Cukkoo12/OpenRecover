@@ -29,7 +29,7 @@
 use std::io;
 
 use super::jpeg_frag::starts_with_known_signature;
-use super::{is_sector_zero, MAX_CARVE_VIDEO};
+use super::{is_sector_zero, Extent, MAX_CARVE_VIDEO};
 use crate::core::device::BlockDevice;
 use crate::core::freespace::AllocMap;
 
@@ -722,6 +722,91 @@ fn carve(
         size >= m_end
     };
     ok.then_some((b_rel, start + b_rel + g, size))
+}
+
+/// Whether the `size` bytes at `start` really hold this MP4 / MOV: it needs a
+/// `moov`, and for video whose samples can be told apart (AVC, HEVC, Motion
+/// JPEG) they must be where the chunk offset table says.
+pub(super) fn extent(dev: &dyn BlockDevice, start: u64, size: u64) -> Extent {
+    let id = Map::identity(start);
+    let mut pos = 0u64;
+    let mut moov = None;
+    let mut mdat = None;
+    for _ in 0..256 {
+        if pos >= size {
+            break;
+        }
+        let Some((typ, len, hl)) = box_header(dev, &id, pos) else {
+            break;
+        };
+        match &typ {
+            b"moov" => moov = moov.or(Some((pos + hl, len - hl))),
+            b"mdat" => mdat = mdat.or(Some((pos + hl, pos.saturating_add(len)))),
+            _ => {}
+        }
+        pos = pos.saturating_add(len);
+    }
+    let Some((at, len)) = moov else {
+        return Extent::Broken;
+    };
+    let (Some(body), Some((payload, m_end))) = (read_moov(dev, start + at, len), mdat) else {
+        return Extent::Claimed;
+    };
+    if let Some(video) = parse_video(&body, payload, m_end) {
+        let idx = picks(0, video.samples.len());
+        let good = idx
+            .iter()
+            .filter(|&&i| sample_valid(dev, &id, &video, i))
+            .count();
+        return if good * 10 >= idx.len() * 9 {
+            Extent::Confirmed
+        } else {
+            Extent::Broken
+        };
+    }
+    match jpeg_samples(&body, payload, m_end) {
+        Some(samples) => {
+            let idx = picks(0, samples.len());
+            let good = idx
+                .iter()
+                .filter(|&&i| {
+                    id.read(dev, samples[i].0, 2)
+                        .is_some_and(|b| b == [0xFF, 0xD8])
+                })
+                .count();
+            if good * 10 >= idx.len() * 9 {
+                Extent::Confirmed
+            } else {
+                Extent::Broken
+            }
+        }
+        None => Extent::Claimed,
+    }
+}
+
+/// Sample table of a Motion JPEG video track (older cameras).
+fn jpeg_samples(moov: &[u8], payload: u64, m_end: u64) -> Option<Vec<(u64, u32)>> {
+    boxes(moov)
+        .filter(|(t, _)| *t == b"trak")
+        .find_map(|(_, trak)| {
+            let stbl = child(child(child(trak, b"mdia")?, b"minf")?, b"stbl")?;
+            let (entry, _) = boxes(child(stbl, b"stsd")?.get(8..)?).next()?;
+            if !matches!(entry, b"jpeg" | b"mjpa" | b"mjpb") {
+                return None;
+            }
+            let (co, co64) = match child(stbl, b"stco") {
+                Some(c) => (c, false),
+                None => (child(stbl, b"co64")?, true),
+            };
+            sample_offsets(
+                child(stbl, b"stsz")?,
+                child(stbl, b"stsc")?,
+                co,
+                co64,
+                payload,
+                m_end,
+            )
+        })
 }
 
 /// Sizes the MP4 / MOV at `start`. A file whose media data is split in two

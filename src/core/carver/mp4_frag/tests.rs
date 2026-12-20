@@ -249,3 +249,28 @@ fn random_junk_stays_bounded() {
     assert!(matches!(r, Mp4Carve::Unknown));
     assert!(t.elapsed().as_secs() < 30, "{:?}", t.elapsed());
 }
+
+#[test]
+fn only_a_video_whose_samples_are_there_is_confirmed() {
+    for moov_last in [false, true] {
+        let f = mp4(moov_last, 60, 1, false);
+        let size = f.len() as u64;
+        let mut disk = vec![0u8; 1 << 20];
+        put(&mut disk, 2 * CL, &f);
+        let check = |d: &[u8]| extent(&MemDev(d.to_vec()), 2 * CL as u64, size);
+        assert_eq!(check(&disk), Extent::Confirmed);
+
+        // A PNG header at a sector start inside the media data stays part of
+        // the video.
+        let mut planted = disk.clone();
+        put(&mut planted, 2 * CL + 40 * 512, b"\x89PNG\r\n\x1a\n");
+        let (_, entries) = scan(planted);
+        assert_eq!(entries.len(), 1, "moov_last={moov_last}");
+
+        // The space behind the header was reused.
+        let from = if moov_last { 64 } else { 4096 };
+        let until = f.len() - if moov_last { 4096 } else { 0 };
+        put(&mut disk, 2 * CL + from, &junk(5, until - from));
+        assert_eq!(check(&disk), Extent::Broken, "moov_last={moov_last}");
+    }
+}

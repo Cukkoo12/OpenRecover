@@ -127,9 +127,227 @@ plain_strings! {
         fr: "Annuler",
         ru: "Отмена",
     }
+
+    resume_unsafe_title {
+        en: "Progress can't be saved on this drive",
+        tr: "İlerleme bu sürücüye kaydedilemez",
+        de: "Fortschritt kann auf diesem Laufwerk nicht gespeichert werden",
+        es: "No se puede guardar el progreso en esta unidad",
+        pt: "Não é possível salvar o progresso nesta unidade",
+        fr: "La progression ne peut pas être enregistrée sur ce lecteur",
+        ru: "Ход сканирования нельзя сохранить на этом диске",
+    }
+
+    resume_unsafe_body {
+        en: "A deep scan saves its progress every 30 seconds so it can be continued later. The usual folder is on the drive you are scanning, and writing there can overwrite deleted files. Choose a folder on another drive, or scan without saving progress. To continue an earlier scan, choose the same folder again.",
+        tr: "Derin tarama, sonra kaldığı yerden devam edebilmek için ilerlemesini 30 saniyede bir kaydeder. Her zamanki klasör taradığınız sürücüde ve oraya yazmak silinmiş dosyaların üzerine yazabilir. Başka bir sürücüde klasör seçin ya da ilerlemeyi kaydetmeden tarayın. Önceki bir taramaya devam etmek için aynı klasörü yeniden seçin.",
+        de: "Ein Tiefenscan speichert alle 30 Sekunden seinen Fortschritt, damit er später fortgesetzt werden kann. Der übliche Ordner liegt auf dem gescannten Laufwerk, und Schreiben dorthin kann gelöschte Dateien überschreiben. Wählen Sie einen Ordner auf einem anderen Laufwerk oder scannen Sie ohne Speichern. Um einen früheren Scan fortzusetzen, wählen Sie denselben Ordner erneut.",
+        es: "Un análisis profundo guarda su progreso cada 30 segundos para poder continuarlo después. La carpeta habitual está en la unidad que está analizando y escribir en ella puede sobrescribir archivos eliminados. Elija una carpeta en otra unidad o analice sin guardar el progreso. Para continuar un análisis anterior, elija de nuevo la misma carpeta.",
+        pt: "A verificação profunda salva o progresso a cada 30 segundos para que possa ser continuada depois. A pasta habitual fica na unidade que você está verificando, e gravar nela pode sobrescrever arquivos excluídos. Escolha uma pasta em outra unidade ou verifique sem salvar o progresso. Para continuar uma verificação anterior, escolha a mesma pasta novamente.",
+        fr: "L'analyse approfondie enregistre sa progression toutes les 30 secondes pour pouvoir être reprise plus tard. Le dossier habituel se trouve sur le lecteur analysé, et y écrire peut écraser des fichiers supprimés. Choisissez un dossier sur un autre lecteur, ou analysez sans enregistrer la progression. Pour reprendre une analyse précédente, choisissez de nouveau le même dossier.",
+        ru: "Глубокое сканирование каждые 30 секунд сохраняет ход работы, чтобы его можно было продолжить позже. Обычная папка находится на сканируемом диске, и запись в неё может затереть удалённые файлы. Выберите папку на другом диске или сканируйте без сохранения. Чтобы продолжить прежнее сканирование, снова выберите ту же папку.",
+    }
+
+    resume_choose_folder {
+        en: "Choose a folder on another drive",
+        tr: "Başka sürücüde klasör seç",
+        de: "Ordner auf anderem Laufwerk wählen",
+        es: "Elegir carpeta en otra unidad",
+        pt: "Escolher pasta em outra unidade",
+        fr: "Choisir un dossier sur un autre lecteur",
+        ru: "Выбрать папку на другом диске",
+    }
+
+    resume_without_saving {
+        en: "Scan without saving progress",
+        tr: "İlerlemeyi kaydetmeden tara",
+        de: "Ohne Speichern scannen",
+        es: "Analizar sin guardar el progreso",
+        pt: "Verificar sem salvar o progresso",
+        fr: "Analyser sans enregistrer",
+        ru: "Сканировать без сохранения",
+    }
+
+    resume_folder_on_source {
+        en: "That folder is on the drive being scanned. Choose one on another drive.",
+        tr: "Bu klasör taranan sürücüde. Başka bir sürücüden seçin.",
+        de: "Dieser Ordner liegt auf dem gescannten Laufwerk. Wählen Sie einen auf einem anderen.",
+        es: "Esa carpeta está en la unidad analizada. Elija una de otra unidad.",
+        pt: "Essa pasta está na unidade verificada. Escolha uma em outra unidade.",
+        fr: "Ce dossier se trouve sur le lecteur analysé. Choisissez-en un sur un autre lecteur.",
+        ru: "Эта папка находится на сканируемом диске. Выберите папку на другом.",
+    }
+
+    write_refused {
+        en: "Not saved: that location is on the drive being recovered. Choose another drive.",
+        tr: "Kaydedilmedi: bu konum kurtarılan sürücüde. Başka bir sürücü seçin.",
+        de: "Nicht gespeichert: Dieser Ort liegt auf dem Laufwerk, das wiederhergestellt wird. Wählen Sie ein anderes.",
+        es: "No se ha guardado: esa ubicación está en la unidad que se está recuperando. Elija otra.",
+        pt: "Não foi salvo: esse local está na unidade em recuperação. Escolha outra.",
+        fr: "Non enregistré\u{a0}: cet emplacement est sur le lecteur à récupérer. Choisissez-en un autre.",
+        ru: "Не сохранено: это место находится на восстанавливаемом диске. Выберите другой.",
+    }
+
+    unknown_drive_warning {
+        en: "OpenRecover can't tell whether this location is on the drive being recovered (Storage Spaces, dynamic disks and network folders hide it). Writing there could overwrite deleted files.",
+        tr: "OpenRecover bu konumun kurtarılan sürücüde olup olmadığını anlayamıyor (Depolama Alanları, dinamik diskler ve ağ klasörleri bunu gizler). Oraya yazmak silinmiş dosyaların üzerine yazabilir.",
+        de: "OpenRecover kann nicht feststellen, ob dieser Ort auf dem Laufwerk liegt, das wiederhergestellt wird (Speicherplätze, dynamische Datenträger und Netzwerkordner verbergen das). Schreiben dorthin könnte gelöschte Dateien überschreiben.",
+        es: "OpenRecover no puede saber si esta ubicación está en la unidad que se recupera (los Espacios de almacenamiento, los discos dinámicos y las carpetas de red lo ocultan). Escribir ahí podría sobrescribir archivos eliminados.",
+        pt: "O OpenRecover não consegue saber se este local está na unidade em recuperação (Espaços de Armazenamento, discos dinâmicos e pastas de rede escondem isso). Gravar ali pode sobrescrever arquivos excluídos.",
+        fr: "OpenRecover ne peut pas savoir si cet emplacement se trouve sur le lecteur à récupérer (les espaces de stockage, les disques dynamiques et les dossiers réseau le masquent). Y écrire pourrait écraser des fichiers supprimés.",
+        ru: "OpenRecover не может определить, находится ли это место на восстанавливаемом диске (дисковые пространства, динамические диски и сетевые папки это скрывают). Запись туда может затереть удалённые файлы.",
+    }
+
+    write_anyway_question {
+        en: "Write there anyway?",
+        tr: "Yine de oraya yazılsın mı?",
+        de: "Trotzdem dorthin schreiben?",
+        es: "¿Escribir ahí de todos modos?",
+        pt: "Gravar ali mesmo assim?",
+        fr: "Écrire là quand même\u{a0}?",
+        ru: "Всё равно записать туда?",
+    }
+
+    opt_low_power {
+        en: "Low power (slower, less CPU)",
+        tr: "Düşük güç (daha yavaş, daha az işlemci)",
+        de: "Stromsparen (langsamer, weniger CPU)",
+        es: "Bajo consumo (más lento, menos CPU)",
+        pt: "Baixo consumo (mais lento, menos CPU)",
+        fr: "Mode économe (plus lent, moins de processeur)",
+        ru: "Экономный режим (медленнее, меньше нагрузка на ЦП)",
+    }
+
+    time_left_under_minute {
+        en: "Less than a minute left",
+        tr: "Bir dakikadan az kaldı",
+        de: "Noch weniger als eine Minute",
+        es: "Queda menos de un minuto",
+        pt: "Falta menos de um minuto",
+        fr: "Moins d’une minute restante",
+        ru: "Осталось меньше минуты",
+    }
+
+    trim_notice {
+        en: "This drive is an SSD with TRIM: deleted files are usually wiped within minutes, so a scan may find little or nothing. A shadow copy of the drive, if there is one, is the best chance.",
+        tr: "Bu sürücü TRIM açık bir SSD: silinen dosyalar genelde dakikalar içinde sıfırlanır, bu yüzden tarama çok az şey bulabilir ya da hiçbir şey bulamayabilir. Sürücünün bir gölge kopyası varsa en iyi şans odur.",
+        de: "Dieses Laufwerk ist eine SSD mit TRIM: Gelöschte Dateien sind meist nach Minuten geleert, ein Scan findet daher vielleicht wenig oder nichts. Eine Schattenkopie des Laufwerks ist, falls vorhanden, die beste Chance.",
+        es: "Esta unidad es un SSD con TRIM: los archivos eliminados suelen borrarse en minutos, así que el análisis puede encontrar poco o nada. Una instantánea de la unidad, si existe, es la mejor opción.",
+        pt: "Esta unidade é um SSD com TRIM: arquivos excluídos costumam ser apagados em minutos, então a verificação pode achar pouco ou nada. Uma cópia de sombra da unidade, se houver, é a melhor chance.",
+        fr: "Ce lecteur est un SSD avec TRIM\u{a0}: les fichiers supprimés sont généralement effacés en quelques minutes, l’analyse peut donc trouver peu ou rien. Un cliché instantané du lecteur, s’il existe, est la meilleure chance.",
+        ru: "Это SSD с TRIM: удалённые файлы обычно стираются за считанные минуты, поэтому сканирование может найти мало или ничего. Лучший шанс — теневая копия диска, если она есть.",
+    }
+
+    empty_why {
+        en: "Why this can happen",
+        tr: "Neden olabilir",
+        de: "Mögliche Ursachen",
+        es: "Por qué puede pasar",
+        pt: "Por que isso acontece",
+        fr: "Causes possibles",
+        ru: "Возможные причины",
+    }
+
+    empty_next {
+        en: "What to try next",
+        tr: "Sırada ne denenebilir",
+        de: "Nächste Schritte",
+        es: "Qué probar ahora",
+        pt: "O que tentar agora",
+        fr: "Que faire ensuite",
+        ru: "Что попробовать дальше",
+    }
+
+    empty_reason_trim {
+        en: "TRIM: the drive has already wiped the space of the deleted files.",
+        tr: "TRIM: sürücü silinen dosyaların alanını çoktan sıfırladı.",
+        de: "TRIM: Das Laufwerk hat den Platz der gelöschten Dateien bereits geleert.",
+        es: "TRIM: la unidad ya borró el espacio de los archivos eliminados.",
+        pt: "TRIM: a unidade já apagou o espaço dos arquivos excluídos.",
+        fr: "TRIM\u{a0}: le lecteur a déjà effacé l’espace des fichiers supprimés.",
+        ru: "TRIM: диск уже стёр место, занятое удалёнными файлами.",
+    }
+
+    empty_reason_reused {
+        en: "New files have been written over the deleted ones.",
+        tr: "Silinen dosyaların üzerine yeni dosyalar yazıldı.",
+        de: "Neue Dateien haben die gelöschten überschrieben.",
+        es: "Se han escrito archivos nuevos sobre los eliminados.",
+        pt: "Novos arquivos foram gravados sobre os excluídos.",
+        fr: "De nouveaux fichiers ont écrasé les fichiers supprimés.",
+        ru: "Поверх удалённых файлов записаны новые.",
+    }
+
+    empty_reason_records {
+        en: "The drive was formatted, or the file system no longer lists the files.",
+        tr: "Sürücü biçimlendirildi ya da dosya sistemi artık bu dosyaları listelemiyor.",
+        de: "Das Laufwerk wurde formatiert, oder das Dateisystem führt die Dateien nicht mehr.",
+        es: "La unidad se formateó o el sistema de archivos ya no registra los archivos.",
+        pt: "A unidade foi formatada ou o sistema de arquivos já não lista os arquivos.",
+        fr: "Le lecteur a été formaté, ou le système de fichiers ne répertorie plus les fichiers.",
+        ru: "Диск отформатирован, или файловая система больше не знает об этих файлах.",
+    }
+
+    empty_next_deep {
+        en: "Deep Scan reads the whole drive and finds files by their content (names are lost).",
+        tr: "Derin Tarama tüm sürücüyü okur ve dosyaları içeriğinden bulur (adlar kaybolur).",
+        de: "Der Tiefenscan liest das ganze Laufwerk und findet Dateien am Inhalt (ohne Namen).",
+        es: "El análisis profundo lee toda la unidad y encuentra archivos por su contenido (sin nombres).",
+        pt: "A verificação profunda lê a unidade inteira e acha arquivos pelo conteúdo (sem nomes).",
+        fr: "L’analyse approfondie lit tout le lecteur et retrouve les fichiers par leur contenu (sans les noms).",
+        ru: "Глубокое сканирование читает весь диск и находит файлы по содержимому (без имён).",
+    }
+
+    empty_next_shadow {
+        en: "Look for a shadow copy (restore point) of the drive on the start screen; it needs administrator rights.",
+        tr: "Ana ekranda sürücünün gölge kopyasına (geri yükleme noktası) bakın; yönetici hakkı gerekir.",
+        de: "Suchen Sie auf der Startseite nach einer Schattenkopie (Wiederherstellungspunkt); dafür sind Administratorrechte nötig.",
+        es: "Busque en la pantalla inicial una instantánea (punto de restauración) de la unidad; requiere permisos de administrador.",
+        pt: "Procure na tela inicial uma cópia de sombra (ponto de restauração) da unidade; requer administrador.",
+        fr: "Cherchez sur l’écran d’accueil un cliché instantané (point de restauration) du lecteur\u{a0}; il faut les droits d’administrateur.",
+        ru: "Поищите на главном экране теневую копию (точку восстановления) диска; нужны права администратора.",
+    }
+
+    empty_next_image {
+        en: "If the drive is failing, save a disk image first and scan the image.",
+        tr: "Sürücü arızalıysa önce disk imajı alın ve imajı tarayın.",
+        de: "Ist das Laufwerk defekt, erstellen Sie zuerst ein Abbild und scannen Sie dieses.",
+        es: "Si la unidad está fallando, guarde primero una imagen de disco y analícela.",
+        pt: "Se a unidade está falhando, salve primeiro uma imagem de disco e verifique a imagem.",
+        fr: "Si le lecteur est défaillant, créez d’abord une image disque et analysez-la.",
+        ru: "Если диск неисправен, сначала сделайте образ и сканируйте его.",
+    }
 }
 
 impl Lang {
+    /// "About 12 min left", for an estimate in seconds.
+    pub fn time_left(self, seconds: u64) -> String {
+        let minutes = seconds.div_ceil(60);
+        if seconds < 60 {
+            return self.time_left_under_minute().to_string();
+        }
+        if minutes < 60 {
+            return tf!(self, (minutes);
+                en: "About {0} min left",
+                tr: "Yaklaşık {0} dk kaldı",
+                de: "Noch etwa {0} Min.",
+                es: "Quedan unos {0} min",
+                pt: "Faltam cerca de {0} min",
+                fr: "Environ {0} min restantes",
+                ru: "Осталось около {0} мин",
+            );
+        }
+        tf!(self, (minutes / 60, minutes % 60);
+            en: "About {0} h {1} min left",
+            tr: "Yaklaşık {0} sa {1} dk kaldı",
+            de: "Noch etwa {0} Std. {1} Min.",
+            es: "Quedan unas {0} h {1} min",
+            pt: "Faltam cerca de {0} h {1} min",
+            fr: "Environ {0} h {1} min restantes",
+            ru: "Осталось около {0} ч {1} мин",
+        )
+    }
+
     pub fn volume_blocked_body(self, drive: &str) -> String {
         tf!(self, (drive);
             en: "Windows won't let {0} be read raw. This happens on drives encrypted with BitLocker.\n\nOpenRecover can take a temporary shadow copy (snapshot) of the drive and scan that instead. It has everything, deleted files included. It takes a few seconds, uses almost no space and is deleted when the program closes.",
@@ -562,15 +780,16 @@ impl Lang {
             s.recovered_zero_size,
             s.separated_trimmed,
             s.skipped_errors,
-            s.elapsed_secs
+            s.elapsed_secs,
+            s.recovered_overwritten
         );
-            en: "Recovered: {0} intact ({1}) · {2} partial · {3} zero-byte · {4} TRIM separated · {5} errors ({6:.1}s)",
-            tr: "Kurtarıldı: {0} sağlam ({1}) · {2} eksik · {3} sıfır bayt · {4} TRIM ayrıldı · {5} hata ({6:.1} sn)",
-            de: "Wiederhergestellt: {0} intakt ({1}) · {2} teilweise · {3} Nullbyte · {4} TRIM getrennt · {5} Fehler ({6:.1} s)",
-            es: "Recuperados: {0} intactos ({1}) · {2} parciales · {3} de cero bytes · {4} TRIM separados · {5} errores ({6:.1} s)",
-            pt: "Recuperados: {0} íntegros ({1}) · {2} parciais · {3} com zero byte · {4} TRIM separados · {5} erros ({6:.1} s)",
-            fr: "Récupérés\u{a0}: {0} intacts ({1}) · {2} partiels · {3} de zéro octet · {4} TRIM séparés · {5} erreurs ({6:.1} s)",
-            ru: "Восстановлено: целых — {0} ({1}) · частично — {2} · нулевого размера — {3} · отделено TRIM — {4} · ошибок — {5} ({6:.1} с)",
+            en: "Recovered: {0} intact ({1}) · {2} partial · {7} overwritten · {3} zero-byte · {4} TRIM separated · {5} errors ({6:.1}s)",
+            tr: "Kurtarıldı: {0} sağlam ({1}) · {2} eksik · {7} üzerine yazılmış · {3} sıfır bayt · {4} TRIM ayrıldı · {5} hata ({6:.1} sn)",
+            de: "Wiederhergestellt: {0} intakt ({1}) · {2} teilweise · {7} überschrieben · {3} Nullbyte · {4} TRIM getrennt · {5} Fehler ({6:.1} s)",
+            es: "Recuperados: {0} intactos ({1}) · {2} parciales · {7} sobrescritos · {3} de cero bytes · {4} TRIM separados · {5} errores ({6:.1} s)",
+            pt: "Recuperados: {0} íntegros ({1}) · {2} parciais · {7} sobrescritos · {3} com zero byte · {4} TRIM separados · {5} erros ({6:.1} s)",
+            fr: "Récupérés\u{a0}: {0} intacts ({1}) · {2} partiels · {7} écrasés · {3} de zéro octet · {4} TRIM séparés · {5} erreurs ({6:.1} s)",
+            ru: "Восстановлено: целых — {0} ({1}) · частично — {2} · перезаписано — {7} · нулевого размера — {3} · отделено TRIM — {4} · ошибок — {5} ({6:.1} с)",
         )
     }
 

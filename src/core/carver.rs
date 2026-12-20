@@ -421,15 +421,29 @@ fn zip_end_matches(dev: &dyn BlockDevice, start: u64, e: u64, rec: &[u8]) -> boo
 const MAX_CARVE_ARCHIVE: u64 = MAX_CARVE_VIDEO;
 const MAX_CARVE_RAW: u64 = 256 * 1024 * 1024;
 
-/// 7-Zip: the signature header stores where the trailing header ends.
-fn carve_7z_size(sec: &[u8], total: u64, start: u64) -> Option<u64> {
+/// 7-Zip: the signature header stores where the trailing header ends. Both
+/// headers carry a CRC, so a stale or damaged one is not taken at its word.
+fn carve_7z_size(dev: &dyn BlockDevice, sec: &[u8], total: u64, start: u64) -> Option<u64> {
+    /// Far more than a real trailing header needs.
+    const MAX_NEXT_HEADER: u64 = 64 << 20;
     if sec.len() < 32 || !sec.starts_with(b"7z\xBC\xAF\x27\x1C") {
         return None;
     }
     let next_off = u64::from_le_bytes(sec[12..20].try_into().ok()?);
     let next_len = u64::from_le_bytes(sec[20..28].try_into().ok()?);
     let size = 32u64.checked_add(next_off)?.checked_add(next_len)?;
-    (next_len > 0 && size <= MAX_CARVE_ARCHIVE && start + size <= total).then_some(size)
+    if next_len == 0
+        || next_len > MAX_NEXT_HEADER
+        || size > MAX_CARVE_ARCHIVE
+        || start + size > total
+        || crc32fast::hash(&sec[12..32]) != u32::from_le_bytes(sec[8..12].try_into().ok()?)
+    {
+        return None;
+    }
+    let next = dev.read_at(start + 32 + next_off, next_len as usize).ok()?;
+    (next.len() as u64 == next_len
+        && crc32fast::hash(&next) == u32::from_le_bytes(sec[28..32].try_into().ok()?))
+    .then_some(size)
 }
 
 /// RAR 5.x variable-length integer (7 bits per byte, high bit = continue).
@@ -1394,7 +1408,7 @@ impl Tracker {
         let hits = self.hits.iter().filter(|h| h.0 < next).copied().collect();
         CarveState {
             next_offset: next,
-            hits: select_hits(hits, step),
+            hits: select_hits(hits, step, &|h| h.4.is_some() || !size_from_header(h.1)),
         }
     }
 }
@@ -1543,7 +1557,7 @@ fn detect_kind(
     } else if sec.starts_with(b"SQLite format 3\0") {
         carve_sqlite_size(sec, total, abs_off).map(|s| ("sqlite", "SQLite", s))
     } else if sec.starts_with(b"7z\xBC\xAF\x27\x1C") {
-        carve_7z_size(sec, total, abs_off).map(|s| ("7z", "7Z", s))
+        carve_7z_size(dev, sec, total, abs_off).map(|s| ("7z", "7Z", s))
     } else if sec.starts_with(b"Rar!\x1A\x07") {
         if !allow("rar") {
             return None;
@@ -1650,23 +1664,144 @@ fn scan_block(
     }
 }
 
+/// How far a hit's content vouches for the size taken for it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Extent {
+    /// The content was followed to the end: what lies inside belongs to it.
+    Confirmed,
+    /// The size is only what a header field says. A stale header left over
+    /// reused space can claim far more than it owns.
+    Claimed,
+    /// The content shows the file is not (all) there.
+    Broken,
+}
+
+/// Kinds whose size is read from a header rather than found in the content.
+fn size_from_header(ext: &str) -> bool {
+    matches!(
+        ext,
+        "mp4"
+            | "mov"
+            | "3gp"
+            | "m4a"
+            | "heic"
+            | "avif"
+            | "cr3"
+            | "avi"
+            | "wav"
+            | "webp"
+            | "sqlite"
+            | "bmp"
+            | "psd"
+            | "wmv"
+    )
+}
+
+/// Checks the content of `hit`; reads from the device for MP4-like and AVI files.
+fn extent_of(dev: &dyn BlockDevice, hit: &Hit) -> Extent {
+    let (off, ext, _, size, frag) = *hit;
+    // A reassembled file was checked piece by piece while it was put together.
+    if frag.is_some() || !size_from_header(ext) {
+        return Extent::Confirmed;
+    }
+    match ext {
+        "mp4" | "mov" | "3gp" | "m4a" | "cr3" => mp4_frag::extent(dev, off, size),
+        "avi" => avi_extent(dev, off, size),
+        _ => Extent::Claimed,
+    }
+}
+
+/// An AVI is confirmed when the entries of its index are where they say.
+fn avi_extent(dev: &dyn BlockDevice, start: u64, size: u64) -> Extent {
+    let read4 = |at: u64| -> Option<[u8; 4]> { dev.read_at(at, 4).ok()?.get(..4)?.try_into().ok() };
+    let mut pos = 12u64;
+    let (mut movi, mut index) = (None, None);
+    for _ in 0..64 {
+        if pos + 8 > size {
+            break;
+        }
+        let Some((id, len)) = read4(start + pos).zip(read4(start + pos + 4)) else {
+            break;
+        };
+        let len = u64::from(u32::from_le_bytes(len));
+        if !id.iter().all(|&c| (0x20..=0x7E).contains(&c)) || pos + 8 + len > size {
+            return Extent::Broken;
+        }
+        if &id == b"LIST" && read4(start + pos + 8) == Some(*b"movi") {
+            movi = Some(pos + 8);
+        }
+        if &id == b"idx1" {
+            index = Some((pos + 8, len));
+        }
+        pos += 8 + len + (len & 1);
+    }
+    // Large OpenDML files have no `idx1`: nothing to check them against.
+    let (Some(movi), Some((at, len))) = (movi, index) else {
+        return Extent::Claimed;
+    };
+    let count = len / 16;
+    if count == 0 {
+        return Extent::Claimed;
+    }
+    let entry = |i: u64| -> Option<([u8; 4], u64, u32)> {
+        let e = dev.read_at(start + at + i * 16, 16).ok()?;
+        Some((
+            e.get(0..4)?.try_into().ok()?,
+            u64::from(u32::from_le_bytes(e.get(8..12)?.try_into().ok()?)),
+            u32::from_le_bytes(e.get(12..16)?.try_into().ok()?),
+        ))
+    };
+    let Some((id, off, _)) = entry(0) else {
+        return Extent::Broken;
+    };
+    // Offsets count from the `movi` tag, or (some writers) from the file start.
+    let base = if read4(start + movi + off) == Some(id) {
+        movi
+    } else {
+        0
+    };
+    let checks = count.min(32);
+    let good = (0..checks)
+        .filter(|&j| {
+            entry(j * (count - 1) / checks.max(2).saturating_sub(1)).is_some_and(
+                |(id, off, len)| {
+                    read4(start + base + off) == Some(id)
+                        && read4(start + base + off + 4) == Some(len.to_le_bytes())
+                },
+            )
+        })
+        .count() as u64;
+    if good * 10 >= checks * 9 {
+        Extent::Confirmed
+    } else {
+        Extent::Broken
+    }
+}
+
 /// Keeps hits in disk order and drops any that start inside a file already carved
 /// (e.g. EXIF thumbnails inside a JPEG), matching a front-to-back sequential scan.
-fn select_hits(mut hits: Vec<Hit>, step: usize) -> Vec<Hit> {
+/// `covers` says whether a file's content backs up its size; when it does not,
+/// files found inside are kept. It is only asked when there is something inside.
+fn select_hits(mut hits: Vec<Hit>, step: usize, covers: &dyn Fn(&Hit) -> bool) -> Vec<Hit> {
     hits.sort_unstable_by_key(|h| h.0);
     let step = step as u64;
     let mut next_allowed = 0u64;
     // Second fragments of kept files: nothing starts inside them.
     let mut second_parts: Vec<(u64, u64)> = Vec::new();
     let mut kept = Vec::with_capacity(hits.len());
-    for h in hits {
+    let mut pending = hits.iter().copied().peekable();
+    while let Some(h) = pending.next() {
         second_parts.retain(|&(_, end)| end > h.0);
         if h.0 < next_allowed || second_parts.iter().any(|&(s, e)| (s..e).contains(&h.0)) {
             continue;
         }
         // A fragmented file only occupies its first fragment up to the gap.
         let first = h.4.map_or(h.3, |f| f.first_len);
-        let advance = first.div_ceil(step).max(1) * step;
+        let mut advance = first.div_ceil(step).max(1) * step;
+        let something_inside = pending.peek().is_some_and(|n| n.0 < h.0 + advance);
+        if something_inside && !covers(&h) {
+            advance = step;
+        }
         next_allowed = h.0 + advance;
         if let Some(f) = h.4 {
             second_parts.push((f.second_off, f.second_off + (h.3 - f.first_len)));
@@ -1831,11 +1966,7 @@ fn hit_to_entry(
 
 /// Number of signature-scanning workers. One extra thread does the sequential reads.
 fn carve_workers() -> usize {
-    std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .saturating_sub(1)
-        .clamp(1, 7)
+    crate::core::worker_threads(7)
 }
 
 /// Deep sector-aligned signature scanner across any disk, partition, or raw `.img` file.
@@ -2045,15 +2176,26 @@ pub(crate) fn scan_carve_resumable(
     {
         return Err(e);
     }
-    let hits = select_hits(std::mem::take(&mut lock_tracker(&tracker).hits), step);
+    let hits = select_hits(
+        std::mem::take(&mut lock_tracker(&tracker).hits),
+        step,
+        &|h| extent_of(dev.as_ref(), h) == Extent::Confirmed,
+    );
     let mut entries = hits
-        .into_iter()
+        .iter()
         .enumerate()
-        .map(|(i, h)| {
+        .map(|(i, &h)| {
             let part = (h.1 == "rar")
                 .then(|| rar_volume_part(dev.as_ref(), h.0))
                 .flatten();
-            hit_to_entry(i + 1, h, part)
+            let mut entry = hit_to_entry(i + 1, h, part);
+            // Another file starting inside an unconfirmed one contradicts its size.
+            let extent = extent_of(dev.as_ref(), &h);
+            let holds_others = hits.get(i + 1).is_some_and(|n| n.0 < h.0 + h.3);
+            if extent == Extent::Broken || (extent == Extent::Claimed && holds_others) {
+                entry.health = FileHealth::PartialOrCorrupted;
+            }
+            entry
         })
         .collect::<Vec<_>>();
     name_rar_sets(&mut entries);
@@ -2249,10 +2391,12 @@ mod tests {
 
     fn make_7z() -> Vec<u8> {
         let mut f = b"7z\xBC\xAF\x27\x1C\x00\x04".to_vec();
-        f.extend_from_slice(&[0u8; 4]); // start header CRC
-        f.extend_from_slice(&100u64.to_le_bytes()); // next header offset
-        f.extend_from_slice(&20u64.to_le_bytes()); // next header size
-        f.extend_from_slice(&[0u8; 4]);
+        let mut start = Vec::new();
+        start.extend_from_slice(&100u64.to_le_bytes()); // next header offset
+        start.extend_from_slice(&20u64.to_le_bytes()); // next header size
+        start.extend_from_slice(&crc32fast::hash(&[0x37; 20]).to_le_bytes());
+        f.extend_from_slice(&crc32fast::hash(&start).to_le_bytes());
+        f.extend_from_slice(&start);
         f.resize(32 + 100 + 20, 0x37);
         f
     }
@@ -2387,6 +2531,51 @@ mod tests {
         let found: Vec<String> = scan(disk).into_iter().map(|(_, ext, _)| ext).collect();
         let expected: Vec<String> = files.iter().map(|(_, e)| e.to_string()).collect();
         assert_eq!(found, expected);
+    }
+
+    #[test]
+    fn a_stale_header_does_not_hide_the_files_over_it() {
+        // Headers left over from deleted files, their space reused by photos.
+        // Each claims far more than it still owns (v0.2.1 hid every PNG here).
+        let mut mp4 = Vec::new();
+        mp4.extend_from_slice(&24u32.to_be_bytes());
+        mp4.extend_from_slice(b"ftypisom");
+        mp4.extend_from_slice(&[0u8; 12]);
+        mp4.extend_from_slice(&(40_000u32).to_be_bytes());
+        mp4.extend_from_slice(b"mdat");
+        let mut avi = b"RIFF".to_vec();
+        avi.extend_from_slice(&40_000u32.to_le_bytes());
+        avi.extend_from_slice(b"AVI ");
+        let mut wav = b"RIFF".to_vec();
+        wav.extend_from_slice(&40_000u32.to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        let mut db = vec![0u8; 100];
+        db[..16].copy_from_slice(b"SQLite format 3\0");
+        db[16..18].copy_from_slice(&4096u16.to_be_bytes());
+        db[28..32].copy_from_slice(&10u32.to_be_bytes());
+        // The next header CRC does not match: the archive's end was overwritten.
+        let mut sevenz = make_7z();
+        let last = sevenz.len() - 1;
+        sevenz[last] ^= 0xFF;
+
+        for (name, header) in [
+            ("mp4", mp4),
+            ("avi", avi),
+            ("wav", wav),
+            ("sqlite", db),
+            ("7z", sevenz),
+        ] {
+            let mut disk = vec![0u8; 128 * 1024];
+            disk[4096..4096 + header.len()].copy_from_slice(&header);
+            let photo = make_png(100);
+            for slot in 0..4 {
+                let off = 8192 + slot * 4096;
+                disk[off..off + photo.len()].copy_from_slice(&photo);
+            }
+            let found = scan(disk);
+            let photos = found.iter().filter(|f| f.1 == "png").count();
+            assert_eq!(photos, 4, "behind a stale {name} header: {found:?}");
+        }
     }
 
     #[test]

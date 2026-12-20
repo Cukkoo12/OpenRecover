@@ -821,7 +821,35 @@ fn mount_prefix_matches(mount: &str, dest_dir: &Path) -> bool {
     dst_str.starts_with(&src_prefix)
 }
 
-/// Decides whether writing into `dest_dir` could overwrite the data being recovered.
+/// What writing into a folder could do to the data being recovered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteRisk {
+    /// The folder is on another volume / disk.
+    Safe,
+    /// The folder is on the source: writing there can destroy deleted files.
+    SourceVolume,
+    /// Which disk holds the folder or the source cannot be told (Storage
+    /// Spaces, dynamic disks, network folders): warn before writing.
+    Unknown,
+}
+
+/// True when writing into `dest_dir` would land on the data being recovered.
+/// Writers must also warn on [`WriteRisk::Unknown`]; see [`write_risk`].
+pub fn is_same_volume(source: &DeviceInfo, dest_dir: &Path) -> bool {
+    write_risk(source, dest_dir) == WriteRisk::SourceVolume
+}
+
+/// Compares the physical disks of a source without a mount point.
+fn disk_risk(source: Option<u32>, dest: Option<u32>) -> WriteRisk {
+    match (source, dest) {
+        (Some(src), Some(dst)) if src == dst => WriteRisk::SourceVolume,
+        (Some(_), Some(_)) => WriteRisk::Safe,
+        _ => WriteRisk::Unknown,
+    }
+}
+
+/// Decides whether writing into `dest_dir` (a folder or a file path, which
+/// need not exist yet) could overwrite the data being recovered.
 ///
 /// - Mounted volume as source: blocked when the destination is on the same volume,
 ///   compared by volume GUID so folder mount points are caught too.
@@ -830,9 +858,9 @@ fn mount_prefix_matches(mount: &str, dest_dir: &Path) -> bool {
 ///   so the old letter check let `C:\Restored` through while scanning the disk
 ///   that holds C:.
 /// - Disk image files are plain files and can be recovered next to themselves.
-pub fn is_same_volume(source: &DeviceInfo, dest_dir: &Path) -> bool {
+pub fn write_risk(source: &DeviceInfo, dest_dir: &Path) -> WriteRisk {
     if source.bus_kind == BusKind::ImageFile {
-        return false;
+        return WriteRisk::Safe;
     }
     if let Some(root) = crate::core::shadow::origin_root(source) {
         // Writing onto the snapshotted volume can make Windows delete old
@@ -840,7 +868,7 @@ pub fn is_same_volume(source: &DeviceInfo, dest_dir: &Path) -> bool {
         let mut live = source.clone();
         live.id = String::new();
         live.mount_point = Some(root.to_string());
-        return is_same_volume(&live, dest_dir);
+        return write_risk(&live, dest_dir);
     }
     let dest = volume_identity(dest_dir);
 
@@ -851,15 +879,29 @@ pub fn is_same_volume(source: &DeviceInfo, dest_dir: &Path) -> bool {
         if let (Some((dest_vol, _)), Some((src_vol, _))) =
             (dest.as_ref(), volume_identity(Path::new(mount)))
         {
-            return *dest_vol == src_vol;
+            return if *dest_vol == src_vol {
+                WriteRisk::SourceVolume
+            } else {
+                WriteRisk::Safe
+            };
         }
-        return mount_prefix_matches(mount, dest_dir);
+        return if mount_prefix_matches(mount, dest_dir) {
+            WriteRisk::SourceVolume
+        } else {
+            WriteRisk::Unknown
+        };
     }
 
-    match (source.physical_disk_number, dest) {
-        (Some(src_disk), Some((_, Some(dest_disk)))) => src_disk == dest_disk,
-        _ => false,
-    }
+    disk_risk(source.physical_disk_number, dest.and_then(|d| d.1))
+}
+
+/// Whether deleting a file on `source` lets the drive wipe its data (an SSD
+/// with TRIM), so that a scan may well find nothing. Images and shadow copies
+/// already hold the data as it was.
+pub fn trims_deleted_data(source: &DeviceInfo) -> bool {
+    source.bus_kind != BusKind::ImageFile
+        && crate::core::shadow::origin_root(source).is_none()
+        && trim_enabled(&source.raw_device_path)
 }
 
 // ======================= WINDOWS RAW DEVICE & ENUMERATION =======================
@@ -882,8 +924,9 @@ mod win {
         IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, OPEN_EXISTING,
     };
     use windows_sys::Win32::System::Ioctl::{
-        PropertyStandardQuery, StorageDeviceProperty, DISK_GEOMETRY, DISK_GEOMETRY_EX,
-        GET_LENGTH_INFORMATION, IOCTL_DISK_GET_DRIVE_GEOMETRY, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
+        PropertyStandardQuery, StorageDeviceProperty, StorageDeviceTrimProperty,
+        DEVICE_TRIM_DESCRIPTOR, DISK_GEOMETRY, DISK_GEOMETRY_EX, GET_LENGTH_INFORMATION,
+        IOCTL_DISK_GET_DRIVE_GEOMETRY, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
         IOCTL_DISK_GET_LENGTH_INFO, IOCTL_STORAGE_GET_DEVICE_NUMBER, IOCTL_STORAGE_QUERY_PROPERTY,
         STORAGE_DEVICE_DESCRIPTOR, STORAGE_DEVICE_NUMBER, STORAGE_PROPERTY_QUERY,
         VOLUME_DISK_EXTENTS,
@@ -1185,6 +1228,52 @@ mod win {
         } else {
             None
         }
+    }
+
+    /// Asks the drive behind `path` (a volume or a physical disk) about TRIM.
+    /// Needs no access rights.
+    pub fn trim_enabled(path: &str) -> bool {
+        // SAFETY: the path is null-terminated; no data access is requested.
+        let h = unsafe {
+            CreateFileW(
+                to_wide(path).as_ptr(),
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                null(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                null_mut(),
+            )
+        };
+        if h == INVALID_HANDLE_VALUE || h.is_null() {
+            return false;
+        }
+        let query = STORAGE_PROPERTY_QUERY {
+            PropertyId: StorageDeviceTrimProperty,
+            QueryType: PropertyStandardQuery,
+            AdditionalParameters: [0],
+        };
+        // SAFETY: plain integers, valid when zeroed.
+        let mut trim: DEVICE_TRIM_DESCRIPTOR = unsafe { std::mem::zeroed() };
+        let mut returned: u32 = 0;
+        // SAFETY: both buffers come with their sizes; `h` is closed once.
+        let ok = unsafe {
+            let ok = DeviceIoControl(
+                h,
+                IOCTL_STORAGE_QUERY_PROPERTY,
+                (&query as *const STORAGE_PROPERTY_QUERY).cast(),
+                std::mem::size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+                (&mut trim as *mut DEVICE_TRIM_DESCRIPTOR).cast(),
+                std::mem::size_of::<DEVICE_TRIM_DESCRIPTOR>() as u32,
+                &mut returned,
+                null_mut(),
+            );
+            CloseHandle(h);
+            ok
+        };
+        ok != 0
+            && returned as usize >= std::mem::size_of::<DEVICE_TRIM_DESCRIPTOR>()
+            && trim.TrimEnabled
     }
 
     /// Volume GUID path (lowercased `\\?\volume{...}\`) and physical disk number of
@@ -1503,6 +1592,8 @@ mod win {
 }
 
 #[cfg(windows)]
+pub use win::trim_enabled;
+#[cfg(windows)]
 pub use win::{
     enumerate_devices, is_elevated, relaunch_as_admin, volume_identity, WindowsRawDevice,
 };
@@ -1522,6 +1613,26 @@ pub fn volume_identity(path: &Path) -> Option<(String, Option<u32>)> {
 #[cfg(not(any(windows, unix)))]
 pub fn volume_identity(_path: &Path) -> Option<(String, Option<u32>)> {
     None
+}
+
+/// A solid-state disk that accepts discards (sysfs).
+#[cfg(not(windows))]
+pub fn trim_enabled(path: &str) -> bool {
+    let Some(name) = Path::new(path).file_name() else {
+        return false;
+    };
+    let Ok(mut dir) = std::fs::canonicalize(Path::new("/sys/class/block").join(name)) else {
+        return false;
+    };
+    if dir.join("partition").exists() {
+        dir.pop();
+    }
+    let value = |f: &str| {
+        std::fs::read_to_string(dir.join("queue").join(f))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+    };
+    value("rotational") == Some(0) && value("discard_max_bytes").is_some_and(|b| b > 0)
 }
 
 #[cfg(not(windows))]
@@ -1652,6 +1763,25 @@ mod same_volume_tests {
         assert!(snap.mount_point.is_none());
         assert!(is_same_volume(&snap, Path::new(r"C:\OpenRecover_Restored")));
         assert!(!is_same_volume(&snap, Path::new(r"Z:\Restored")));
+    }
+
+    #[test]
+    fn an_unidentified_disk_is_not_reported_as_safe() {
+        // Storage Spaces and dynamic disks have no single disk number; that
+        // used to read as "a different disk" and let the write through.
+        assert_eq!(disk_risk(Some(1), Some(1)), WriteRisk::SourceVolume);
+        assert_eq!(disk_risk(Some(1), Some(2)), WriteRisk::Safe);
+        assert_eq!(disk_risk(Some(1), None), WriteRisk::Unknown);
+        assert_eq!(disk_risk(None, Some(1)), WriteRisk::Unknown);
+        let dest = Path::new(r"C:\OpenRecover_Restored");
+        assert_eq!(
+            write_risk(&source(None, None, BusKind::Nvme), dest),
+            WriteRisk::Unknown
+        );
+        assert_eq!(
+            write_risk(&source(None, None, BusKind::ImageFile), dest),
+            WriteRisk::Safe
+        );
     }
 
     #[test]

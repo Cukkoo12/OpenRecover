@@ -20,7 +20,7 @@ use std::cell::RefCell;
 use std::io::{self, Write};
 use std::panic::PanicHookInfo;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool as Flag, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -269,15 +269,56 @@ fn trim_log(log: &str, max: usize) -> &str {
     }
 }
 
+/// Set once a scan source shares the app folder's volume. Writing there could
+/// overwrite the deleted files being recovered, so entries wait in memory
+/// until the app closes.
+struct Hold {
+    on: Flag,
+    pending: Mutex<String>,
+}
+
+impl Hold {
+    const fn new() -> Self {
+        Self {
+            on: Flag::new(false),
+            pending: Mutex::new(String::new()),
+        }
+    }
+
+    fn is_on(&self) -> bool {
+        self.on.load(Ordering::SeqCst)
+    }
+}
+
+static HOLD: Hold = Hold::new();
+
+/// Stops every write to the app folder for the rest of this run.
+pub fn protect_app_dir() {
+    HOLD.on.store(true, Ordering::SeqCst);
+}
+
+/// Whether [`protect_app_dir`] was called.
+pub fn app_dir_protected() -> bool {
+    HOLD.is_on()
+}
+
+/// Writes what was held back; call when the app is closing.
+pub fn flush_held() {
+    if let Some(store) = Store::user() {
+        let _ = store.flush();
+    }
+}
+
 /// The folder holding the log and the marker.
 struct Store {
     dir: PathBuf,
+    hold: &'static Hold,
 }
 
 impl Store {
     /// The app's per-user folder, the one scan checkpoints live in.
     fn user() -> Option<Self> {
-        resume::app_dir().map(|dir| Self { dir })
+        resume::app_dir().map(|dir| Self { dir, hold: &HOLD })
     }
 
     fn log_path(&self) -> PathBuf {
@@ -306,13 +347,44 @@ impl Store {
     fn append(&self, entry: &str) -> io::Result<()> {
         static LOCK: Mutex<()> = Mutex::new(());
         let _guard = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.hold.is_on() {
+            let mut held = self
+                .hold
+                .pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            held.push_str(entry);
+            let kept = trim_log(&held, MAX_LOG).to_string();
+            *held = kept;
+            return Ok(());
+        }
         let mut log = self.read_log();
         log.push_str(entry);
         self.write_log(trim_log(&log, MAX_LOG))
     }
 
+    /// Appends the held entries. Only for when the app is closing.
+    fn flush(&self) -> io::Result<()> {
+        let held = std::mem::take(
+            &mut *self
+                .hold
+                .pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        if held.is_empty() {
+            return Ok(());
+        }
+        let mut log = self.read_log();
+        log.push_str(&held);
+        self.write_log(trim_log(&log, MAX_LOG))
+    }
+
     /// The exception filter only appends; the size is brought back here.
     fn trim(&self) -> io::Result<()> {
+        if self.hold.is_on() {
+            return Ok(());
+        }
         let log = self.read_log();
         if log.len() > MAX_LOG {
             self.write_log(trim_log(&log, MAX_LOG))?;
@@ -321,6 +393,9 @@ impl Store {
     }
 
     fn mark_fatal(&self) -> io::Result<()> {
+        if self.hold.is_on() {
+            return Ok(());
+        }
         std::fs::create_dir_all(&self.dir)?;
         std::fs::write(self.marker_path(), b"1")
     }
@@ -521,6 +596,10 @@ mod hard {
             let _ = writeln!(line, " on thread {thread}");
         }
 
+        // The dialog still shows the cause; the disk being recovered stays untouched.
+        if super::app_dir_protected() {
+            return;
+        }
         unsafe {
             write_file(
                 &prepared.log,
@@ -657,7 +736,23 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("openrecover-crash-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        Store { dir }
+        Store {
+            dir,
+            hold: Box::leak(Box::new(Hold::new())),
+        }
+    }
+
+    #[test]
+    fn a_protected_app_folder_is_not_written_until_the_app_closes() {
+        let store = temp_store("held");
+        store.hold.on.store(true, Ordering::SeqCst);
+        store.append("== one\nFATAL: boom\n").unwrap();
+        store.mark_fatal().unwrap();
+        store.trim().unwrap();
+        assert!(!store.dir.exists(), "nothing may be written while held");
+        store.flush().unwrap();
+        assert!(store.read_log().contains("boom"));
+        let _ = std::fs::remove_dir_all(&store.dir);
     }
 
     #[test]

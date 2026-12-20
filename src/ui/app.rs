@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -6,9 +7,9 @@ use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke, TextureHandle,
 use egui_extras::{Column, TableBuilder};
 
 use crate::core::device::{
-    enumerate_devices, inspect_image_file, is_elevated, is_same_volume, locate_folder,
-    open_device_for_imaging, open_device_reader, relaunch_as_admin, volume_read_blocked,
-    BlockDevice,
+    enumerate_devices, inspect_image_file, is_elevated, locate_folder, open_device_for_imaging,
+    open_device_reader, relaunch_as_admin, trims_deleted_data, volume_read_blocked, write_risk,
+    BlockDevice, WriteRisk,
 };
 use crate::core::imaging::{create_image, map_path, ImageOptions, ImageProgress, ImageSummary};
 use crate::core::lost_partitions::{as_devices_labeled, find_lost_partitions, FoundPartition};
@@ -19,9 +20,10 @@ use crate::core::types::{
     format_bytes, format_date, local_utc_offset_secs, BusKind, DeviceInfo, FileCategory,
     FileHealth, RecoverEvent, RecoverSummary, RecoveredEntry, ScanEvent, ScanMode, ScanOptions,
 };
-use crate::core::{resume, run_scan_resumable, FolderNode};
+use crate::core::{resume, run_scan_resumable, set_low_power, FolderNode};
 use crate::crash;
 use crate::i18n::{self, Lang};
+use crate::ui::eta::Eta;
 use crate::ui::fonts;
 use crate::ui::thumbs::{self, Thumb, ThumbLoader};
 
@@ -57,7 +59,7 @@ const CARD_STAGGER: f64 = 0.045;
 /// Frame interval for long-running busy indicators (spinner, shimmer, progress).
 /// Without a cap they redraw at the monitor's refresh rate (144+ Hz), which costs
 /// more CPU/GPU than the scan itself.
-const BUSY_FRAME: std::time::Duration = std::time::Duration::from_millis(33);
+const BUSY_FRAME: std::time::Duration = std::time::Duration::from_millis(220);
 
 /// Messages from the lost-partition search thread.
 enum PartEvent {
@@ -288,7 +290,22 @@ pub struct OpenRecoverApp {
     drawer_last_idx: Option<usize>,
 
     // (source index, destination) -> "would overwrite the source" verdict
-    same_vol_cache: Option<(Option<usize>, String, bool)>,
+    same_vol_cache: Option<(Option<usize>, String, WriteRisk)>,
+
+    /// Per source id: whether it wipes deleted data (asking opens the drive).
+    trim_cache: HashMap<String, bool>,
+    /// Scan and recover with few threads.
+    low_power: bool,
+    /// Remaining-time estimate of the running task.
+    eta: Eta,
+
+    /// Where the current scan saves its progress (`None`: it doesn't).
+    scan_resume_dir: Option<PathBuf>,
+    /// Source waiting for a checkpoint folder on another drive, and whether
+    /// the last pick was refused.
+    resume_dir_offer: Option<(DeviceInfo, bool)>,
+    /// Language picked while the app folder was protected; saved on exit.
+    pending_language: Option<Lang>,
 
     // Lost partition search: progress channel and the disk being searched
     part_rx: Option<mpsc::Receiver<PartEvent>>,
@@ -451,6 +468,12 @@ impl OpenRecoverApp {
             filters_changed_at: f64::NEG_INFINITY,
             drawer_last_idx: None,
             same_vol_cache: None,
+            trim_cache: HashMap::new(),
+            low_power: false,
+            eta: Eta::default(),
+            scan_resume_dir: None,
+            resume_dir_offer: None,
+            pending_language: None,
             sort: None,
             top_right_width: 480.0,
             pending_folder: None,
@@ -532,6 +555,19 @@ impl OpenRecoverApp {
         }
     }
 
+    /// Whether the selected source wipes the data of deleted files.
+    fn selected_source_trims(&mut self) -> bool {
+        let Some(device) = self.selected_device_idx.and_then(|i| self.devices.get(i)) else {
+            return false;
+        };
+        if let Some(&trims) = self.trim_cache.get(&device.id) {
+            return trims;
+        }
+        let trims = trims_deleted_data(device);
+        self.trim_cache.insert(device.id.clone(), trims);
+        trims
+    }
+
     fn start_scan(&mut self, ctx: &egui::Context) {
         let Some(dev_idx) = self.selected_device_idx else {
             return;
@@ -549,7 +585,113 @@ impl OpenRecoverApp {
     /// Starts the scan, after asking whether to continue an unfinished one of
     /// the same source, mode and settings.
     fn begin_scan(&mut self, ctx: &egui::Context, device: DeviceInfo) {
-        if let Some(dir) = &self.resume_dir {
+        Self::guard_app_dir(&device);
+        let keeps_progress =
+            self.scan_mode != ScanMode::QuickTree && resume::checkpointable(&device);
+        self.scan_resume_dir = self.resume_dir.clone();
+        if keeps_progress {
+            if let Some(dir) = &self.resume_dir {
+                if write_risk(&device, dir) != WriteRisk::Safe {
+                    self.scan_resume_dir = None;
+                    self.resume_dir_offer = Some((device, false));
+                    return;
+                }
+            }
+        }
+        self.offer_resume_or_start(ctx, device);
+    }
+
+    /// Once a source shares the app folder's volume, nothing more is written there.
+    fn guard_app_dir(device: &DeviceInfo) {
+        if resume::app_dir().is_some_and(|d| write_risk(device, &d) != WriteRisk::Safe) {
+            crash::protect_app_dir();
+        }
+    }
+
+    /// Whether a file may be written at `path` while recovering from `device`:
+    /// refused on the source, asked about when that cannot be told.
+    fn may_write(&mut self, device: &DeviceInfo, path: &std::path::Path) -> bool {
+        match write_risk(device, path) {
+            WriteRisk::Safe => true,
+            WriteRisk::SourceVolume => {
+                self.home_notice = Some(self.lang.write_refused().to_string());
+                false
+            }
+            WriteRisk::Unknown => confirm_unknown_drive(self.lang),
+        }
+    }
+
+    /// Shown when the usual checkpoint folder is on the drive being scanned.
+    fn render_resume_dir_offer(&mut self, ctx: &egui::Context) {
+        let Some((_, refused)) = &self.resume_dir_offer else {
+            return;
+        };
+        let refused = *refused;
+        let (mut choose, mut skip, mut cancel) = (false, false, false);
+        egui::Window::new(self.lang.resume_unsafe_title())
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_max_width(460.0);
+                ui.label(
+                    RichText::new(self.lang.resume_unsafe_body())
+                        .size(12.5)
+                        .color(TEXT_SEC),
+                );
+                if refused {
+                    ui.add_space(6.0);
+                    ui.colored_label(RED, self.lang.resume_folder_on_source());
+                }
+                ui.add_space(12.0);
+                ui.horizontal_wrapped(|ui| {
+                    if primary_cta_button(
+                        ui,
+                        true,
+                        self.lang.resume_choose_folder(),
+                        ACCENT,
+                        Vec2::new(300.0, 34.0),
+                    )
+                    .clicked()
+                    {
+                        choose = true;
+                    }
+                    if subtle_button(ui, self.lang.resume_without_saving()).clicked() {
+                        skip = true;
+                    }
+                    if subtle_button(ui, self.lang.resume_cancel()).clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if cancel {
+            self.resume_dir_offer = None;
+        } else if skip {
+            if let Some((device, _)) = self.resume_dir_offer.take() {
+                self.start_scan_on(ctx, device, false);
+            }
+        } else if choose {
+            let Some(folder) = rfd::FileDialog::new().pick_folder() else {
+                return;
+            };
+            let Some((device, _)) = self.resume_dir_offer.take() else {
+                return;
+            };
+            match write_risk(&device, &folder) {
+                WriteRisk::SourceVolume => self.resume_dir_offer = Some((device, true)),
+                WriteRisk::Unknown if !confirm_unknown_drive(self.lang) => {
+                    self.resume_dir_offer = Some((device, false));
+                }
+                _ => {
+                    self.scan_resume_dir = Some(resume::chosen_dir(&folder));
+                    self.offer_resume_or_start(ctx, device);
+                }
+            }
+        }
+    }
+
+    fn offer_resume_or_start(&mut self, ctx: &egui::Context, device: DeviceInfo) {
+        if let Some(dir) = &self.scan_resume_dir {
             let found = resume::probe(dir, &device, self.scan_mode, &self.scan_options());
             if let Some(info) = found {
                 self.resume_offer = Some((device, info));
@@ -720,8 +862,9 @@ impl OpenRecoverApp {
     fn start_scan_on(&mut self, ctx: &egui::Context, device: DeviceInfo, resume: bool) {
         let mode = self.scan_mode;
         let opts = self.scan_options();
+        Self::guard_app_dir(&device);
         let resume_cfg = self
-            .resume_dir
+            .scan_resume_dir
             .clone()
             .filter(|_| mode != ScanMode::QuickTree && resume::checkpointable(&device))
             .map(|dir| resume::ResumeConfig {
@@ -793,6 +936,7 @@ impl OpenRecoverApp {
             return;
         };
         let device = self.devices[dev_idx].clone();
+        Self::guard_app_dir(&device);
         self.part_parent = Some(device.clone());
         self.scanning = true;
         self.busy_task = BusyTask::PartitionSearch;
@@ -885,6 +1029,9 @@ impl OpenRecoverApp {
         else {
             return;
         };
+        if !self.may_write(&device, &path) {
+            return;
+        }
         let prefix = format!("lost:{}:", device.id);
         let lost: Vec<FoundPartition> = self
             .devices
@@ -934,9 +1081,8 @@ impl OpenRecoverApp {
         else {
             return;
         };
-        let out_dir = out.parent().map(PathBuf::from).unwrap_or_default();
-        if is_same_volume(&device, &out_dir) {
-            self.scan_error = Some(self.lang.same_drive_warning().to_string());
+        Self::guard_app_dir(&device);
+        if !self.may_write(&device, &out) {
             return;
         }
         // An existing image is continued if its map is there; otherwise never touched.
@@ -965,7 +1111,6 @@ impl OpenRecoverApp {
             let ev = match open_device_for_imaging(&device) {
                 Ok(dev) => {
                     let progress_tx = tx.clone();
-                    let repaint = ctx.clone();
                     match create_image(
                         dev.as_ref(),
                         &out,
@@ -973,7 +1118,6 @@ impl OpenRecoverApp {
                         &cancel,
                         &mut |p| {
                             let _ = progress_tx.send(ImgEvent::Progress(p.clone()));
-                            repaint.request_repaint();
                         },
                     ) {
                         Ok(sum) => ImgEvent::Done(sum),
@@ -1048,10 +1192,14 @@ impl OpenRecoverApp {
 
     /// Saves the current results to a `.orscan` file the user picks.
     fn save_scan_dialog(&mut self) {
-        let Some(device) = self.selected_device_idx.and_then(|i| self.devices.get(i)) else {
+        let Some(device) = self
+            .selected_device_idx
+            .and_then(|i| self.devices.get(i))
+            .cloned()
+        else {
             return;
         };
-        let default_name = format!("{}_scan.orscan", file_stem(device));
+        let default_name = format!("{}_scan.orscan", file_stem(&device));
         let Some(path) = rfd::FileDialog::new()
             .add_filter("OpenRecover scan", &["orscan"])
             .set_file_name(default_name)
@@ -1059,9 +1207,12 @@ impl OpenRecoverApp {
         else {
             return;
         };
+        if !self.may_write(&device, &path) {
+            return;
+        }
         let result = save_session(
             &path,
-            device,
+            &device,
             self.scan_elapsed.unwrap_or(0.0),
             &self.scan_warnings,
             &self.entries,
@@ -1091,6 +1242,7 @@ impl OpenRecoverApp {
 
         // Reuse the matching source if it is already listed, otherwise add it.
         let dev = session.device;
+        Self::guard_app_dir(&dev);
         let idx = self
             .devices
             .iter()
@@ -1201,10 +1353,10 @@ impl OpenRecoverApp {
     /// Whether the chosen destination would write onto the scanned source.
     /// Cached per (source, destination) because the bottom bar asks every frame
     /// and the check opens volume handles.
-    fn dest_on_source_volume(&mut self) -> bool {
+    fn dest_risk(&mut self) -> WriteRisk {
         let dest = self.dest_dir.trim();
         if dest.is_empty() {
-            return false;
+            return WriteRisk::Safe;
         }
         if let Some((idx, cached_dest, verdict)) = &self.same_vol_cache {
             if *idx == self.selected_device_idx && cached_dest == dest {
@@ -1214,7 +1366,9 @@ impl OpenRecoverApp {
         let verdict = self
             .selected_device_idx
             .and_then(|i| self.devices.get(i))
-            .is_some_and(|d| is_same_volume(d, std::path::Path::new(dest)));
+            .map_or(WriteRisk::Safe, |d| {
+                write_risk(d, std::path::Path::new(dest))
+            });
         self.same_vol_cache = Some((self.selected_device_idx, dest.to_string(), verdict));
         verdict
     }
@@ -1223,7 +1377,7 @@ impl OpenRecoverApp {
         let Some(dev_idx) = self.selected_device_idx else {
             return;
         };
-        if self.dest_dir.trim().is_empty() || self.dest_on_source_volume() {
+        if self.dest_dir.trim().is_empty() || self.dest_risk() == WriteRisk::SourceVolume {
             return;
         }
         let device = &self.devices[dev_idx];
@@ -1540,6 +1694,21 @@ impl OpenRecoverApp {
     }
 }
 
+/// Asks before writing somewhere that cannot be proven to be another drive.
+fn confirm_unknown_drive(lang: Lang) -> bool {
+    rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Warning)
+        .set_title("OpenRecover")
+        .set_description(format!(
+            "{}\n\n{}",
+            lang.unknown_drive_warning(),
+            lang.write_anyway_question()
+        ))
+        .set_buttons(rfd::MessageButtons::YesNo)
+        .show()
+        == rfd::MessageDialogResult::Yes
+}
+
 impl eframe::App for OpenRecoverApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // Closing during a scan: let it save where it got to (a few seconds at most).
@@ -1554,6 +1723,11 @@ impl eframe::App for OpenRecoverApp {
         }
         // Temporary shadow copies taken for BitLocker volumes are ours to remove.
         shadow::delete_temp_snapshots();
+        // Held back while the app folder shared a volume with a scanned source.
+        if let Some(lang) = self.pending_language.take() {
+            i18n::save_language(lang);
+        }
+        crash::flush_held();
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -1573,6 +1747,7 @@ impl eframe::App for OpenRecoverApp {
         self.poll_snapshot(ctx);
         self.render_snapshot_offer(ctx);
         self.render_resume_offer(ctx);
+        self.render_resume_dir_offer(ctx);
         if self.scanning || self.recovering {
             // Single, capped heartbeat that drives progress polling and all busy animations.
             ctx.request_repaint_after(BUSY_FRAME);
@@ -1714,7 +1889,11 @@ impl OpenRecoverApp {
                                 });
                             if picked != self.lang {
                                 self.lang = picked;
-                                i18n::save_language(picked);
+                                if crash::app_dir_protected() {
+                                    self.pending_language = Some(picked);
+                                } else {
+                                    i18n::save_language(picked);
+                                }
                             }
 
                             ui.add_space(6.0);
@@ -1943,6 +2122,15 @@ impl OpenRecoverApp {
 
                             ui.add_space(14.0);
 
+                            if self.selected_source_trims() {
+                                ui.label(
+                                    RichText::new(self.lang.trim_notice())
+                                        .size(12.0)
+                                        .color(AMBER),
+                                );
+                                ui.add_space(8.0);
+                            }
+
                             // Scan Mode + Primary Action Card
                             egui::Frame::NONE
                                 .fill(BG_SURFACE)
@@ -2063,6 +2251,17 @@ impl OpenRecoverApp {
                                                 .on_hover_text(
                                                     self.lang.opt_free_space_only_hint(),
                                                 );
+                                            }
+                                            if ui
+                                                .checkbox(
+                                                    &mut self.low_power,
+                                                    RichText::new(self.lang.opt_low_power())
+                                                        .size(12.0)
+                                                        .color(TEXT_SEC),
+                                                )
+                                                .changed()
+                                            {
+                                                set_low_power(self.low_power);
                                             }
                                         });
 
@@ -2488,6 +2687,15 @@ impl OpenRecoverApp {
                                 .color(TEXT_PRI),
                         );
                     });
+                    let stage = format!("{}|{}", self.view_changed_at, self.scan_stage);
+                    let now = ui.input(|i| i.time);
+                    if let Some(left) = self.eta.seconds_left(&stage, self.scan_fraction, now) {
+                        ui.label(
+                            RichText::new(self.lang.time_left(left))
+                                .size(12.0)
+                                .color(TEXT_SEC),
+                        );
+                    }
                     ui.add_space(14.0);
 
                     // Counter rolls up toward the real number instead of jumping.
@@ -2562,8 +2770,9 @@ impl OpenRecoverApp {
             } else {
                 (self.lang.empty_title(), self.lang.empty_hint())
             };
+            let trims = !from_shadow && self.selected_source_trims();
             let avail = ui.available_size();
-            ui.add_space((avail.y * 0.16).max(20.0));
+            ui.add_space((avail.y * 0.08).max(20.0));
             ui.vertical_centered(|ui| {
                 let card_w = 500.0f32.min(avail.x - 24.0).max(300.0);
                 egui::Frame::NONE
@@ -2578,8 +2787,11 @@ impl OpenRecoverApp {
                             ui.add_space(10.0);
                         } else {
                             ui.label(RichText::new(title).size(18.0).strong().color(TEXT_PRI));
-                            ui.add_space(6.0);
-                            ui.label(RichText::new(hint).size(12.5).color(TEXT_SEC));
+                            // The reasons and next steps below say the rest.
+                            if from_shadow {
+                                ui.add_space(6.0);
+                                ui.label(RichText::new(hint).size(12.5).color(TEXT_SEC));
+                            }
                         }
                         for w in &self.scan_warnings {
                             ui.add_space(6.0);
@@ -2588,6 +2800,37 @@ impl OpenRecoverApp {
                                     .size(11.5)
                                     .color(AMBER),
                             );
+                        }
+                        if self.scan_error.is_none() && !from_shadow {
+                            let quick = self.scan_mode == ScanMode::QuickTree;
+                            let lang = self.lang;
+                            let section = |ui: &mut egui::Ui, title: &str, lines: &[&str]| {
+                                ui.add_space(12.0);
+                                ui.label(RichText::new(title).size(12.5).strong().color(TEXT_PRI));
+                                for line in lines {
+                                    ui.label(
+                                        RichText::new(format!("• {line}"))
+                                            .size(12.0)
+                                            .color(TEXT_SEC),
+                                    );
+                                }
+                            };
+                            let mut reasons = Vec::new();
+                            if trims {
+                                reasons.push(lang.empty_reason_trim());
+                            }
+                            reasons.push(lang.empty_reason_reused());
+                            if quick {
+                                reasons.push(lang.empty_reason_records());
+                            }
+                            section(ui, lang.empty_why(), &reasons);
+                            let mut steps = Vec::new();
+                            if quick {
+                                steps.push(lang.empty_next_deep());
+                            }
+                            steps.push(lang.empty_next_shadow());
+                            steps.push(lang.empty_next_image());
+                            section(ui, lang.empty_next(), &steps);
                         }
                         ui.add_space(16.0);
                         ui.horizontal(|ui| {
@@ -3285,7 +3528,15 @@ impl OpenRecoverApp {
                     .inner_margin(egui::Margin::symmetric(18, 10)),
             )
             .show_collapsible(ui, open, |ui| {
-                let same_vol = self.dest_on_source_volume();
+                let risk = self.dest_risk();
+                let same_vol = risk == WriteRisk::SourceVolume;
+                if risk == WriteRisk::Unknown {
+                    ui.colored_label(
+                        AMBER,
+                        RichText::new(self.lang.unknown_drive_warning()).size(12.0),
+                    );
+                    ui.add_space(6.0);
+                }
 
                 if same_vol {
                     ui.colored_label(
@@ -3316,8 +3567,10 @@ impl OpenRecoverApp {
                                 .recovered_checked(sum.verified_ok, sum.verified_bad)
                         };
                         let msg = self.lang.recovered_summary(sum) + &checked;
-                        let problems =
-                            sum.recovered_partial + sum.skipped_errors + sum.verified_bad;
+                        let problems = sum.recovered_partial
+                            + sum.recovered_overwritten
+                            + sum.skipped_errors
+                            + sum.verified_bad;
                         let color = if problems > 0 { AMBER } else { EMERALD };
                         ui.colored_label(color, RichText::new(msg).size(12.5).strong());
                         if subtle_button(ui, self.lang.btn_open_dest()).clicked() {

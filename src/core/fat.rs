@@ -518,13 +518,78 @@ pub fn scan_exfat_ex(
 
 // ==================================== FAT32 ====================================
 
+/// The code page 8.3 names are written in: the system's OEM page on Windows
+/// (857 on a Turkish one), 437 elsewhere, as Linux mounts FAT by default.
+#[cfg(windows)]
+fn oem_codepage() -> u32 {
+    // SAFETY: takes no arguments.
+    unsafe { windows_sys::Win32::Globalization::GetOEMCP() }
+}
+
+#[cfg(not(windows))]
+fn oem_codepage() -> u32 {
+    437
+}
+
+#[cfg(windows)]
+fn oem_to_string(bytes: &[u8], codepage: u32) -> String {
+    use windows_sys::Win32::Globalization::MultiByteToWideChar;
+    let mut wide = [0u16; 32];
+    // SAFETY: both pointers come with the length of their buffer.
+    let n = unsafe {
+        MultiByteToWideChar(
+            codepage,
+            0,
+            bytes.as_ptr(),
+            bytes.len() as i32,
+            wide.as_mut_ptr(),
+            wide.len() as i32,
+        )
+    };
+    if n > 0 {
+        String::from_utf16_lossy(&wide[..n as usize])
+    } else {
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+}
+
+#[cfg(not(windows))]
+fn oem_to_string(bytes: &[u8], _codepage: u32) -> String {
+    /// Code page 437, bytes 0x80..=0xFF.
+    const HIGH: &str = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■\u{a0}";
+    bytes
+        .iter()
+        .map(|&b| match b {
+            0..=0x7F => b as char,
+            _ => HIGH.chars().nth(usize::from(b - 0x80)).unwrap_or('_'),
+        })
+        .collect()
+}
+
+/// An 8.3 name as Windows shows it. Names that are all lower case are stored
+/// in capitals with two flag bits in byte 12 instead of a long name.
 fn decode_sfn(raw: &[u8]) -> String {
+    decode_sfn_in(raw, oem_codepage())
+}
+
+fn decode_sfn_in(raw: &[u8], codepage: u32) -> String {
     let mut name_raw = raw[0..8].to_vec();
     if name_raw[0] == 0xE5 {
         name_raw[0] = b'_';
+    } else if name_raw[0] == 0x05 {
+        // Stands for a real first byte of 0xE5, which would read as "deleted".
+        name_raw[0] = 0xE5;
     }
-    let stem = String::from_utf8_lossy(&name_raw).trim_end().to_string();
-    let ext = String::from_utf8_lossy(&raw[8..11]).trim_end().to_string();
+    let part = |bytes: &[u8], lower: bool| {
+        let text = oem_to_string(bytes, codepage).trim_end().to_string();
+        if lower {
+            text.replace('İ', "i").to_lowercase()
+        } else {
+            text
+        }
+    };
+    let stem = part(&name_raw, raw[12] & 0x08 != 0);
+    let ext = part(&raw[8..11], raw[12] & 0x10 != 0);
     if ext.is_empty() {
         stem
     } else {
@@ -1080,6 +1145,28 @@ mod tests {
         let recovered =
             crate::core::recover::read_entry_bytes(dev.as_ref(), &entries[0], 1024).unwrap();
         assert_eq!(recovered, FAT32_MSG);
+    }
+
+    #[test]
+    fn short_names_keep_lower_case_and_oem_letters() {
+        let sfn = |name: &[u8; 11], flags: u8| {
+            let mut e = [0u8; 32];
+            e[..11].copy_from_slice(name);
+            e[12] = flags;
+            e
+        };
+        assert_eq!(decode_sfn_in(&sfn(b"NOTES   TXT", 0x18), 437), "notes.txt");
+        assert_eq!(decode_sfn_in(&sfn(b"NOTES   TXT", 0x08), 437), "notes.TXT");
+        assert_eq!(decode_sfn_in(&sfn(b"SRC        ", 0x08), 437), "src");
+        assert_eq!(
+            decode_sfn_in(&sfn(b"\xE5_FOTO_6JPG", 0x18), 437),
+            "__foto_6.jpg"
+        );
+        // 0x80 is Ç in both code pages; 857 is what a Turkish Windows writes.
+        let turkish = sfn(b"\x80EKIRDEK   ", 0x08);
+        assert_eq!(decode_sfn_in(&turkish, 437), "çekirdek");
+        #[cfg(windows)]
+        assert_eq!(decode_sfn_in(&sfn(b"\x9EEHIR      ", 0), 857), "ŞEHIR");
     }
 
     #[test]

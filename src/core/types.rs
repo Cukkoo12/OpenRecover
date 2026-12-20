@@ -481,6 +481,9 @@ pub struct RecoverSummary {
     pub recovered_intact: usize,
     /// Written, but the device returned fewer bytes than the file size.
     pub recovered_partial: usize,
+    /// Written, but the file system had already given its space to another
+    /// file, so the content is probably someone else's.
+    pub recovered_overwritten: usize,
     pub recovered_zero_size: usize,
     pub separated_trimmed: usize,
     pub skipped_errors: usize,

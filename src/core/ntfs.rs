@@ -1165,11 +1165,7 @@ fn parse_mft_batch(chunk: &[u8], first_seg: u64, info: &NtfsVolumeInfo) -> Vec<P
 
 /// Threads for the NTFS scan: one is left for the UI.
 fn scan_workers() -> usize {
-    std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .saturating_sub(1)
-        .clamp(1, 8)
+    crate::core::worker_threads(8)
 }
 
 /// The listing entry for candidate record `s_id`, or `None` when it has no

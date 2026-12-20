@@ -839,11 +839,12 @@ pub fn is_same_volume(source: &DeviceInfo, dest_dir: &Path) -> bool {
     write_risk(source, dest_dir) == WriteRisk::SourceVolume
 }
 
-/// Compares the physical disks of a source without a mount point.
-fn disk_risk(source: Option<u32>, dest: Option<u32>) -> WriteRisk {
-    match (source, dest) {
-        (Some(src), Some(dst)) if src == dst => WriteRisk::SourceVolume,
-        (Some(_), Some(_)) => WriteRisk::Safe,
+/// Compares the disk of a source without a mount point with the disks the
+/// destination is on (several for LVM, RAID and multi-device btrfs).
+fn disk_risk(source: Option<u32>, dest: &[u32]) -> WriteRisk {
+    match source {
+        Some(src) if dest.contains(&src) => WriteRisk::SourceVolume,
+        Some(_) if !dest.is_empty() => WriteRisk::Safe,
         _ => WriteRisk::Unknown,
     }
 }
@@ -892,7 +893,10 @@ pub fn write_risk(source: &DeviceInfo, dest_dir: &Path) -> WriteRisk {
         };
     }
 
-    disk_risk(source.physical_disk_number, dest.and_then(|d| d.1))
+    disk_risk(
+        source.physical_disk_number,
+        &dest.map(|d| d.1).unwrap_or_default(),
+    )
 }
 
 /// Whether deleting a file on `source` lets the drive wipe its data (an SSD
@@ -1279,7 +1283,7 @@ mod win {
     /// Volume GUID path (lowercased `\\?\volume{...}\`) and physical disk number of
     /// the volume that holds `path`. Works for paths that do not exist yet, for
     /// folder mount points and without Administrator rights.
-    pub fn volume_identity(path: &Path) -> Option<(String, Option<u32>)> {
+    pub fn volume_identity(path: &Path) -> Option<(String, Vec<u32>)> {
         let abs = if path.is_absolute() {
             path.to_path_buf()
         } else {
@@ -1326,7 +1330,7 @@ mod win {
         } else {
             None
         };
-        Some((guid, disk))
+        Some((guid, disk.into_iter().collect()))
     }
 
     fn query_bus_type(handle: HANDLE) -> (BusKind, bool, String) {
@@ -1601,17 +1605,53 @@ pub use win::{
 /// (device `major:minor`, whole-disk number) of the volume holding `path`;
 /// a path that does not exist yet is looked up through its nearest parent.
 #[cfg(unix)]
-pub fn volume_identity(path: &Path) -> Option<(String, Option<u32>)> {
+pub fn volume_identity(path: &Path) -> Option<(String, Vec<u32>)> {
+    use crate::core::linux;
     use std::os::unix::fs::MetadataExt;
-    let meta = path.ancestors().find_map(|p| std::fs::metadata(p).ok())?;
-    let dev = crate::core::linux::dev_of_st_dev(meta.dev());
-    let disk = crate::core::linux::disk_of(Path::new("/sys/dev/block"), dev)
-        .map(crate::core::linux::disk_number);
-    Some((format!("{}:{}", dev.0, dev.1), disk))
+    let (found, meta) = path
+        .ancestors()
+        .find_map(|p| Some((p, std::fs::metadata(p).ok()?)))?;
+    let dev = linux::dev_of_st_dev(meta.dev());
+    let disks_of =
+        |dev| linux::disks_under(dev, &|d| linux::sysfs_node(Path::new("/sys/dev/block"), d));
+    let anonymous = (format!("{}:{}", dev.0, dev.1), Vec::new());
+    if dev.0 != 0 {
+        return Some((anonymous.0, disks_of(dev)));
+    }
+    // btrfs gives every subvolume its own made-up device number: go by what
+    // was mounted there instead.
+    let mounts = std::fs::read_to_string("/proc/self/mountinfo")
+        .map(|t| linux::parse_mountinfo(&t))
+        .unwrap_or_default();
+    let real = std::fs::canonicalize(found).unwrap_or_else(|_| found.to_path_buf());
+    let Some(source) = linux::mount_for(&mounts, &real)
+        .filter(|m| m.source.starts_with("/dev/"))
+        .and_then(|m| std::fs::canonicalize(&m.source).ok())
+    else {
+        return Some(anonymous);
+    };
+    let Some(name) = source.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+        return Some(anonymous);
+    };
+    let mut members = linux::btrfs_members(Path::new("/sys/fs/btrfs"), &name);
+    if members.is_empty() {
+        members.push(name);
+    }
+    let mut disks = Vec::new();
+    for member in &members {
+        let rdev = std::fs::metadata(Path::new("/dev").join(member))
+            .map(|m| linux::dev_of_st_dev(m.rdev()));
+        let under = rdev.map(&disks_of).unwrap_or_default();
+        if under.is_empty() {
+            return Some((members.join(","), Vec::new()));
+        }
+        disks.extend(under);
+    }
+    Some((members.join(","), disks))
 }
 
 #[cfg(not(any(windows, unix)))]
-pub fn volume_identity(_path: &Path) -> Option<(String, Option<u32>)> {
+pub fn volume_identity(_path: &Path) -> Option<(String, Vec<u32>)> {
     None
 }
 
@@ -1736,8 +1776,8 @@ mod same_volume_tests {
     fn whole_disk_source_blocks_any_destination_on_that_disk() {
         // Regression: a PhysicalDrive source has no drive letter, so the old check
         // allowed recovering into C:\ while scanning the disk that holds C:.
-        let (_, disk) = volume_identity(Path::new(r"C:\")).expect("C: volume");
-        let Some(disk) = disk else {
+        let (_, disks) = volume_identity(Path::new(r"C:\")).expect("C: volume");
+        let Some(&disk) = disks.first() else {
             return; // spanned / virtual system volume: no single disk number
         };
         let dest = Path::new(r"C:\OpenRecover_Restored");
@@ -1769,10 +1809,11 @@ mod same_volume_tests {
     fn an_unidentified_disk_is_not_reported_as_safe() {
         // Storage Spaces and dynamic disks have no single disk number; that
         // used to read as "a different disk" and let the write through.
-        assert_eq!(disk_risk(Some(1), Some(1)), WriteRisk::SourceVolume);
-        assert_eq!(disk_risk(Some(1), Some(2)), WriteRisk::Safe);
-        assert_eq!(disk_risk(Some(1), None), WriteRisk::Unknown);
-        assert_eq!(disk_risk(None, Some(1)), WriteRisk::Unknown);
+        assert_eq!(disk_risk(Some(1), &[1]), WriteRisk::SourceVolume);
+        assert_eq!(disk_risk(Some(2), &[1, 2]), WriteRisk::SourceVolume);
+        assert_eq!(disk_risk(Some(1), &[2]), WriteRisk::Safe);
+        assert_eq!(disk_risk(Some(1), &[]), WriteRisk::Unknown);
+        assert_eq!(disk_risk(None, &[1]), WriteRisk::Unknown);
         let dest = Path::new(r"C:\OpenRecover_Restored");
         assert_eq!(
             write_risk(&source(None, None, BusKind::Nvme), dest),

@@ -15,6 +15,8 @@ pub struct Mount {
     pub dev: (u32, u32),
     pub mount_point: String,
     pub fs_type: String,
+    /// What was mounted: `/dev/sda1`, `/dev/mapper/root`, `proc`, ...
+    pub source: String,
 }
 
 /// mountinfo escapes space, tab, newline and backslash as `\040`-style octal.
@@ -52,6 +54,7 @@ pub fn parse_mountinfo(text: &str) -> Vec<Mount> {
                 dev: (maj.parse().ok()?, min.parse().ok()?),
                 mount_point: unescape_octal(f.get(4)?),
                 fs_type: right.split(' ').next()?.to_string(),
+                source: unescape_octal(right.split(' ').nth(1).unwrap_or("")),
             })
         })
         .collect()
@@ -241,6 +244,88 @@ pub fn disk_of(sys_dev_block: &Path, dev: (u32, u32)) -> Option<(u32, u32)> {
     }
 }
 
+/// The mount that holds `path` (the one with the longest matching mount point,
+/// and of equal ones the last mounted).
+pub fn mount_for<'a>(mounts: &'a [Mount], path: &Path) -> Option<&'a Mount> {
+    mounts
+        .iter()
+        .filter(|m| path.starts_with(&m.mount_point))
+        .max_by_key(|m| m.mount_point.len())
+}
+
+/// One block device in a stack: the disk it is on (itself, when it is a whole
+/// disk) and the devices a mapped one is made of.
+pub struct Node {
+    pub whole: (u32, u32),
+    pub parts: Vec<(u32, u32)>,
+}
+
+/// Every disk holding bytes of block device `dev`, following LUKS, LVM and md
+/// RAID down to the hardware. Empty when a link of the chain cannot be read:
+/// half an answer must not read as "another disk".
+pub fn disks_under(dev: (u32, u32), lookup: &dyn Fn((u32, u32)) -> Option<Node>) -> Vec<u32> {
+    let mut disks = Vec::new();
+    let mut todo = vec![dev];
+    let mut seen = Vec::new();
+    while let Some(d) = todo.pop() {
+        if seen.contains(&d) {
+            continue;
+        }
+        seen.push(d);
+        let Some(node) = lookup(d) else {
+            return Vec::new();
+        };
+        let number = disk_number(node.whole);
+        if !disks.contains(&number) {
+            disks.push(number);
+        }
+        // A partition of a mapped device: that device has the `slaves`.
+        if node.whole != d {
+            todo.push(node.whole);
+        }
+        todo.extend(node.parts);
+    }
+    disks
+}
+
+/// [`Node`] of `dev` from a `/sys/dev/block` style directory.
+pub fn sysfs_node(sys_dev_block: &Path, dev: (u32, u32)) -> Option<Node> {
+    let whole = disk_of(sys_dev_block, dev)?;
+    let slaves = sys_dev_block.join(format!("{}:{}/slaves", dev.0, dev.1));
+    let parts = match std::fs::read_dir(slaves) {
+        Ok(rd) => rd
+            .map(|e| read_dev(&e.ok()?.path()))
+            .collect::<Option<Vec<_>>>()?,
+        // Partitions have no `slaves` folder.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(_) => return None,
+    };
+    Some(Node { whole, parts })
+}
+
+/// The devices of the btrfs file system that `member` (a device name such as
+/// `sda2`) belongs to, from `/sys/fs/btrfs`. btrfs can span several disks but
+/// mounts name only one of them.
+pub fn btrfs_members(sys_fs_btrfs: &Path, member: &str) -> Vec<String> {
+    let Ok(rd) = std::fs::read_dir(sys_fs_btrfs) else {
+        return Vec::new();
+    };
+    for fs in rd.flatten() {
+        let devices = fs.path().join("devices");
+        if devices.join(member).exists() {
+            if let Ok(list) = std::fs::read_dir(devices) {
+                let mut names: Vec<String> = list
+                    .flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect();
+                names.sort();
+                return names;
+            }
+        }
+    }
+    Vec::new()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -267,6 +352,45 @@ garbage line
         assert_eq!(fs_kind_of("ext3"), FileSystemKind::Ext4);
         assert_eq!(fs_kind_of("ext2"), FileSystemKind::Ext4);
         assert_eq!(fs_kind_of(&m[3].fs_type), FileSystemKind::Unknown);
+    }
+
+    #[test]
+    fn encrypted_and_lvm_volumes_lead_to_their_disks() {
+        // nvme0n1 (259:0) > p3 (259:3) > LUKS dm-0 (253:0) > LVM dm-1 (253:1);
+        // dm-2 also spans sdb (8:16).
+        let lookup = |d: (u32, u32)| {
+            let node = |whole, parts: &[(u32, u32)]| {
+                Some(Node {
+                    whole,
+                    parts: parts.to_vec(),
+                })
+            };
+            match d {
+                (259, 0) => node((259, 0), &[]),
+                (259, 3) => node((259, 0), &[]),
+                (253, 0) => node((253, 0), &[(259, 3)]),
+                (253, 1) => node((253, 1), &[(253, 0)]),
+                (253, 2) => node((253, 2), &[(253, 0), (8, 16)]),
+                (8, 16) => node((8, 16), &[]),
+                _ => None,
+            }
+        };
+        let nvme = disk_number((259, 0));
+        assert!(disks_under((253, 1), &lookup).contains(&nvme));
+        let spanned = disks_under((253, 2), &lookup);
+        assert!(spanned.contains(&nvme) && spanned.contains(&disk_number((8, 16))));
+        assert!(!disks_under((8, 16), &lookup).contains(&nvme));
+        // A broken chain says nothing rather than half.
+        assert!(disks_under((253, 9), &lookup).is_empty());
+    }
+
+    #[test]
+    fn the_mount_holding_a_path_is_the_deepest_one() {
+        let m = parse_mountinfo(MOUNTINFO);
+        let source = |p: &str| mount_for(&m, Path::new(p)).map(|m| m.source.as_str());
+        assert_eq!(source("/boot/efi/x"), Some("/dev/nvme0n1p1"));
+        assert_eq!(source("/home/me"), Some("/dev/nvme0n1p2"));
+        assert_eq!(source("/media/me/My Photos/a"), Some("/dev/sdb1"));
     }
 
     #[test]

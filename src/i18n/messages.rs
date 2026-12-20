@@ -350,6 +350,18 @@ plain_strings! {
 }
 
 impl Lang {
+    pub fn image_open_failed(self, why: &str) -> String {
+        tf!(self, (why);
+            en: "Could not open the disk image: {0}",
+            tr: "Disk imajı açılamadı: {0}",
+            de: "Das Abbild konnte nicht geöffnet werden: {0}",
+            es: "No se pudo abrir la imagen de disco: {0}",
+            pt: "Não foi possível abrir a imagem de disco: {0}",
+            fr: "Impossible d’ouvrir l’image disque\u{a0}: {0}",
+            ru: "Не удалось открыть образ диска: {0}",
+        )
+    }
+
     /// "About 12 min left", for an estimate in seconds.
     pub fn time_left(self, seconds: u64) -> String {
         let minutes = seconds.div_ceil(60);

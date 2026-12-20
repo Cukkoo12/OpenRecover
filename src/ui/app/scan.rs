@@ -51,10 +51,17 @@ impl OpenRecoverApp {
 
     pub(super) fn open_image_dialog(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
-            .add_filter("Disk Images", &["img", "dd", "raw", "bin"])
+            .add_filter(
+                "Disk Images",
+                &["img", "dd", "raw", "bin", "vhd", "vhdx", "e01"],
+            )
             .pick_file()
         {
-            if let Ok(imgs) = inspect_image_file(&path) {
+            let opened = inspect_image_file(&path);
+            if let Err(e) = &opened {
+                self.scan_error = Some(self.lang.image_open_failed(&e.to_string()));
+            }
+            if let Ok(imgs) = opened {
                 let first_new = self.devices.len();
                 self.devices.extend(imgs);
                 if first_new < self.devices.len() {

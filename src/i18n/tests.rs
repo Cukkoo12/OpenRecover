@@ -342,6 +342,11 @@ fn samples(lang: Lang) -> Vec<Sample> {
         ],
     ));
 
+    v.push(sample(
+        "image_open_failed",
+        lang.image_open_failed("WHY_X"),
+        &["WHY_X"],
+    ));
     v.push(sample("time_left (minutes)", lang.time_left(720), &["12"]));
     v.push(sample(
         "time_left (hours)",

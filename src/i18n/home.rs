@@ -151,13 +151,13 @@ plain_strings! {
     }
 
     open_img_card {
-        en: "+ Select Disk Image (.img / .dd / .raw)",
-        tr: "+ Disk İmajı Seç (.img / .dd / .raw)",
-        de: "+ Disk-Image wählen (.img / .dd / .raw)",
-        es: "+ Seleccionar imagen de disco (.img / .dd / .raw)",
-        pt: "+ Selecionar imagem de disco (.img / .dd / .raw)",
-        fr: "+ Choisir une image disque (.img / .dd / .raw)",
-        ru: "+ Выбрать образ диска (.img / .dd / .raw)",
+        en: "+ Select Disk Image (.img / .vhdx / .e01)",
+        tr: "+ Disk İmajı Seç (.img / .vhdx / .e01)",
+        de: "+ Disk-Image wählen (.img / .vhdx / .e01)",
+        es: "+ Seleccionar imagen de disco (.img / .vhdx / .e01)",
+        pt: "+ Selecionar imagem de disco (.img / .vhdx / .e01)",
+        fr: "+ Choisir une image disque (.img / .vhdx / .e01)",
+        ru: "+ Выбрать образ диска (.img / .vhdx / .e01)",
     }
 
     open_img_card_note {

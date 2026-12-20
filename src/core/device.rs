@@ -728,9 +728,7 @@ impl<'a> BlockDevice for SliceDeviceProbe<'a> {
 /// Opens the raw device behind `info` with no bad-sector handling and no cache.
 fn open_raw_device(info: &DeviceInfo) -> io::Result<Arc<dyn BlockDevice>> {
     if info.bus_kind == BusKind::ImageFile {
-        Ok(Arc::new(ImageFileDevice::open(Path::new(
-            &info.raw_device_path,
-        ))?))
+        crate::core::containers::open_image(Path::new(&info.raw_device_path))
     } else {
         #[cfg(windows)]
         {
@@ -775,7 +773,7 @@ pub fn open_device_for_imaging(info: &DeviceInfo) -> io::Result<Arc<dyn BlockDev
 
 /// Build `DeviceInfo` entries for a user-selected disk image file (`.img` / `.dd` / `.raw`).
 pub fn inspect_image_file(path: &Path) -> io::Result<Vec<DeviceInfo>> {
-    let raw = Arc::new(ImageFileDevice::open(path)?);
+    let raw = crate::core::containers::open_image(path)?;
     let total = raw.total_size();
     let filename = path
         .file_name()

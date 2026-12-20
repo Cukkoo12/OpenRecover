@@ -93,7 +93,12 @@ pub(super) fn text(
     allow: &dyn Fn(&str) -> bool,
 ) -> Option<Found> {
     let body = sec.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(sec);
-    if !body.iter().take(32).all(|&b| text_byte(b)) || body.len() < 32 {
+    // Valid UTF-8, not only printable bytes: compressed data passes the latter
+    // often enough to cost a read for thousands of sectors per gigabyte.
+    let probe = &body[..body.len().min(256)];
+    // A shorter file ends in zeros.
+    let text = text_len(probe);
+    if text < 32 || (text + 3 < probe.len() && probe[text] != 0) {
         return None;
     }
     let declared = declared_kind(body);

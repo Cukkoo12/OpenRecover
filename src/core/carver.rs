@@ -1670,17 +1670,18 @@ fn scan_block(
                 .or_else(|| extra::iso(sec, abs_off, total).filter(|_| allow("iso")))
                 // Text has no signature: tried when nothing else claims the sector.
                 .or_else(|| {
+                    let read;
                     let before = match in_buf.checked_sub(512) {
-                        Some(p) => Some(buf[p..in_buf].to_vec()),
+                        Some(p) => Some(&buf[p..in_buf]),
                         // The first sector of a block: what precedes it is
                         // only read when the sector could be text at all.
                         None if abs_off >= 512 && sec.first().is_some_and(|&b| b >= 9) => {
-                            dev.read_at(abs_off - 512, 512).ok()
+                            read = dev.read_at(abs_off - 512, 512).ok();
+                            read.as_deref()
                         }
                         None => None,
                     };
-                    extra::text(dev, sec, before.as_deref(), abs_off, allow)
-                        .map(|hit| (abs_off, hit))
+                    extra::text(dev, sec, before, abs_off, allow).map(|hit| (abs_off, hit))
                 });
             if let Some((start, (ext, folder, size))) = found {
                 hits.push((start, ext, folder, size, frag));
@@ -2079,37 +2080,47 @@ pub(crate) fn scan_carve_resumable(
         let read_error = &read_error;
         let scanned_ref = &scanned;
         let tracker_ref = &tracker;
-        s.spawn(move || {
-            crate::core::background_priority();
-            let mut offset = start;
-            while offset < total && !cancel.load(Ordering::Relaxed) {
-                let read_len = SCAN_BLOCK.min((total - offset) as usize);
-                // A block holding only live files has nothing to find: skip the read.
-                if alloc.is_some_and(|m| m.all_used(offset, read_len as u64)) {
-                    scanned_ref.fetch_add(read_len as u64, Ordering::Relaxed);
-                    lock_tracker(tracker_ref).finish(offset, read_len as u64);
-                    offset += read_len as u64;
-                    continue;
-                }
-                match dev_ref.read_at(offset, read_len) {
-                    Ok(buf) if !buf.is_empty() => {
-                        let n = buf.len() as u64;
-                        if block_tx.send((offset, buf)).is_err() {
+        // Several readers take the blocks in turn; on a solid-state drive one
+        // reader cannot keep the workers busy.
+        let readers = if workers < 3 {
+            1
+        } else {
+            dev_ref.parallel_readers() as u64
+        };
+        for reader in 0..readers {
+            let block_tx = block_tx.clone();
+            s.spawn(move || {
+                crate::core::background_priority();
+                let mut offset = start + reader * SCAN_BLOCK as u64;
+                while offset < total && !cancel.load(Ordering::Relaxed) {
+                    let read_len = SCAN_BLOCK.min((total - offset) as usize);
+                    // A block holding only live files has nothing to find: skip the read.
+                    if alloc.is_some_and(|m| m.all_used(offset, read_len as u64)) {
+                        scanned_ref.fetch_add(read_len as u64, Ordering::Relaxed);
+                        lock_tracker(tracker_ref).finish(offset, read_len as u64);
+                        offset += readers * SCAN_BLOCK as u64;
+                        continue;
+                    }
+                    match dev_ref.read_at(offset, read_len) {
+                        Ok(buf) if !buf.is_empty() => {
+                            if block_tx.send((offset, buf)).is_err() {
+                                break;
+                            }
+                            offset += readers * SCAN_BLOCK as u64;
+                        }
+                        Ok(_) => break,
+                        Err(e) => {
+                            *read_error
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(e);
                             break;
                         }
-                        offset += n;
-                    }
-                    Ok(_) => break,
-                    Err(e) => {
-                        *read_error
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(e);
-                        break;
                     }
                 }
-            }
-            // Dropping the sender lets workers drain the queue and exit.
-        });
+                // Dropping the sender lets workers drain the queue and exit.
+            });
+        }
+        drop(block_tx);
 
         let handles: Vec<_> = (0..workers)
             .map(|_| {

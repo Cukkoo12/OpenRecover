@@ -45,7 +45,7 @@ fn le64(b: &[u8], o: usize) -> Option<u64> {
 }
 
 /// Calls `f` with each attribute of a fixed-up record.
-fn for_attributes(rec: &[u8], mut f: impl FnMut(u32, &[u8])) {
+pub(super) fn for_attributes(rec: &[u8], mut f: impl FnMut(u32, &[u8])) {
     let Some(mut off) = le16(rec, 20) else {
         return;
     };

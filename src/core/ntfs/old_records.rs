@@ -6,6 +6,7 @@
 //! outside the current `$MFT` is collected, and the old tree is rebuilt from
 //! their parent references.
 
+use super::journal;
 use super::*;
 use crate::core::freespace::AllocMap;
 
@@ -115,9 +116,13 @@ fn collect(
 ) -> Vec<Old> {
     let total = dev.total_size();
     let max_clusters = total / 512;
-    let mut raw: Vec<(u64, Vec<u8>)> = Vec::new();
-    // Extension records, by their own number, for attribute lists.
+    // Parsed as they are met: a big volume leaves millions of records.
+    let mut found: Vec<Old> = Vec::new();
+    // Files described through an `$ATTRIBUTE_LIST`, finished once every
+    // extension record has been seen.
+    let mut listed: Vec<(usize, Vec<u8>)> = Vec::new();
     let mut extensions: HashMap<u64, Vec<u8>> = HashMap::new();
+    let mut long_names: HashMap<u64, String> = HashMap::new();
     let mut off = 0u64;
     let mut reported = 0u64;
     while off < total && !cancel.load(Ordering::Relaxed) {
@@ -129,23 +134,38 @@ fn collect(
         while at + 48 <= len.min(buf.len()) {
             let pos = off + at as u64;
             let slot = &buf[at..];
-            if slot.starts_with(b"FILE") && !skip.iter().any(|&(s, e)| (s..e).contains(&pos)) {
-                if let Some(rec) = read_record(slot) {
-                    let base = u64::from_le_bytes(rec[32..40].try_into().unwrap_or_default())
-                        & 0x0000_FFFF_FFFF_FFFF;
-                    // Records carry their own number from NTFS 3.1 on.
-                    if u16::from_le_bytes([rec[4], rec[5]]) >= 48 {
-                        let number =
-                            u64::from(u32::from_le_bytes([rec[44], rec[45], rec[46], rec[47]]));
-                        if base == 0 {
-                            raw.push((number, rec));
-                        } else {
-                            extensions.insert(number, rec);
-                        }
-                    }
-                }
-            }
             at += STEP;
+            if !slot.starts_with(b"FILE") || skip.iter().any(|&(s, e)| (s..e).contains(&pos)) {
+                continue;
+            }
+            // Records carry their own number from NTFS 3.1 on.
+            let Some(rec) = read_record(slot).filter(|r| u16::from_le_bytes([r[4], r[5]]) >= 48)
+            else {
+                continue;
+            };
+            let base = u64::from_le_bytes(rec[32..40].try_into().unwrap_or_default())
+                & 0x0000_FFFF_FFFF_FFFF;
+            let number = u64::from(u32::from_le_bytes([rec[44], rec[45], rec[46], rec[47]]));
+            if base != 0 {
+                if let Some((_, m)) = parse_compact_record(&rec).filter(|(_, m)| !m.dos_name_only) {
+                    long_names.insert(base, m.name);
+                }
+                extensions.insert(number, rec);
+                continue;
+            }
+            let Some((_, meta)) = parse_compact_record(&rec) else {
+                continue;
+            };
+            let mut has_list = false;
+            journal::for_attributes(&rec, |kind, _| has_list |= kind == ATTR_ATTRIBUTE_LIST);
+            let wanted = !meta.is_dir && meta.has_data;
+            let data = (wanted && !has_list)
+                .then(|| parse_unnamed_data_spec(&rec, number, max_clusters, None))
+                .flatten();
+            if wanted && has_list {
+                listed.push((found.len(), rec));
+            }
+            found.push(Old { number, meta, data });
         }
         off += len as u64;
         if off - reported >= 64 << 20 || off >= total {
@@ -153,35 +173,23 @@ fn collect(
             progress_cb(ScanEvent::Progress {
                 stage: "Old Records".to_string(),
                 fraction: off as f32 / total.max(1) as f32,
-                found_count: raw.len(),
+                found_count: found.len(),
                 detail: format!("{}/{} MB", off >> 20, total >> 20),
             });
         }
     }
 
     let read_extension = |n: u64| extensions.get(&n).cloned();
-    raw.into_iter()
-        .filter_map(|(number, rec)| {
-            let (_, mut meta) = parse_compact_record(&rec)?;
-            if meta.dos_name_only {
-                let long = extensions
-                    .values()
-                    .filter(|e| {
-                        u64::from_le_bytes(e[32..40].try_into().unwrap_or_default())
-                            & 0x0000_FFFF_FFFF_FFFF
-                            == number
-                    })
-                    .find_map(|e| parse_compact_record(e).filter(|(_, m)| !m.dos_name_only));
-                if let Some((_, long)) = long {
-                    meta.name = long.name;
-                }
-            }
-            let data = (!meta.is_dir && meta.has_data)
-                .then(|| parse_unnamed_data_spec(&rec, number, max_clusters, Some(&read_extension)))
-                .flatten();
-            Some(Old { number, meta, data })
-        })
-        .collect()
+    for (i, rec) in listed {
+        let number = found[i].number;
+        found[i].data = parse_unnamed_data_spec(&rec, number, max_clusters, Some(&read_extension));
+    }
+    for o in found.iter_mut().filter(|o| o.meta.dos_name_only) {
+        if let Some(name) = long_names.get(&o.number) {
+            o.meta.name.clone_from(name);
+        }
+    }
+    found
 }
 
 /// The record at the start of `slot`, fixed up, when it is a whole, valid one.

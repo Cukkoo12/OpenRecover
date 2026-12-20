@@ -299,6 +299,8 @@ pub struct ScanOptions {
     pub free_space_only: bool,
     /// NTFS / ext4: also list names left in folder indexes whose data is gone.
     pub index_names: bool,
+    /// Also read the whole volume for file records left from before a format.
+    pub old_records: bool,
 }
 
 impl ScanOptions {

@@ -225,6 +225,8 @@ pub struct OpenRecoverApp {
     carve_categories: Vec<FileCategory>,
     free_space_only: bool,
     index_names: bool,
+    /// Also search the whole volume for records from before a format.
+    old_records: bool,
 
     // Scan state
     scanning: bool,
@@ -414,6 +416,7 @@ impl OpenRecoverApp {
             carve_categories: FileCategory::CARVABLE.to_vec(),
             free_space_only: false,
             index_names: false,
+            old_records: false,
 
             scanning: false,
             scan_cancel: Arc::new(AtomicBool::new(false)),
@@ -854,6 +857,7 @@ impl OpenRecoverApp {
                 .then(|| self.carve_categories.clone()),
             free_space_only: self.free_space_only && self.scan_mode != ScanMode::QuickTree,
             index_names: self.index_names && self.scan_mode != ScanMode::DeepCarve,
+            old_records: self.old_records && self.scan_mode != ScanMode::DeepCarve,
         }
     }
 
@@ -2212,6 +2216,13 @@ impl OpenRecoverApp {
                                                         .color(TEXT_SEC),
                                                 )
                                                 .on_hover_text(self.lang.opt_index_names_hint());
+                                                ui.checkbox(
+                                                    &mut self.old_records,
+                                                    RichText::new(self.lang.opt_old_records())
+                                                        .size(12.0)
+                                                        .color(TEXT_SEC),
+                                                )
+                                                .on_hover_text(self.lang.opt_old_records_hint());
                                             }
                                             if self.scan_mode != ScanMode::QuickTree {
                                                 ui.add_space(6.0);
@@ -2827,6 +2838,9 @@ impl OpenRecoverApp {
                             let mut steps = Vec::new();
                             if quick {
                                 steps.push(lang.empty_next_deep());
+                            }
+                            if quick {
+                                steps.push(lang.empty_next_old_records());
                             }
                             steps.push(lang.empty_next_shadow());
                             steps.push(lang.empty_next_image());

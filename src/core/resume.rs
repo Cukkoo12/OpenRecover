@@ -238,6 +238,7 @@ struct OptsKey {
     include_existing: bool,
     free_space_only: bool,
     index_names: bool,
+    old_records: bool,
     categories: Option<Vec<u8>>,
 }
 
@@ -258,6 +259,7 @@ impl OptsKey {
             include_existing: o.include_existing,
             free_space_only: o.free_space_only,
             index_names: o.index_names,
+            old_records: o.old_records,
             categories,
         }
     }
@@ -298,7 +300,8 @@ fn write_header<W: Write>(e: &mut Enc<W>, h: &Header) -> io::Result<()> {
     e.u8(h.opts.mode)?;
     e.bool(h.opts.include_existing)?;
     e.bool(h.opts.free_space_only)?;
-    e.bool(h.opts.index_names)?;
+    // Bit 1 was added later: older checkpoints read as "off".
+    e.u8(u8::from(h.opts.index_names) | (u8::from(h.opts.old_records) << 1))?;
     match &h.opts.categories {
         Some(c) => {
             e.u8(1)?;
@@ -340,7 +343,8 @@ fn read_header<R: Read>(d: &mut Dec<R>) -> io::Result<Header> {
     let mode = d.u8()?;
     let include_existing = d.bool()?;
     let free_space_only = d.bool()?;
-    let index_names = d.bool()?;
+    let names = d.u8()?;
+    let (index_names, old_records) = (names & 1 != 0, names & 2 != 0);
     let categories = if d.u8()? == 1 {
         let n = d.u8()?;
         let mut v = Vec::with_capacity(n as usize);
@@ -360,6 +364,7 @@ fn read_header<R: Read>(d: &mut Dec<R>) -> io::Result<Header> {
             include_existing,
             free_space_only,
             index_names,
+            old_records,
             categories,
         },
         saved_unix: d.u64()?,

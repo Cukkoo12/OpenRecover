@@ -17,6 +17,10 @@ enum Warning<'a> {
     SuperblockBackup(&'a str),
     GroupDescriptorBackup(&'a str),
     CarvedDuplicates(&'a str),
+    /// Files listed from records of before a format.
+    OldRecords(&'a str),
+    /// (files that start as their type should, files checked).
+    OldRecordsUnsure(&'a str, &'a str),
     ShadowCopy(&'a str),
     /// Names left in folder indexes: (ext4 directories, shown, hidden).
     NameOnly(bool, &'a str, Option<&'a str>),
@@ -64,7 +68,15 @@ fn parse_warning(warning: &str) -> Option<Warning<'_>> {
         }
         _ => {}
     }
-    for fs in ["NTFS", "ext2/3/4", "exFAT", "FAT32"] {
+    if let Some(rest) = warning.strip_prefix("Old file records: only ") {
+        let mut words = rest.split(' ');
+        let agreed = words.next().unwrap_or("?");
+        return Some(OldRecordsUnsure(agreed, words.nth(1).unwrap_or("?")));
+    }
+    if let Some(rest) = warning.strip_prefix("Old file records: ") {
+        return Some(OldRecords(first_word(rest)));
+    }
+    for fs in ["NTFS", "ext2/3/4", "exFAT", "FAT32", "Old file records"] {
         if let Some(rest) = warning
             .strip_prefix(fs)
             .and_then(|r| r.strip_prefix(" scan note: "))
@@ -195,6 +207,15 @@ impl Lang {
                 pt: "Comparando com o estado atual da unidade",
                 fr: "Comparaison avec l'état actuel du lecteur",
                 ru: "Сравнение с текущим состоянием диска",
+            ),
+            "Old Records" => t!(self;
+                en: "Searching Old File Records",
+                tr: "Eski Dosya Kayıtları Aranıyor",
+                de: "Alte Dateieinträge werden gesucht",
+                es: "Buscando registros antiguos",
+                pt: "Procurando registros antigos",
+                fr: "Recherche d’anciens enregistrements",
+                ru: "Поиск старых записей о файлах",
             ),
             "NTFS Index" => t!(self;
                 en: "Reading Folder Indexes",
@@ -399,6 +420,24 @@ impl Lang {
                 pt: "Descritores de grupo primários danificados; usando o superbloco e os descritores de backup do grupo {0}",
                 fr: "Descripteurs de groupe principaux endommagés\u{a0}; utilisation du superbloc et des descripteurs de sauvegarde du groupe {0}",
                 ru: "Основные дескрипторы групп повреждены; используются резервные суперблок и дескрипторы из группы {0}",
+            ),
+            Warning::OldRecords(n) => t!(self;
+                en: format!("{n} files from before a format are listed under _OldRecords"),
+                tr: format!("Biçimlendirme öncesinden {n} dosya _OldRecords altında listelendi"),
+                de: format!("{n} Dateien von vor der Formatierung stehen unter _OldRecords"),
+                es: format!("{n} archivos anteriores al formateo están en _OldRecords"),
+                pt: format!("{n} arquivos de antes da formatação estão em _OldRecords"),
+                fr: format!("{n} fichiers d’avant le formatage sont listés sous _OldRecords"),
+                ru: format!("Файлы до форматирования ({n}) перечислены в _OldRecords"),
+            ),
+            Warning::OldRecordsUnsure(agreed, checked) => t!(self;
+                en: format!("Old file records: only {agreed} of {checked} checked files start as their type should; many may be unreadable"),
+                tr: format!("Eski dosya kayıtları: denetlenen {checked} dosyanın yalnızca {agreed} tanesi türüne uygun başlıyor; çoğu okunamayabilir"),
+                de: format!("Alte Dateieinträge: nur {agreed} von {checked} geprüften Dateien beginnen passend zum Typ; viele sind womöglich unlesbar"),
+                es: format!("Registros antiguos: solo {agreed} de {checked} archivos comprobados empiezan como su tipo; muchos pueden ser ilegibles"),
+                pt: format!("Registros antigos: só {agreed} de {checked} arquivos verificados começam como o tipo indica; muitos podem estar ilegíveis"),
+                fr: format!("Anciens enregistrements\u{a0}: seuls {agreed} fichiers vérifiés sur {checked} commencent comme leur type\u{a0}; beaucoup sont peut-être illisibles"),
+                ru: format!("Старые записи: только {agreed} из {checked} проверенных файлов начинаются как положено; многие могут не читаться"),
             ),
             Warning::CarvedDuplicates(n) => {
                 let files = self.count_str(n, Noun::File);

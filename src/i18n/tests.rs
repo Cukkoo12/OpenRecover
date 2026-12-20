@@ -54,6 +54,18 @@ const WARNINGS: &[(&str, &[&str])] = &[
         &["4111"],
     ),
     (
+        "Old file records: 4111 files from before a format are listed under _OldRecords",
+        &["4111", "_OldRecords"],
+    ),
+    (
+        "Old file records: only 4111 of 4222 checked files start as their type should; many may be unreadable",
+        &["4111", "4222"],
+    ),
+    (
+        "Old file records scan note: NOTE_A",
+        &["NOTE_A"],
+    ),
+    (
         "Carved duplicates hidden: 4111 (already found by name)",
         &["4111"],
     ),
@@ -120,6 +132,7 @@ const STAGES: &[&str] = &[
     "Imaging",
     "Comparing",
     "NTFS Index",
+    "Old Records",
     "ext4",
     "ext4 Journal",
     "ext4 Inodes",

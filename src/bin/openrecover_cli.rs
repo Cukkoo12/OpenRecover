@@ -30,6 +30,7 @@ fn print_usage() {
     println!("        [--names]  NTFS / ext4: also list names left in folder indexes (data gone)");
     println!("        [--snapshot]  read a drive Windows won't read raw (BitLocker) through a temporary shadow copy");
     println!("        [--verify]  open each recovered file to check it, SHA-256 in the report");
+    println!("        [--old-records]  NTFS: also find files from before a format (reads the whole drive)");
     println!("        [--low-power]  scan with fewer threads: slower, less CPU");
     println!("        [--resume]  continue an interrupted carve / combined scan of the same drive and options");
     println!(
@@ -355,6 +356,10 @@ fn scan_cmd(args: &[String]) {
             }
             "--free-space" => {
                 opts.free_space_only = true;
+                i += 1;
+            }
+            "--old-records" => {
+                opts.old_records = true;
                 i += 1;
             }
             "--names" => {

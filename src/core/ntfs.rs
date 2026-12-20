@@ -774,6 +774,65 @@ fn read_mft_record0(
     (!spec.runs.is_empty()).then_some((rec, spec))
 }
 
+/// Adds the runs of the `$MFT` pieces that record 0 lists in its
+/// `$ATTRIBUTE_LIST` (heavily fragmented volumes).
+fn extend_mft_runs(
+    dev: &dyn BlockDevice,
+    info: &NtfsVolumeInfo,
+    mft0: &[u8],
+    mft_runs: &mut Vec<(Option<u64>, u64)>,
+) {
+    let first_attr = u16::from_le_bytes([mft0[20], mft0[21]]) as usize;
+    let mut off = first_attr;
+    let mut extra_mft_segs = Vec::new();
+    while off + 16 <= mft0.len() {
+        let attr_type = u32::from_le_bytes(mft0[off..off + 4].try_into().unwrap());
+        if attr_type == ATTR_END {
+            break;
+        }
+        let rec_len = u32::from_le_bytes(mft0[off + 4..off + 8].try_into().unwrap()) as usize;
+        if rec_len < 16 || off + rec_len > mft0.len() {
+            break;
+        }
+        if attr_type == ATTR_ATTRIBUTE_LIST && mft0[off + 8] == 0 {
+            let vlen = u32::from_le_bytes(mft0[off + 16..off + 20].try_into().unwrap()) as usize;
+            let voff = u16::from_le_bytes(mft0[off + 20..off + 22].try_into().unwrap()) as usize;
+            let mut p = off + voff;
+            let end = (p + vlen).min(off + rec_len);
+            while p + 26 <= end {
+                let etype = u32::from_le_bytes(mft0[p..p + 4].try_into().unwrap());
+                let elen = u16::from_le_bytes(mft0[p + 4..p + 6].try_into().unwrap()) as usize;
+                if elen < 26 || p + elen > end {
+                    break;
+                }
+                if etype == ATTR_DATA {
+                    let s = u64::from_le_bytes(mft0[p + 16..p + 24].try_into().unwrap())
+                        & 0x0000_FFFF_FFFF_FFFF;
+                    if s != 0 && !extra_mft_segs.contains(&s) {
+                        extra_mft_segs.push(s);
+                    }
+                }
+                p += elen;
+            }
+        }
+        off += rec_len;
+    }
+    for s in extra_mft_segs {
+        let byte_off = s * info.record_size as u64;
+        if let Ok(mut ext_buf) =
+            read_runs_bytes(dev, mft_runs, info.cluster_size, byte_off, info.record_size)
+        {
+            if apply_usa_fixup(&mut ext_buf, info.sector_size as usize) {
+                if let Some(ext_spec) =
+                    parse_unnamed_data_spec(&ext_buf, s, info.total_clusters, None)
+                {
+                    mft_runs.extend(ext_spec.runs);
+                }
+            }
+        }
+    }
+}
+
 /// Scan an NTFS volume. With `include_existing`, files that are not deleted are
 /// listed too (for lost / damaged partitions). A damaged boot sector or `$MFT`
 /// record 0 is read from its backup (last sector / `$MFTMirr`), and then
@@ -829,60 +888,7 @@ pub fn scan_ntfs_full(
     let mut mft_runs = mft_spec.runs;
     let mft_size = mft_spec.size;
 
-    // Resolve any $ATTRIBUTE_LIST extensions for heavily fragmented $MFT
-    let first_attr = u16::from_le_bytes([mft0[20], mft0[21]]) as usize;
-    let mut off = first_attr;
-    let mut extra_mft_segs = Vec::new();
-    while off + 16 <= mft0.len() {
-        let attr_type = u32::from_le_bytes(mft0[off..off + 4].try_into().unwrap());
-        if attr_type == ATTR_END {
-            break;
-        }
-        let rec_len = u32::from_le_bytes(mft0[off + 4..off + 8].try_into().unwrap()) as usize;
-        if rec_len < 16 || off + rec_len > mft0.len() {
-            break;
-        }
-        if attr_type == ATTR_ATTRIBUTE_LIST && mft0[off + 8] == 0 {
-            let vlen = u32::from_le_bytes(mft0[off + 16..off + 20].try_into().unwrap()) as usize;
-            let voff = u16::from_le_bytes(mft0[off + 20..off + 22].try_into().unwrap()) as usize;
-            let mut p = off + voff;
-            let end = (p + vlen).min(off + rec_len);
-            while p + 26 <= end {
-                let etype = u32::from_le_bytes(mft0[p..p + 4].try_into().unwrap());
-                let elen = u16::from_le_bytes(mft0[p + 4..p + 6].try_into().unwrap()) as usize;
-                if elen < 26 || p + elen > end {
-                    break;
-                }
-                if etype == ATTR_DATA {
-                    let s = u64::from_le_bytes(mft0[p + 16..p + 24].try_into().unwrap())
-                        & 0x0000_FFFF_FFFF_FFFF;
-                    if s != 0 && !extra_mft_segs.contains(&s) {
-                        extra_mft_segs.push(s);
-                    }
-                }
-                p += elen;
-            }
-        }
-        off += rec_len;
-    }
-    for s in extra_mft_segs {
-        let byte_off = s * info.record_size as u64;
-        if let Ok(mut ext_buf) = read_runs_bytes(
-            dev.as_ref(),
-            &mft_runs,
-            info.cluster_size,
-            byte_off,
-            info.record_size,
-        ) {
-            if apply_usa_fixup(&mut ext_buf, info.sector_size as usize) {
-                if let Some(ext_spec) =
-                    parse_unnamed_data_spec(&ext_buf, s, info.total_clusters, None)
-                {
-                    mft_runs.extend(ext_spec.runs);
-                }
-            }
-        }
-    }
+    extend_mft_runs(dev.as_ref(), &info, &mft0, &mut mft_runs);
 
     let total_segments = mft_size / info.record_size as u64;
     let mut records: HashMap<u64, CompactRecord> =
@@ -1555,11 +1561,13 @@ fn drop_name_only_with_live_twin(
     before - names.len()
 }
 
+pub mod old_records;
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    struct MemDevice(Vec<u8>);
+    pub(super) struct MemDevice(pub(super) Vec<u8>);
     impl BlockDevice for MemDevice {
         fn read_at(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
             let off = offset as usize;
@@ -1590,7 +1598,7 @@ mod tests {
         rec[1022..1024].copy_from_slice(&seq_val.to_le_bytes());
     }
 
-    fn make_mft_record(seq: u16, flags: u16, attrs: &[u8]) -> Vec<u8> {
+    pub(super) fn make_mft_record(seq: u16, flags: u16, attrs: &[u8]) -> Vec<u8> {
         let mut rec = vec![0u8; 1024];
         rec[0..4].copy_from_slice(b"FILE");
         rec[16..18].copy_from_slice(&seq.to_le_bytes());
@@ -1604,7 +1612,7 @@ mod tests {
         rec
     }
 
-    fn make_res_attr(attr_type: u32, payload: &[u8]) -> Vec<u8> {
+    pub(super) fn make_res_attr(attr_type: u32, payload: &[u8]) -> Vec<u8> {
         let header_len = 24usize;
         let total = (header_len + payload.len() + 7) & !7;
         let mut out = vec![0u8; total];
@@ -1617,7 +1625,7 @@ mod tests {
         out
     }
 
-    fn make_fn_attr(name: &str, parent_seg: u64, parent_seq: u16) -> Vec<u8> {
+    pub(super) fn make_fn_attr(name: &str, parent_seg: u64, parent_seq: u16) -> Vec<u8> {
         let u16s: Vec<u16> = name.encode_utf16().collect();
         let mut body = vec![0u8; 66 + u16s.len() * 2];
         let p_ref = (parent_seg & 0x0000_FFFF_FFFF_FFFF) | ((parent_seq as u64) << 48);
@@ -1630,7 +1638,7 @@ mod tests {
         make_res_attr(ATTR_FILE_NAME, &body)
     }
 
-    fn make_nonres_data(runs_bytes: &[u8], file_size: u64) -> Vec<u8> {
+    pub(super) fn make_nonres_data(runs_bytes: &[u8], file_size: u64) -> Vec<u8> {
         let mp_off = 64usize;
         let total = (mp_off + runs_bytes.len() + 1 + 7) & !7;
         let mut out = vec![0u8; total];
@@ -1703,7 +1711,7 @@ mod tests {
     /// NTFS image laid out like a real volume: record 6 is `$Bitmap` (resident,
     /// 64 clusters) and a deleted "photo.jpg" (record 9) lives at cluster 10.
     /// `cluster10_in_use` marks that cluster as taken by another file.
-    fn ntfs_with_bitmap(cluster10_in_use: bool) -> Vec<u8> {
+    pub(super) fn ntfs_with_bitmap(cluster10_in_use: bool) -> Vec<u8> {
         let cluster_size = 4096usize;
         let total_clusters = 64usize;
         let mut img = vec![0u8; total_clusters * cluster_size];

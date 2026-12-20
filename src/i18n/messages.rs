@@ -317,6 +317,36 @@ plain_strings! {
         fr: "Si le lecteur est défaillant, créez d’abord une image disque et analysez-la.",
         ru: "Если диск неисправен, сначала сделайте образ и сканируйте его.",
     }
+
+    opt_old_records {
+        en: "Find files from before a format (slow)",
+        tr: "Biçimlendirme öncesi dosyaları da bul (yavaş)",
+        de: "Dateien von vor einer Formatierung suchen (langsam)",
+        es: "Buscar archivos anteriores a un formateo (lento)",
+        pt: "Procurar arquivos de antes de uma formatação (lento)",
+        fr: "Chercher les fichiers d’avant un formatage (lent)",
+        ru: "Искать файлы, бывшие до форматирования (медленно)",
+    }
+
+    opt_old_records_hint {
+        en: "NTFS: reads the whole drive for old file records, which keep names and folders.",
+        tr: "NTFS: eski dosya kayıtları için tüm sürücüyü okur; bu kayıtlarda adlar ve klasörler durur.",
+        de: "NTFS: liest das ganze Laufwerk nach alten Dateieinträgen, die Namen und Ordner behalten.",
+        es: "NTFS: lee toda la unidad en busca de registros antiguos, que conservan nombres y carpetas.",
+        pt: "NTFS: lê a unidade inteira em busca de registros antigos, que guardam nomes e pastas.",
+        fr: "NTFS\u{a0}: lit tout le lecteur à la recherche d’anciens enregistrements, qui gardent noms et dossiers.",
+        ru: "NTFS: читает весь диск в поисках старых записей о файлах; в них остаются имена и папки.",
+    }
+
+    empty_next_old_records {
+        en: "If the drive was formatted, tick 'Find files from before a format' and scan again.",
+        tr: "Sürücü biçimlendirildiyse 'Biçimlendirme öncesi dosyaları da bul' seçeneğini işaretleyip yeniden tarayın.",
+        de: "Wurde das Laufwerk formatiert, aktivieren Sie „Dateien von vor einer Formatierung suchen“ und scannen Sie erneut.",
+        es: "Si la unidad se formateó, marque «Buscar archivos anteriores a un formateo» y analice de nuevo.",
+        pt: "Se a unidade foi formatada, marque “Procurar arquivos de antes de uma formatação” e verifique de novo.",
+        fr: "Si le lecteur a été formaté, cochez «\u{a0}Chercher les fichiers d’avant un formatage\u{a0}» et relancez l’analyse.",
+        ru: "Если диск форматировали, отметьте «Искать файлы, бывшие до форматирования» и сканируйте снова.",
+    }
 }
 
 impl Lang {

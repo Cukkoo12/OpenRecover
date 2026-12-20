@@ -164,6 +164,42 @@ fn scan_filesystem(
     })
 }
 
+/// [`scan_filesystem`] for one volume, plus the records left from before a
+/// format when asked for.
+fn scan_volume(
+    dev: &Arc<dyn device::BlockDevice>,
+    kind: FileSystemKind,
+    include_existing: bool,
+    opts: &ScanOptions,
+    cancel: &AtomicBool,
+    progress_cb: &mut dyn FnMut(ScanEvent),
+) -> Option<FsScanResult> {
+    let result = scan_filesystem(
+        dev,
+        kind,
+        include_existing,
+        opts.index_names,
+        cancel,
+        progress_cb,
+    )?;
+    if !opts.old_records {
+        return Some(result);
+    }
+    // Old records are worth most when the current file system gives nothing.
+    let (mut entries, mut warnings) = result.unwrap_or_else(|e| {
+        let note = format!("{} scan note: {}", kind.as_str(), e);
+        (Vec::new(), vec![note])
+    });
+    match ntfs::old_records::scan(dev, kind, cancel, progress_cb) {
+        Ok((mut old, mut notes)) => {
+            entries.append(&mut old);
+            warnings.append(&mut notes);
+        }
+        Err(e) => warnings.push(format!("Old file records scan note: {e}")),
+    }
+    Some(Ok((entries, warnings)))
+}
+
 /// Adds a file-system scan's entries and warnings, or its error as a warning.
 fn push_result(
     res: FsScanResult,
@@ -249,14 +285,7 @@ pub fn run_scan_resumable(
     }
 
     if !fs_done && matches!(mode, ScanMode::QuickTree | ScanMode::Combined) {
-        if let Some(res) = scan_filesystem(
-            &dev,
-            fs_kind,
-            include_existing,
-            opts.index_names,
-            cancel,
-            progress_cb,
-        ) {
+        if let Some(res) = scan_volume(&dev, fs_kind, include_existing, opts, cancel, progress_cb) {
             push_result(res, fs_kind.as_str(), &mut all_entries, &mut warnings);
         } else {
             // A raw disk (PhysicalDrive / whole-disk image): scan every partition in
@@ -269,14 +298,7 @@ pub fn run_scan_resumable(
             } else {
                 FileSystemKind::Unknown
             };
-            if let Some(res) = scan_filesystem(
-                &dev,
-                backup_kind,
-                true,
-                opts.index_names,
-                cancel,
-                progress_cb,
-            ) {
+            if let Some(res) = scan_volume(&dev, backup_kind, true, opts, cancel, progress_cb) {
                 push_result(res, backup_kind.as_str(), &mut all_entries, &mut warnings);
             } else if parts.is_empty() && mode == ScanMode::QuickTree {
                 warnings.push(
@@ -290,11 +312,11 @@ pub fn run_scan_resumable(
                     part.offset_bytes,
                     part.size_bytes,
                 ));
-                let Some(res) = scan_filesystem(
+                let Some(res) = scan_volume(
                     &slice,
                     part.fs_kind,
                     include_existing,
-                    opts.index_names,
+                    opts,
                     cancel,
                     progress_cb,
                 ) else {

@@ -217,6 +217,15 @@ impl Lang {
                 fr: "Recherche d’anciens enregistrements",
                 ru: "Поиск старых записей о файлах",
             ),
+            "NTFS Journal" => t!(self;
+                en: "Reading NTFS Journals",
+                tr: "NTFS Günlükleri Okunuyor",
+                de: "NTFS-Journale werden gelesen",
+                es: "Leyendo los diarios NTFS",
+                pt: "Lendo os journals NTFS",
+                fr: "Lecture des journaux NTFS",
+                ru: "Чтение журналов NTFS",
+            ),
             "NTFS Index" => t!(self;
                 en: "Reading Folder Indexes",
                 tr: "Klasör İndeksleri Okunuyor",
@@ -281,7 +290,7 @@ impl Lang {
         let files = self.count_str(n, Noun::File);
         match (self, ext4) {
             (Lang::Tr, false) => format!(
-                "Klasör indekslerinden yalnızca adı kalmış {} bulundu (verileri gitmiş)",
+                "Klasör indekslerinden ve günlüklerden yalnızca adı kalmış {} bulundu (verileri gitmiş)",
                 files
             ),
             (Lang::Tr, true) => format!(
@@ -289,7 +298,7 @@ impl Lang {
                 files
             ),
             (Lang::De, false) => format!(
-                "In Ordnerindizes gefunden: {}, von denen nur der Name übrig ist (Daten verloren)",
+                "In Ordnerindizes und Journalen gefunden: {}, von denen nur der Name übrig ist (Daten verloren)",
                 files
             ),
             (Lang::De, true) => format!(
@@ -297,7 +306,7 @@ impl Lang {
                 files
             ),
             (Lang::Es, false) => format!(
-                "Encontrados en los índices de carpetas: {}, de los que solo queda el nombre (sus datos ya no están)",
+                "Encontrados en los índices de carpetas y diarios: {}, de los que solo queda el nombre (sus datos ya no están)",
                 files
             ),
             (Lang::Es, true) => format!(
@@ -305,7 +314,7 @@ impl Lang {
                 files
             ),
             (Lang::Pt, false) => format!(
-                "Encontrados nos índices de pastas: {}, dos quais só restou o nome (os dados se perderam)",
+                "Encontrados nos índices de pastas e journals: {}, dos quais só restou o nome (os dados se perderam)",
                 files
             ),
             (Lang::Pt, true) => format!(
@@ -313,7 +322,7 @@ impl Lang {
                 files
             ),
             (Lang::Fr, false) => format!(
-                "Trouvés dans les index de dossiers\u{a0}: {}, dont il ne reste que le nom (données perdues)",
+                "Trouvés dans les index de dossiers et les journaux\u{a0}: {}, dont il ne reste que le nom (données perdues)",
                 files
             ),
             (Lang::Fr, true) => format!(
@@ -615,6 +624,16 @@ impl Lang {
                 pt: "Assinatura @ {0}",
                 fr: "Signature @ {0}",
                 ru: "Сигнатура @ {0}",
+            )
+        } else if let Some(rest) = src.strip_prefix("USN journal -> ") {
+            tf!(self, (rest);
+                en: "USN journal -> {0}",
+                tr: "USN günlüğü -> {0}",
+                de: "USN-Journal -> {0}",
+                es: "Diario USN -> {0}",
+                pt: "Journal USN -> {0}",
+                fr: "Journal USN -> {0}",
+                ru: "Журнал USN -> {0}",
             )
         } else if let Some(rest) = src.strip_prefix("exFAT clus #") {
             tf!(self, (rest);

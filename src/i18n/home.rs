@@ -341,13 +341,13 @@ plain_strings! {
     }
 
     opt_index_names_hint {
-        en: "Reads leftovers in folder indexes. These files' data now belongs to other files, so they can't be recovered, but their name, size and date are listed to show the file was there. Makes the scan longer.",
-        tr: "Klasör indekslerinde kalan eski kayıtları okur. Bu dosyaların verisi başka dosyalara geçmiştir, kurtarılamazlar; ama adı, boyutu ve tarihi 'bu dosya buradaydı' diye listelenir. Taramayı uzatır.",
-        de: "Liest Überreste in Ordnerindizes. Die Daten dieser Dateien gehören inzwischen zu anderen Dateien und lassen sich nicht wiederherstellen, aber Name, Größe und Datum werden aufgelistet, um zu zeigen, dass die Datei existierte. Verlängert den Scan.",
-        es: "Lee los restos que quedan en los índices de carpetas. Los datos de estos archivos ahora pertenecen a otros archivos, así que no se pueden recuperar, pero se listan su nombre, tamaño y fecha para mostrar que el archivo existió. Alarga el análisis.",
-        pt: "Lê os restos deixados nos índices de pastas. Os dados desses arquivos agora pertencem a outros arquivos, então não podem ser recuperados, mas nome, tamanho e data são listados para mostrar que o arquivo existiu. Deixa a varredura mais demorada.",
-        fr: "Lit les restes présents dans les index de dossiers. Les données de ces fichiers appartiennent désormais à d'autres fichiers\u{a0}: ils ne peuvent pas être récupérés, mais leur nom, leur taille et leur date sont listés pour montrer qu'ils existaient. Allonge l'analyse.",
-        ru: "Читает остатки записей в индексах папок. Данные этих файлов уже заняты другими файлами, поэтому восстановить их нельзя, но имя, размер и дата показываются как свидетельство того, что файл существовал. Сканирование занимает больше времени.",
+        en: "Reads leftovers in folder indexes and, on NTFS, in the change journals. These files' data now belongs to other files, so they can't be recovered, but their name, size and date are listed to show the file was there. Makes the scan longer.",
+        tr: "Klasör indekslerinde ve NTFS'te değişiklik günlüklerinde kalan eski kayıtları okur. Bu dosyaların verisi başka dosyalara geçmiştir, kurtarılamazlar; ama adı, boyutu ve tarihi 'bu dosya buradaydı' diye listelenir. Taramayı uzatır.",
+        de: "Liest Überreste in Ordnerindizes und, bei NTFS, in den Änderungsjournalen. Die Daten dieser Dateien gehören inzwischen zu anderen Dateien und lassen sich nicht wiederherstellen, aber Name, Größe und Datum werden aufgelistet, um zu zeigen, dass die Datei existierte. Verlängert den Scan.",
+        es: "Lee los restos que quedan en los índices de carpetas y, en NTFS, en los diarios de cambios. Los datos de estos archivos ahora pertenecen a otros archivos, así que no se pueden recuperar, pero se listan su nombre, tamaño y fecha para mostrar que el archivo existió. Alarga el análisis.",
+        pt: "Lê os restos deixados nos índices de pastas e, no NTFS, nos journals de alterações. Os dados desses arquivos agora pertencem a outros arquivos, então não podem ser recuperados, mas nome, tamanho e data são listados para mostrar que o arquivo existiu. Deixa a varredura mais demorada.",
+        fr: "Lit les restes présents dans les index de dossiers et, sur NTFS, dans les journaux de modifications. Les données de ces fichiers appartiennent désormais à d'autres fichiers\u{a0}: ils ne peuvent pas être récupérés, mais leur nom, leur taille et leur date sont listés pour montrer qu'ils existaient. Allonge l'analyse.",
+        ru: "Читает остатки записей в индексах папок и, на NTFS, в журналах изменений. Данные этих файлов уже заняты другими файлами, поэтому восстановить их нельзя, но имя, размер и дата показываются как свидетельство того, что файл существовал. Сканирование занимает больше времени.",
     }
 
     opt_free_space_only {

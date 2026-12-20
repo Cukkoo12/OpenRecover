@@ -1322,6 +1322,8 @@ struct SlackName {
     name: String,
     size: u64,
     modified_unix: i64,
+    /// Where the leftover name was found.
+    source: EntrySource,
 }
 
 /// `$FILE_NAME` attribute flag of a folder's name.
@@ -1375,6 +1377,7 @@ fn slack_names(block: &[u8], dir_seg: u64) -> Vec<SlackName> {
                     name: String::from_utf16_lossy(&units),
                     size: u64::from_le_bytes(block[k + 48..k + 56].try_into().unwrap()),
                     modified_unix: modified,
+                    source: EntrySource::Index(file_ref & 0xFFFF_FFFF_FFFF),
                 });
             }
         }
@@ -1419,7 +1422,7 @@ fn index_remnants(
     };
     let next = std::sync::atomic::AtomicUsize::new(0);
     let done = std::sync::atomic::AtomicUsize::new(0);
-    let found: Vec<(u64, SlackName)> = std::thread::scope(|s| {
+    let mut found: Vec<(u64, SlackName)> = std::thread::scope(|s| {
         let handles: Vec<_> = (0..workers)
             .map(|_| {
                 let (dirs, next, done) = (&dirs, &next, &done);
@@ -1471,6 +1474,15 @@ fn index_remnants(
             .flat_map(|h| h.join().unwrap_or_default())
             .collect()
     });
+
+    found.extend(journal::names(
+        dev,
+        info,
+        records,
+        read_mft_seg,
+        cancel,
+        progress_cb,
+    ));
 
     // Names a live file now carries in the same folder: the name was only
     // moved or rewritten, nothing was lost.
@@ -1527,7 +1539,7 @@ fn index_remnants(
             modified_unix: n.modified_unix,
             fs_kind: FileSystemKind::Ntfs,
             health: FileHealth::NameOnly,
-            source: EntrySource::Index(n.file_seg),
+            source: n.source,
             payload: FilePayload::Empty,
         };
         let rewritten = live_names
@@ -1561,6 +1573,7 @@ fn drop_name_only_with_live_twin(
     before - names.len()
 }
 
+mod journal;
 pub mod old_records;
 
 #[cfg(test)]
@@ -2209,7 +2222,7 @@ mod tests {
 
     /// `ntfs_with_bitmap` with the MFT grown to 20 records (clusters 2-6) and a
     /// live (not deleted) "live.txt" in record 17 (user files start at 16+).
-    fn ntfs_with_live_file() -> Vec<u8> {
+    pub(super) fn ntfs_with_live_file() -> Vec<u8> {
         let mut img = ntfs_with_bitmap(false);
         let cluster_size = 4096usize;
         let mft_base = 2 * cluster_size;

@@ -132,6 +132,7 @@ const STAGES: &[&str] = &[
     "Imaging",
     "Comparing",
     "NTFS Index",
+    "NTFS Journal",
     "Old Records",
     "ext4",
     "ext4 Journal",
@@ -146,6 +147,8 @@ const SOURCES: &[(&str, &[&str])] = &[
     ("ext4 dir entry", &["ext4"]),
     ("Index", &[]),
     ("Index -> MFT #4111", &["MFT", "4111"]),
+    ("USN journal -> MFT #4111", &["USN", "4111"]),
+    ("$LogFile -> MFT #4111", &["$LogFile", "4111"]),
 ];
 
 fn image_summary(complete: bool) -> ImageSummary {
@@ -667,11 +670,11 @@ fn turkish_and_english_wording_is_unchanged() {
     );
     assert_eq!(
         t.localize_warning("Name-only entries from folder indexes: 5 shown, 9 hidden (system/cache files) (their data is gone)"),
-        "Klasör indekslerinden yalnızca adı kalmış 5 dosya bulundu (verileri gitmiş); 9 sistem/önbellek dosyası gizlendi"
+        "Klasör indekslerinden ve günlüklerden yalnızca adı kalmış 5 dosya bulundu (verileri gitmiş); 9 sistem/önbellek dosyası gizlendi"
     );
     assert_eq!(
         t.localize_warning("Name-only entries from folder indexes: 5"),
-        "Klasör indekslerinden yalnızca adı kalmış 5 dosya bulundu (verileri gitmiş)"
+        "Klasör indekslerinden ve günlüklerden yalnızca adı kalmış 5 dosya bulundu (verileri gitmiş)"
     );
     assert_eq!(
         t.localize_warning("Name-only entries from ext4 directories: 5 shown, 9 hidden (system/cache files) (x)"),

@@ -343,6 +343,10 @@ pub enum EntrySource {
     /// Leftover entry in a folder index; the number is the MFT record it
     /// pointed to (0 = the reference was zeroed, the record is unknown).
     Index(u64),
+    /// A deletion noted in `$UsnJrnl`; the number is the file's MFT record.
+    Usn(u64),
+    /// A folder entry still in `$LogFile`; the number is the file's MFT record.
+    LogFile(u64),
     /// ext2/3/4 inode number (0 = a deleted name whose inode number was cleared).
     Ext4Inode(u32),
     /// ext2/3/4 inode rebuilt from an older copy kept in the journal.
@@ -359,6 +363,8 @@ impl fmt::Display for EntrySource {
             Self::Carved(off) => write!(f, "Carved @ 0x{:X}", off),
             Self::Index(0) => write!(f, "Index"),
             Self::Index(n) => write!(f, "Index -> MFT #{}", n),
+            Self::Usn(n) => write!(f, "USN journal -> MFT #{}", n),
+            Self::LogFile(n) => write!(f, "$LogFile -> MFT #{}", n),
             Self::Ext4Inode(0) => write!(f, "ext4 dir entry"),
             Self::Ext4Inode(n) => write!(f, "ext4 inode #{}", n),
             Self::Ext4Journal(n) => write!(f, "ext4 journal inode #{}", n),
@@ -370,6 +376,12 @@ impl EntrySource {
     /// Reads back the [`Display`](fmt::Display) form (saved scans store it).
     pub fn parse(s: &str) -> Self {
         let num = |rest: &str| rest.trim().parse::<u64>().ok();
+        if let Some(n) = s.strip_prefix("USN journal -> MFT #").and_then(num) {
+            return Self::Usn(n);
+        }
+        if let Some(n) = s.strip_prefix("$LogFile -> MFT #").and_then(num) {
+            return Self::LogFile(n);
+        }
         if let Some(n) = s.strip_prefix("MFT #").and_then(num) {
             Self::Mft(n)
         } else if let Some(n) = s.strip_prefix("Index -> MFT #").and_then(num) {

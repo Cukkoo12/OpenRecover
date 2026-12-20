@@ -4,6 +4,7 @@ use std::sync::{mpsc, Arc, Mutex};
 
 use crate::core::device::BlockDevice;
 use crate::core::freespace::AllocMap;
+mod extra;
 #[cfg(test)]
 mod frag_test_util;
 mod jpeg_frag;
@@ -1623,6 +1624,16 @@ fn detect_kind(
             return None;
         }
         carve_rtf(dev, abs_off).map(|s| ("rtf", "RTF", s))
+    } else if sec.starts_with(b"MZ") {
+        if !allow("exe") {
+            return None;
+        }
+        extra::pe(dev, abs_off, total)
+    } else if sec.starts_with(b"vhdxfile") {
+        if !allow("vhdx") {
+            return None;
+        }
+        extra::vhdx(dev, abs_off, total)
     } else {
         None
     }
@@ -1653,10 +1664,26 @@ fn scan_block(
             && !alloc.is_some_and(|m| m.is_used(abs_off))
         {
             let mut frag = None;
-            if let Some((ext, folder, size)) =
-                detect_at(dev, sec, abs_off, total, allow, alloc, &mut frag)
-            {
-                hits.push((abs_off, ext, folder, size, frag));
+            let found = detect_at(dev, sec, abs_off, total, allow, alloc, &mut frag)
+                .map(|hit| (abs_off, hit))
+                // An ISO is known by what is 32 KB into it.
+                .or_else(|| extra::iso(sec, abs_off, total).filter(|_| allow("iso")))
+                // Text has no signature: tried when nothing else claims the sector.
+                .or_else(|| {
+                    let before = match in_buf.checked_sub(512) {
+                        Some(p) => Some(buf[p..in_buf].to_vec()),
+                        // The first sector of a block: what precedes it is
+                        // only read when the sector could be text at all.
+                        None if abs_off >= 512 && sec.first().is_some_and(|&b| b >= 9) => {
+                            dev.read_at(abs_off - 512, 512).ok()
+                        }
+                        None => None,
+                    };
+                    extra::text(dev, sec, before.as_deref(), abs_off, allow)
+                        .map(|hit| (abs_off, hit))
+                });
+            if let Some((start, (ext, folder, size))) = found {
+                hits.push((start, ext, folder, size, frag));
                 hit_count.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -1694,6 +1721,10 @@ fn size_from_header(ext: &str) -> bool {
             | "bmp"
             | "psd"
             | "wmv"
+            | "exe"
+            | "dll"
+            | "iso"
+            | "vhdx"
     )
 }
 
@@ -1707,6 +1738,7 @@ fn extent_of(dev: &dyn BlockDevice, hit: &Hit) -> Extent {
     match ext {
         "mp4" | "mov" | "3gp" | "m4a" | "cr3" => mp4_frag::extent(dev, off, size),
         "avi" => avi_extent(dev, off, size),
+        "iso" => extra::iso_extent(dev, off),
         _ => Extent::Claimed,
     }
 }
@@ -1792,7 +1824,10 @@ fn select_hits(mut hits: Vec<Hit>, step: usize, covers: &dyn Fn(&Hit) -> bool) -
     let mut pending = hits.iter().copied().peekable();
     while let Some(h) = pending.next() {
         second_parts.retain(|&(_, end)| end > h.0);
-        if h.0 < next_allowed || second_parts.iter().any(|&(s, e)| (s..e).contains(&h.0)) {
+        // A resumed scan can meet the same file twice (an ISO is noticed 32 KB
+        // after it starts).
+        let again = kept.last().is_some_and(|k: &Hit| k.0 == h.0 && k.1 == h.1);
+        if again || h.0 < next_allowed || second_parts.iter().any(|&(s, e)| (s..e).contains(&h.0)) {
             continue;
         }
         // A fragmented file only occupies its first fragment up to the gap.

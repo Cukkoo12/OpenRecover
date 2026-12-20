@@ -210,10 +210,12 @@ impl FileCategory {
             | "ogg" | "oga" | "ogv" | "opus" | "wma" | "mid" | "midi" | "m4a" | "aac" | "3gp" => {
                 Self::VideosAudio
             }
-            "zip" | "rar" | "7z" | "tar" | "gz" | "bz2" | "xz" | "iso" | "apk" => Self::Archives,
+            "zip" | "rar" | "7z" | "tar" | "gz" | "bz2" | "xz" | "iso" | "vhdx" | "apk" => {
+                Self::Archives
+            }
             "json" | "yaml" | "yml" | "toml" | "xml" | "ini" | "cfg" | "conf" | "rs" | "py"
             | "js" | "ts" | "tsx" | "jsx" | "cs" | "cpp" | "c" | "h" | "java" | "gd" | "html"
-            | "css" | "sql" | "db" | "sqlite" => Self::CodeConfig,
+            | "css" | "sql" | "db" | "sqlite" | "sh" | "php" => Self::CodeConfig,
             _ => Self::Other,
         }
     }

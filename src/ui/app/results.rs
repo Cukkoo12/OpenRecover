@@ -739,6 +739,7 @@ impl OpenRecoverApp {
                     ui.add_space((1.0 - swap) * 8.0);
                 }
 
+                let mut show_on_disk = None;
                 if let Some(idx) = self.focused_entry_idx.or(self.drawer_last_idx) {
                     if let Some(entry) = self.entries.get(idx) {
                         egui::Frame::NONE
@@ -789,9 +790,23 @@ impl OpenRecoverApp {
                                         self.lang.localize_source_desc(&entry.source.to_string());
                                     pill_badge(ui, &src_txt, TEXT_SEC, BG_SURFACE, BORDER_SUBTLE);
                                 });
+                                let on_disk = matches!(
+                                    &entry.payload,
+                                    crate::core::types::FilePayload::Extents { runs, .. }
+                                        if runs.iter().any(|r| r.0.is_some())
+                                );
+                                if on_disk {
+                                    ui.add_space(8.0);
+                                    if subtle_button(ui, self.lang.hex_show_on_disk()).clicked() {
+                                        show_on_disk = Some(idx);
+                                    }
+                                }
                             });
                         ui.add_space(10.0);
                     }
+                }
+                if let Some(idx) = show_on_disk {
+                    self.show_entry_on_disk(idx);
                 }
 
                 egui::Frame::NONE

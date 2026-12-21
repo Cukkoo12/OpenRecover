@@ -199,7 +199,7 @@ fn first_cluster(e: &[u8]) -> u32 {
 /// Whether `bytes` hold FAT folder entries: every entry up to the end marker
 /// looks like a long-name piece or an 8.3 entry, with at least one 8.3 entry,
 /// and none is the `.` entry that starts a folder.
-fn fat_entries_here(bytes: &[u8]) -> bool {
+pub(crate) fn fat_entries_here(bytes: &[u8]) -> bool {
     let mut short = 0;
     for e in bytes.as_chunks::<32>().0 {
         if e[0] == 0x00 {

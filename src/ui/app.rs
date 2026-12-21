@@ -1,3 +1,4 @@
+mod hexview;
 mod home;
 mod recover;
 mod results;
@@ -106,6 +107,7 @@ enum ViewKind {
     Home,
     Scanning,
     Results,
+    Hex,
 }
 
 enum PreviewData {
@@ -255,6 +257,8 @@ pub struct OpenRecoverApp {
 
     // Results & filtering
     active_reader: Option<Arc<dyn BlockDevice>>,
+    /// The read-only disk viewer, while it is open.
+    hex: Option<hexview::HexViewer>,
     entries: Vec<RecoveredEntry>,
     selected: Vec<bool>,
     folder_tree: FolderNode,
@@ -440,6 +444,7 @@ impl OpenRecoverApp {
             scan_error: None,
 
             active_reader: None,
+            hex: None,
             entries: Vec::new(),
             selected: Vec::new(),
             folder_tree: FolderNode::new("Root".to_string(), String::new()),
@@ -585,6 +590,8 @@ impl eframe::App for OpenRecoverApp {
 
         let view = if self.scanning {
             ViewKind::Scanning
+        } else if self.hex.is_some() {
+            ViewKind::Hex
         } else if self.show_home {
             ViewKind::Home
         } else {
@@ -622,6 +629,8 @@ impl eframe::App for OpenRecoverApp {
                 }
                 if self.scanning {
                     self.render_scanning_view(ui);
+                } else if self.hex.is_some() {
+                    self.render_hex_view(ui, ctx);
                 } else if self.show_home {
                     self.render_home_view(ui, ctx);
                 } else {

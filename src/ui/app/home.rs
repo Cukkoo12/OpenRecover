@@ -526,6 +526,16 @@ impl OpenRecoverApp {
                                         {
                                             self.start_imaging(ctx);
                                         }
+                                        let viewer = ui.add_enabled_ui(can_start, |ui| {
+                                            subtle_button(ui, self.lang.btn_hex_viewer())
+                                        });
+                                        if viewer
+                                            .inner
+                                            .on_hover_text(self.lang.hex_viewer_hint())
+                                            .clicked()
+                                        {
+                                            self.open_hex_viewer();
+                                        }
                                     });
                                 });
 

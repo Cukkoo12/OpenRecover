@@ -318,6 +318,216 @@ plain_strings! {
         ru: "Если диск неисправен, сначала сделайте образ и сканируйте его.",
     }
 
+    btn_hex_viewer {
+        en: "Disk viewer",
+        tr: "Disk görüntüleyici",
+        de: "Datenträgeransicht",
+        es: "Visor de disco",
+        pt: "Visualizador de disco",
+        fr: "Visionneuse de disque",
+        ru: "Просмотр диска",
+    }
+
+    hex_viewer_hint {
+        en: "Look at the raw bytes of the chosen drive, sector by sector. Read only: nothing is written.",
+        tr: "Seçili sürücünün ham baytlarına sektör sektör bakın. Salt okunur: hiçbir şey yazılmaz.",
+        de: "Die Rohdaten des gewählten Laufwerks Sektor für Sektor ansehen. Nur lesend: nichts wird geschrieben.",
+        es: "Vea los bytes en bruto de la unidad elegida, sector a sector. Solo lectura: no se escribe nada.",
+        pt: "Veja os bytes brutos da unidade escolhida, setor a setor. Somente leitura: nada é gravado.",
+        fr: "Voir les octets bruts du lecteur choisi, secteur par secteur. Lecture seule\u{a0}: rien n’est écrit.",
+        ru: "Просмотр сырых байтов выбранного диска по секторам. Только чтение: ничего не записывается.",
+    }
+
+    hex_back {
+        en: "Back",
+        tr: "Geri",
+        de: "Zurück",
+        es: "Volver",
+        pt: "Voltar",
+        fr: "Retour",
+        ru: "Назад",
+    }
+
+    hex_read_only {
+        en: "Read only",
+        tr: "Salt okunur",
+        de: "Nur lesend",
+        es: "Solo lectura",
+        pt: "Somente leitura",
+        fr: "Lecture seule",
+        ru: "Только чтение",
+    }
+
+    hex_sector {
+        en: "Sector",
+        tr: "Sektör",
+        de: "Sektor",
+        es: "Sector",
+        pt: "Setor",
+        fr: "Secteur",
+        ru: "Сектор",
+    }
+
+    hex_go_offset {
+        en: "Go to byte",
+        tr: "Bayta git",
+        de: "Zu Byte",
+        es: "Ir al byte",
+        pt: "Ir ao byte",
+        fr: "Aller à l’octet",
+        ru: "К байту",
+    }
+
+    hex_go_sector {
+        en: "Go to sector",
+        tr: "Sektöre git",
+        de: "Zu Sektor",
+        es: "Ir al sector",
+        pt: "Ir ao setor",
+        fr: "Aller au secteur",
+        ru: "К сектору",
+    }
+
+    hex_goto_hint {
+        en: "A number such as 4096, 0x1000 or 1000h.",
+        tr: "4096, 0x1000 veya 1000h gibi bir sayı.",
+        de: "Eine Zahl wie 4096, 0x1000 oder 1000h.",
+        es: "Un número como 4096, 0x1000 o 1000h.",
+        pt: "Um número como 4096, 0x1000 ou 1000h.",
+        fr: "Un nombre comme 4096, 0x1000 ou 1000h.",
+        ru: "Число, например 4096, 0x1000 или 1000h.",
+    }
+
+    hex_bad_number {
+        en: "That is not a number on this drive.",
+        tr: "Bu, sürücüde geçerli bir sayı değil.",
+        de: "Das ist keine Zahl auf diesem Laufwerk.",
+        es: "Ese número no está en esta unidad.",
+        pt: "Esse número não existe nesta unidade.",
+        fr: "Ce nombre n’existe pas sur ce lecteur.",
+        ru: "Такого числа на этом диске нет.",
+    }
+
+    hex_find {
+        en: "Find",
+        tr: "Bul",
+        de: "Suchen",
+        es: "Buscar",
+        pt: "Procurar",
+        fr: "Chercher",
+        ru: "Найти",
+    }
+
+    hex_find_hint {
+        en: "Text, or hex bytes with spaces between them (FF D8 FF). Searches forwards from the next byte.",
+        tr: "Metin ya da aralarında boşluk olan hex baytlar (FF D8 FF). Sonraki bayttan ileriye doğru arar.",
+        de: "Text oder Hex-Bytes mit Leerzeichen dazwischen (FF D8 FF). Sucht ab dem nächsten Byte vorwärts.",
+        es: "Texto, o bytes hex separados por espacios (FF D8 FF). Busca hacia delante desde el byte siguiente.",
+        pt: "Texto, ou bytes hex separados por espaços (FF D8 FF). Procura para a frente a partir do próximo byte.",
+        fr: "Du texte, ou des octets hex séparés par des espaces (FF D8 FF). Cherche vers l’avant à partir de l’octet suivant.",
+        ru: "Текст или hex-байты через пробел (FF D8 FF). Поиск вперёд со следующего байта.",
+    }
+
+    hex_next_data {
+        en: "Next data",
+        tr: "Sonraki veri",
+        de: "Nächste Daten",
+        es: "Siguientes datos",
+        pt: "Próximos dados",
+        fr: "Données suivantes",
+        ru: "Следующие данные",
+    }
+
+    hex_next_data_hint {
+        en: "Skips to the next sector that is not all zeros.",
+        tr: "Tamamı sıfır olmayan sonraki sektöre atlar.",
+        de: "Springt zum nächsten Sektor, der nicht nur Nullen enthält.",
+        es: "Salta al siguiente sector que no sea todo ceros.",
+        pt: "Pula para o próximo setor que não seja só zeros.",
+        fr: "Passe au prochain secteur qui n’est pas entièrement à zéro.",
+        ru: "Переходит к следующему сектору, где не одни нули.",
+    }
+
+    hex_searching {
+        en: "Searching",
+        tr: "Aranıyor",
+        de: "Suche läuft",
+        es: "Buscando",
+        pt: "Procurando",
+        fr: "Recherche",
+        ru: "Поиск",
+    }
+
+    hex_not_found {
+        en: "Not found before the end of the drive.",
+        tr: "Sürücünün sonuna kadar bulunamadı.",
+        de: "Bis zum Ende des Laufwerks nicht gefunden.",
+        es: "No se encontró hasta el final de la unidad.",
+        pt: "Não encontrado até o fim da unidade.",
+        fr: "Introuvable jusqu’à la fin du lecteur.",
+        ru: "Не найдено до конца диска.",
+    }
+
+    hex_read_error {
+        en: "This sector could not be read.",
+        tr: "Bu sektör okunamadı.",
+        de: "Dieser Sektor konnte nicht gelesen werden.",
+        es: "No se pudo leer este sector.",
+        pt: "Não foi possível ler este setor.",
+        fr: "Ce secteur n’a pas pu être lu.",
+        ru: "Этот сектор не удалось прочитать.",
+    }
+
+    hex_structure {
+        en: "What this sector holds",
+        tr: "Bu sektörde ne var",
+        de: "Was dieser Sektor enthält",
+        es: "Qué contiene este sector",
+        pt: "O que este setor contém",
+        fr: "Ce que contient ce secteur",
+        ru: "Что в этом секторе",
+    }
+
+    hex_no_structure {
+        en: "No known structure: file contents, free space or unknown data.",
+        tr: "Bilinen bir yapı yok: dosya içeriği, boş alan ya da bilinmeyen veri.",
+        de: "Keine bekannte Struktur: Dateiinhalt, freier Speicher oder unbekannte Daten.",
+        es: "Ninguna estructura conocida: contenido de archivo, espacio libre o datos desconocidos.",
+        pt: "Nenhuma estrutura conhecida: conteúdo de arquivo, espaço livre ou dados desconhecidos.",
+        fr: "Aucune structure connue\u{a0}: contenu de fichier, espace libre ou données inconnues.",
+        ru: "Известной структуры нет: содержимое файла, свободное место или неизвестные данные.",
+    }
+
+    hex_values {
+        en: "Selected byte",
+        tr: "Seçili bayt",
+        de: "Gewähltes Byte",
+        es: "Byte seleccionado",
+        pt: "Byte selecionado",
+        fr: "Octet sélectionné",
+        ru: "Выбранный байт",
+    }
+
+    hex_partitions {
+        en: "Partitions",
+        tr: "Bölümler",
+        de: "Partitionen",
+        es: "Particiones",
+        pt: "Partições",
+        fr: "Partitions",
+        ru: "Разделы",
+    }
+
+    hex_show_on_disk {
+        en: "Show on disk",
+        tr: "Diskte göster",
+        de: "Auf dem Datenträger zeigen",
+        es: "Mostrar en el disco",
+        pt: "Mostrar no disco",
+        fr: "Afficher sur le disque",
+        ru: "Показать на диске",
+    }
+
     opt_old_records {
         en: "Find files from before a format (slow)",
         tr: "Biçimlendirme öncesi dosyaları da bul (yavaş)",

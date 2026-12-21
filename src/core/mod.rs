@@ -4,6 +4,7 @@ pub mod device;
 pub mod ext4;
 pub mod fat;
 pub mod freespace;
+pub mod hexview;
 pub mod imaging;
 pub mod linux;
 pub mod lost_partitions;

@@ -43,6 +43,16 @@ I built it with AI assistance (Claude) and I don't hide that. The code is open, 
 
 ### Features
 
+#### Safety
+
+- **The drive you scan is opened read-only.** OpenRecover doesn't write to it: no repair, no partition table changes. The one exception is a shadow copy you agree to (offered for BitLocker drives that Windows won't let it read): Windows stores that snapshot on the drive itself.
+- **Nothing is saved onto what you are recovering from.** Recovered files, disk images, saved scans, scan progress and partition table backups are refused on the volume being scanned, and on every volume of a physical disk when the whole disk is scanned. When it can't tell (Storage Spaces, dynamic disks, network folders) it warns you first. Scanning one volume, another partition of the same disk is allowed.
+- **Failing drive? Image it first.** **Create disk image** (CLI: `image`) makes an exact copy (`.img`) on another drive; scan the copy, so the sick drive is read as little as possible. Healthy parts are read first; on a read error the area is skipped and revisited in later passes (small blocks, then sector by sector, then retries), ddrescue-style. Unreadable bytes stay zero in the image. Progress is saved to `<image>.map`; if it stops, pick the same image (or run the same CLI command, optionally with `--resume`) to continue.
+- **Bad Sector Handling:** Unreadable sectors are skipped and zero-filled; scans keep going and affected files show up as "partial" in the report.
+- **What it can't do for you:** Windows and other programs keep writing to a mounted drive, above all the system drive. If the files were there, stop using the PC for other things and run the portable `openrecover.exe` from another drive, such as a USB stick. The program's own small files (language, crash log) live in your user folder; once you work on that drive, they are held in memory and written when you close the program.
+
+#### Everything else
+
 - **Multi-Device Support:** Internal SSD/HDD (`NVMe`, `SATA`), removable `USB` flash drives, `SD/microSD` memory cards, raw unmounted `PhysicalDrive` partitions (MBR & GPT), `.img` / `.dd` / `.raw` / `.bin` disk images, and `VHD` / `VHDX` / `E01` images (opened as the disk they hold). Windows and (experimentally) Linux.
 - **Multi-Filesystem Engine (Pure Rust):**
   - **NTFS:** High-speed buffered `$MFT` parser with USA fixup, `$ATTRIBUTE_LIST`, resident inline data, variable-length signed dataruns, sparse & LZNT1 compressed streams, and deleted directory `SequenceNumber + 1` folder-tree reconstruction.
@@ -58,11 +68,9 @@ I built it with AI assistance (Claude) and I don't hide that. The code is open, 
 - **Honest File Status:** Reads the NTFS `$Bitmap`, the FAT table and the exFAT allocation bitmap; deleted files whose space was handed to another file are marked **Overwritten**. TRIM-zeroed files are separated into `_TRIM_Zeroed`.
 - **Virtual RAID:** the disks or images of a RAID or NAS can be read as the one volume they make up: JBOD, RAID 0, RAID 1 and RAID 5 (all four parity layouts), and RAID 5 with one disk missing is rebuilt from the others. Linux software RAID (md), which most NAS boxes use, is set up from the superblocks on the disks with one click (CLI: `md:disk1,disk2,disk3`); other arrays take the level, chunk size and order by hand (CLI: `raid5:64k:ls:disk1,disk2,missing`). Storage Spaces is not supported yet.
 - **Disk Viewer:** a read-only hex view of any drive or image, a sector at a time, that names what the sector holds (MBR, GPT, NTFS / FAT32 / exFAT boot sectors, NTFS file records, FAT and exFAT folder entries, ext superblocks), shows the picked byte as numbers, jumps to a byte, sector or partition, and searches for text or hex bytes. "Show on disk" in the preview opens it where a found file starts.
-- **Bad Sector Handling:** Unreadable sectors are skipped and zero-filled; scans keep going and affected files show up as "partial" in the report.
 - **Lost Partition Search:** Finds NTFS, FAT32 and exFAT partitions on disks with a deleted or damaged partition table, from their boot sectors (for NTFS also from the backup at the partition's end).
 - **Files on Lost / RAW Partitions:** Found partitions also list files that were never deleted. A damaged boot sector is read from its backup (NTFS: last sector, FAT32: sector 6, exFAT: sector 12) and a damaged `$MFT` through `$MFTMirr`.
 - **Partition Table Backup:** With a whole physical disk selected, **"Save Partition Table"** (CLI: `backup-table <source> <out.txt> [--search]`) writes a `.txt` report: table type (MBR/GPT), partitions, lost partitions found by a search, and where each saved piece came from on the disk. Next to it goes a `.bin` with raw copies of the disk's first and last 1 MB and every EBR sector. It never writes to the disk; the report explains how a piece could be put back by hand. It's the safe half of TestDisk's "write".
-- **Disk Imaging (safe for failing drives):** Make an exact copy (`.img`) and scan the copy. Healthy parts are read first; on a read error the area is skipped and revisited in later passes (small blocks, then sector by sector, then retries), ddrescue-style. Unreadable bytes stay zero in the image. Progress is saved to `<image>.map`; if it stops, pick the same image (or run the same CLI command, optionally with `--resume`) to continue.
 - **Recycle Bin:** Files from an emptied Recycle Bin (`$R…`) get their original names and folders back.
 - **Shadow Copies (Previous Versions):** The dated snapshots Windows takes of C: are listed on the home screen. Scanning one lists the files deleted or changed since it was taken; even files TRIM wiped on an SSD can be intact there. (Needs Administrator.)
 - **BitLocker Unlock:** Reads a BitLocker-encrypted volume or image (BitLocker To Go included) with its password or 48-digit recovery key, without Windows: **Unlock BitLocker** on the start screen, or just start a scan and it asks. A suspended volume opens by itself. The key stays in memory only. Volumes unlocked by TPM or a startup key alone, and Vista-era volumes, aren't supported. CLI: `--bitlocker`.
@@ -77,9 +85,28 @@ I built it with AI assistance (Claude) and I don't hide that. The code is open, 
 - **Save / Open Scans:** Long scans can be saved as `.orscan` and reopened later.
 - **Resume Interrupted Scans:** Deep / Combined scan progress is saved about every 30 s; after the app was closed, crashed, the scan was stopped or the PC restarted, scanning the same source with the same settings offers "Continue the previous scan" (CLI: `--resume`). The saved progress is deleted when the scan completes or after 30 days; scans through a temporary shadow copy (`--snapshot`) can't be resumed.
 - **Live Preview Before Recovery:** Renders recovered photos (`PNG`, `JPG`, `GIF`, `BMP`, `WEBP`), UTF-8 text/JSON/code files, and Hex/ASCII headers inside the UI.
-- **Same-Disk Safety Guard:** Blocks recovering or imaging onto the disk being scanned, including physical disks without a drive letter.
 - **7 UI languages:** English, Türkçe, Deutsch, Español, Português (Brasil), Français and Русский; picked from your system language on first run, switchable live in the app, and your choice is remembered.
 - **CLI (`openrecover-cli`):** A small (~1 MB) tool to scan, recover, find lost partitions, back up the partition table and create images from scripts (`--verify`, `--free-space`, `--types`, `--include-existing`, `--names`, `--snapshot`, `--resume`). In the CLI, `--verify` checks photo structure (PNG chunk CRCs, JPEG/GIF markers, BMP/WebP sizes); the GUI's "Verify" also fully decodes photos.
+
+### Compared with PhotoRec and TestDisk
+
+[PhotoRec and TestDisk](https://www.cgsecurity.org/) are the long-established free tools for this, and for some jobs they are the better choice. Their column is based on the CGSecurity documentation for version 7.2.
+
+| | OpenRecover | PhotoRec | TestDisk |
+|---|---|---|---|
+| Original names and folders | Yes, from the file system; Deep Scan finds content without names | No (recovers by content) | Yes, when undeleting on FAT, exFAT, NTFS, ext2 |
+| Deleted files read from | NTFS, exFAT, FAT32, ext2/3/4 (often little on newer Linux kernels), HFS+, APFS, ReFS (experimental) | any: it ignores the file system | FAT, exFAT, NTFS, ext2 (not ext3/ext4) |
+| Recovery by content | About 60 file extensions | More than 480 extensions (about 300 families) | No |
+| Interface | Graphical app (7 languages) and command line | Text menus; QPhotoRec is a graphical version | Text menus |
+| Runs on | Windows; Linux (experimental) | Windows, macOS, Linux, BSD, DOS | Windows, macOS, Linux, BSD, DOS |
+| Disk imaging | Yes: skips bad areas, retries them later, can continue | Not a documented feature | Yes: raw image of a partition |
+| Disk images it reads | raw, VHD, VHDX, E01 | raw, E01 | raw, E01 |
+| Repairs partition tables and boot sectors | No (finds lost partitions, backs up the table) | No | **Yes**, its main strength |
+| RAID | Builds JBOD, RAID 0 / 1 / 5 and Linux md from the disks | No (works on arrays the system has assembled) | No assembly; finds Linux RAID member partitions |
+| BitLocker | Unlocks with password or recovery key | Unlock it first, e.g. in Windows | Unlock it first, e.g. in Windows |
+| License | MIT | GPL v2+ | GPL v2+ |
+
+**Where they are ahead:** PhotoRec knows far more file types and has many years of real-world use behind it; OpenRecover is young and much of it has only been tried on test disks. TestDisk can put a damaged partition table or boot sector back, which OpenRecover deliberately doesn't do. Both run on macOS, BSD and DOS. If OpenRecover doesn't find your file, try PhotoRec on an image of the drive.
 
 ### Building from Source
 
@@ -152,6 +179,16 @@ Geliştirirken yapay zekâ desteği (Claude) kullandım ve bunu saklamıyorum. K
 
 ### Özellikler
 
+#### Güvenlik
+
+- **Taranan disk salt okunur açılır.** OpenRecover ona yazmaz: onarım yapmaz, bölüm tablosunu değiştirmez. Tek istisna sizin onayladığınız gölge kopyadır (Windows'un okutmadığı BitLocker sürücülerinde önerilir): Windows bu anlık görüntüyü sürücünün kendisinde saklar.
+- **Kurtardığınız yerin üzerine hiçbir şey kaydedilmez.** Kurtarılan dosyalar, disk imajları, kayıtlı taramalar, tarama ilerlemesi ve bölüm tablosu yedekleri taranan birime kaydedilemez; fiziksel diskin tamamı taranıyorsa o diskteki hiçbir birime. Bunu belirleyemediğinde (Storage Spaces, dinamik disk, ağ klasörü) önce uyarır. Tek bir birim taranırken aynı diskin başka bir bölümüne kaydedebilirsiniz.
+- **Disk arızalıysa önce imajını alın.** **Disk İmajı Al** (CLI: `image`) diskin birebir kopyasını (`.img`) başka bir diske alır; kopyayı tarayın, böylece arızalı disk olabildiğince az okunur. Önce sağlam bölümler okunur; okuma hatasında o alan atlanıp sonraki turlarda küçük bloklarla ve sektör sektör yeniden denenir (ddrescue gibi), okunamayanlar imajda sıfır kalır. İlerleme `<imaj>.map` dosyasına düzenli kaydedilir; yarım kalırsa aynı imaj seçilerek kaldığı yerden devam edilir.
+- **Bozuk Sektör Desteği:** Okunamayan sektörler atlanıp sıfırla doldurulur; tarama durmaz, etkilenen dosyalar raporda "eksik" olarak görünür.
+- **Sizin yerinize yapamayacağı:** Windows ve diğer programlar bağlı bir sürücüye, en çok da sistem sürücüsüne yazmaya devam eder. Dosyalar oradaysa bilgisayarı başka iş için kullanmayın ve taşınabilir `openrecover.exe` dosyasını başka bir sürücüden (örneğin USB bellek) çalıştırın. Programın kendi küçük dosyaları (dil ayarı, hata günlüğü) kullanıcı klasörünüzdedir; o sürücüde çalışmaya başlayınca bellekte tutulur, programı kapatınca yazılır.
+
+#### Diğer özellikler
+
 - **Çoklu Cihaz & İmaj Desteği:** Dahili SSD/HDD (`NVMe`, `SATA`), çıkarılabilir `USB` bellekler, `SD/microSD` kartlar, ham `PhysicalDrive` bölümleri (MBR & GPT) `.img` / `.dd` / `.raw` / `.bin`, `VHD` / `VHDX` / `E01` disk imajları. Windows ve (deneysel olarak) Linux.
 - **Saf Rust Dosya Sistemi Motoru:**
   - **NTFS:** Tamponlu hızlı `$MFT` tarayıcı, USA fixup, `$ATTRIBUTE_LIST`, yerleşik (resident) dosyalar, işaretli datarun ve sparse/LZNT1 sıkıştırılmış akışlar, silinen klasörlerde `SequenceNumber + 1` ile ağaç kurma.
@@ -167,11 +204,9 @@ Geliştirirken yapay zekâ desteği (Claude) kullandım ve bunu saklamıyorum. K
 - **Dürüst Dosya Durumu:** NTFS `$Bitmap`, FAT tablosu ve exFAT ayırma haritası okunur; silindikten sonra alanı başka dosyaya verilmiş dosyalar **"Üzerine Yazılmış"** olarak işaretlenir. TRIM ile sıfırlanmış dosyalar `_TRIM_Zeroed` altına ayrılır.
 - **Sanal RAID:** bir RAID ya da NAS'ın diskleri veya imajları, oluşturdukları tek birim olarak okunabilir: JBOD, RAID 0, RAID 1 ve RAID 5 (dört eşlik düzeninin hepsi); bir diski eksik RAID 5 diğerlerinden yeniden kurulur. Çoğu NAS'ın kullandığı Linux yazılım RAID'i (md) disklerdeki üst bloklardan tek tıkla kurulur (CLI: `md:disk1,disk2,disk3`); diğer diziler için seviye, parça boyutu ve sıra elle girilir (CLI: `raid5:64k:ls:disk1,disk2,missing`). Storage Spaces henüz desteklenmiyor.
 - **Disk Görüntüleyici:** herhangi bir sürücüyü ya da imajı sektör sektör gösteren salt okunur hex görünümü; sektörde ne olduğunu adlandırır (MBR, GPT, NTFS / FAT32 / exFAT önyükleme sektörleri, NTFS dosya kayıtları, FAT ve exFAT klasör girdileri, ext süper blokları), seçilen baytı sayı olarak gösterir, bayta, sektöre ya da bölüme gider, metin veya hex bayt arar. Önizlemedeki "Diskte göster" bulunan dosyanın başladığı yeri açar.
-- **Bozuk Sektör Desteği:** Okunamayan sektörler atlanıp sıfırla doldurulur; tarama durmaz, etkilenen dosyalar raporda "eksik" olarak görünür.
 - **Kayıp Bölüm Arama:** Bölüm tablosu silinmiş veya bozulmuş disklerde NTFS, FAT32 ve exFAT bölümlerini önyükleme sektörlerinden (NTFS'te bölüm sonundaki yedekten de) bulur.
 - **Kayıp / RAW Bölümdeki Dosyalar:** Bulunan kayıp bölümlerde silinmemiş dosyalar da listelenir. Önyükleme sektörü bozuksa yedeği (NTFS: son sektör, FAT32: 6. sektör, exFAT: 12. sektör), `$MFT` bozuksa `$MFTMirr` kullanılır.
 - **Bölüm Tablosu Yedeği:** Tüm bir fiziksel disk seçiliyken **"Bölüm Tablosunu Kaydet"** (CLI: `backup-table <kaynak> <çıktı.txt> [--search]`) bir `.txt` rapor yazar: tablo türü (MBR/GPT), bölümler, aramayla bulunan kayıp bölümler ve kaydedilen her parçanın diskte nereden alındığı. Yanına diskin ilk ve son 1 MB'ının ve tüm EBR sektörlerinin ham kopyasını içeren bir `.bin` yazar. Diske hiçbir şey yazmaz; rapor bir parçanın elle nasıl geri konabileceğini anlatır. TestDisk'in "yazma" özelliğinin güvenli yarısıdır.
-- **Disk İmajı Alma (arızalı disklere uygun):** Diskin birebir kopyasını (`.img`) alıp kopyayı taramanızı sağlar. Önce sağlam bölümler okunur; okuma hatasında o alan atlanıp sonraki turlarda küçük bloklarla ve sektör sektör yeniden denenir (ddrescue gibi), okunamayanlar imajda sıfır kalır. İlerleme `<imaj>.map` dosyasına düzenli kaydedilir; yarım kalırsa aynı imaj seçilerek kaldığı yerden devam edilir.
 - **Geri Dönüşüm Kutusu:** Boşaltılmış Geri Dönüşüm Kutusundaki `$R…` dosyalarına orijinal adları ve klasörleri geri verilir.
 - **Gölge Kopyalar (Önceki Sürümler):** Windows'un C: için aldığı tarihli anlık görüntüler ana ekranda listelenir. Birini taradığınızda o tarihten sonra silinen ya da değişen dosyalar gösterilir; SSD'de TRIM ile silinmiş dosyalar bile burada sağlam durabilir. (Yönetici yetkisi gerekir.)
 - **BitLocker Kilidini Açma:** BitLocker ile şifrelenmiş bir birimi ya da imajı (BitLocker To Go dahil) Windows olmadan, parolası veya 48 haneli kurtarma anahtarıyla okur: ana ekranda **BitLocker kilidini aç**'a basın ya da taramayı başlatın, program sorar. Askıya alınmış birim kendiliğinden açılır. Anahtar yalnızca bellekte kalır. Yalnızca TPM ya da başlangıç anahtarıyla açılan birimler ve Vista dönemi birimler desteklenmez. CLI: `--bitlocker`.
@@ -186,9 +221,28 @@ Geliştirirken yapay zekâ desteği (Claude) kullandım ve bunu saklamıyorum. K
 - **Taramayı Kaydet / Aç:** Uzun taramalar `.orscan` dosyasına kaydedilip sonra yeniden açılabilir.
 - **Yarım Kalan Taramaya Devam:** Derin / Birleşik tarama ilerlemesi yaklaşık 30 sn'de bir kaydedilir; uygulama kapansa, çökse, tarama durdurulsa ya da bilgisayar yeniden başlasa bile aynı kaynağı aynı ayarlarla tekrar taradığınızda "Kaldığı yerden devam et" seçeneği sunulur (CLI: `--resume`). Kayıt tarama bitince ya da 30 gün sonra silinir; geçici gölge kopya (`--snapshot`) taramaları devam ettirilemez.
 - **Kurtarma Öncesi Canlı Önizleme:** Fotoğraflar (`PNG`, `JPG`, `GIF`, `BMP`, `WEBP`), UTF-8 metin/JSON/kod dosyaları ve Hex dökümü uygulama içinden canlı görüntülenir.
-- **Aynı Disk Koruması:** Taranan diskin (harf atanmamış fiziksel diskler dahil) üzerine kurtarma veya imaj yazmayı engeller.
 - **Modern Turuncu-Beyaz Arayüz & 7 Dil:** Türkçe, İngilizce, Almanca, İspanyolca, Brezilya Portekizcesi, Fransızca ve Rusça arayüz; ilk açılışta sistem dilinden seçilir, uygulama içinden anlık değiştirilir ve seçiminiz hatırlanır.
 - **Otomasyon İçin CLI (`openrecover-cli`):** Tarama, kurtarma, kayıp bölüm arama, bölüm tablosu yedeği ve imaj alma için küçük (~1 MB) komut satırı aracı (`--verify`, `--free-space`, `--types`, `--include-existing`, `--names`, `--snapshot`, `--resume`). CLI'daki `--verify` fotoğrafların yapısını kontrol eder (PNG parça CRC'leri, JPEG/GIF işaretleri, BMP/WebP boyutları); arayüzdeki "Doğrula" fotoğrafları ayrıca tamamen çözerek dener.
+
+### PhotoRec ve TestDisk ile Karşılaştırma
+
+[PhotoRec ve TestDisk](https://www.cgsecurity.org/) bu işin köklü ücretsiz araçlarıdır ve bazı işlerde daha iyi seçimdir. Onlarla ilgili sütunlar CGSecurity'nin 7.2 sürümü belgelerine dayanır.
+
+| | OpenRecover | PhotoRec | TestDisk |
+|---|---|---|---|
+| Özgün ad ve klasörler | Evet, dosya sisteminden; Derin Tarama içeriği adsız bulur | Hayır (içeriğe göre kurtarır) | Evet, FAT, exFAT, NTFS, ext2'de silineni geri alırken |
+| Silinen dosyaları okuduğu sistemler | NTFS, exFAT, FAT32, ext2/3/4 (yeni Linux çekirdeklerinde çoğu kez az), HFS+, APFS, ReFS (deneysel) | fark etmez: dosya sistemine bakmaz | FAT, exFAT, NTFS, ext2 (ext3/ext4 değil) |
+| İçeriğe göre kurtarma | Yaklaşık 60 dosya uzantısı | 480'den fazla uzantı (yaklaşık 300 aile) | Yok |
+| Arayüz | Grafik arayüz (7 dil) ve komut satırı | Metin menüleri; grafik sürümü QPhotoRec | Metin menüleri |
+| Çalıştığı sistemler | Windows; Linux (deneysel) | Windows, macOS, Linux, BSD, DOS | Windows, macOS, Linux, BSD, DOS |
+| Disk imajı alma | Var: bozuk alanı atlar, sonra yeniden dener, kaldığı yerden sürer | Belgelenmiş bir özellik değil | Var: bir bölümün ham imajı |
+| Okuduğu disk imajları | ham, VHD, VHDX, E01 | ham, E01 | ham, E01 |
+| Bölüm tablosu ve önyükleme sektörü onarımı | Yok (kayıp bölümleri bulur, tabloyu yedekler) | Yok | **Var**, asıl gücü bu |
+| RAID | JBOD, RAID 0 / 1 / 5 ve Linux md'yi disklerden kurar | Yok (sistemin kurduğu dizide çalışır) | Dizi kurmaz; Linux RAID üyesi bölümleri bulur |
+| BitLocker | Parola veya kurtarma anahtarıyla açar | Önce açılmalı (ör. Windows'ta) | Önce açılmalı (ör. Windows'ta) |
+| Lisans | MIT | GPL v2+ | GPL v2+ |
+
+**Onların önde olduğu yerler:** PhotoRec çok daha fazla dosya türü tanır ve arkasında uzun yılların gerçek kullanımı var; OpenRecover genç bir program ve birçok özelliği yalnız test disklerinde denendi. TestDisk bozulmuş bölüm tablosunu veya önyükleme sektörünü yerine yazabilir; OpenRecover bunu bilerek yapmaz. İkisi de macOS, BSD ve DOS'ta çalışır. OpenRecover dosyanızı bulamazsa diskin imajında PhotoRec'i deneyin.
 
 ### Kaynaktan Derleme
 

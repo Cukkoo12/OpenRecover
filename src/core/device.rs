@@ -519,6 +519,22 @@ pub fn is_bitlocker_boot(boot: &[u8]) -> bool {
     crate::core::bitlocker::is_bitlocker(boot)
 }
 
+/// Whether a volume Windows refuses to read may be read from its disk instead,
+/// given the first sector found there.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn disk_copy_usable(boot: &[u8], file_system_readable: impl FnOnce() -> bool) -> bool {
+    if boot.len() < 90 {
+        return false;
+    }
+    // Checked first: a BitLocker To Go volume also looks like FAT32.
+    if is_bitlocker_boot(boot) {
+        // Locked: the encrypted sectors are what unlocking needs. Unlocked:
+        // they must not be read in place of the files.
+        return !file_system_readable();
+    }
+    &boot[3..11] == b"NTFS    " || &boot[3..11] == b"EXFAT   " || &boot[82..90] == b"FAT32   "
+}
+
 /// Unlocked BitLocker volumes of this run: the volume as listed, and its keys.
 /// Kept in memory only, so a saved scan never holds a key.
 static UNLOCKED: Mutex<Vec<(DeviceInfo, Arc<crate::core::bitlocker::Keys>)>> =
@@ -579,7 +595,8 @@ pub fn volume_read_blocked(info: &DeviceInfo) -> bool {
     {
         let p = info.raw_device_path.as_str();
         let is_volume = p.len() == 6 && p.starts_with(r"\\.\") && p.ends_with(':');
-        if !is_volume || info.bus_kind == BusKind::ImageFile {
+        // An unlocked BitLocker entry is read decrypted, not from its path.
+        if !is_volume || info.bus_kind == BusKind::ImageFile || info.id.starts_with("bitlocker:") {
             return false;
         }
         match WindowsRawDevice::open(p, info.sector_size) {
@@ -1340,7 +1357,10 @@ mod win {
     /// volume (`\\.\C:` answers "not supported") while the physical disk still
     /// reads fine. Then the volume is read through its disk at the volume's
     /// offset, but only when a real NTFS / FAT32 / exFAT boot sector is there,
-    /// so an encrypted (BitLocker) volume is never read as ciphertext.
+    /// so an unlocked BitLocker volume is never read as ciphertext.
+    ///
+    /// A locked BitLocker volume refuses reads too. Unlocking it needs its
+    /// encrypted sectors, so it is read through the disk as well.
     pub fn through_disk_if_blocked(path: &str, raw: WindowsRawDevice) -> Arc<dyn BlockDevice> {
         let is_volume = path.len() == 6 && path.starts_with(r"\\.\") && path.ends_with(':');
         if !is_volume || raw.read_at(0, 512).is_ok() {
@@ -1353,18 +1373,34 @@ mod win {
             return Arc::new(raw);
         };
         let slice = SliceBlockDevice::new(Arc::new(phys), offset, len);
-        let boot_ok = slice.read_at(0, 512).is_ok_and(|b| {
-            b.len() >= 90
-                && !is_bitlocker_boot(&b)
-                && (&b[3..11] == b"NTFS    "
-                    || &b[3..11] == b"EXFAT   "
-                    || &b[82..90] == b"FAT32   ")
-        });
+        let boot_ok = slice
+            .read_at(0, 512)
+            .is_ok_and(|b| disk_copy_usable(&b, || file_system_readable(path)));
         if boot_ok {
             Arc::new(slice)
         } else {
             Arc::new(raw)
         }
+    }
+
+    /// Whether Windows can read the file system of the volume `\\.\X:`; it
+    /// can't while BitLocker keeps the volume locked.
+    fn file_system_readable(volume_path: &str) -> bool {
+        let root = format!("{}\\", volume_path.trim_start_matches(r"\\.\"));
+        // SAFETY: the path is null-terminated; no output is asked for.
+        let ok = unsafe {
+            GetVolumeInformationW(
+                to_wide(&root).as_ptr(),
+                null_mut(),
+                0,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                0,
+            )
+        };
+        ok != 0
     }
 
     fn query_length(handle: HANDLE) -> Option<u64> {
@@ -1488,9 +1524,14 @@ mod win {
         } else {
             std::env::current_dir().ok()?.join(path)
         };
+        // A drive root that can't be looked into (a locked BitLocker volume)
+        // still names its volume.
         let mut probe = abs.as_path();
         while !probe.exists() {
-            probe = probe.parent()?;
+            match probe.parent() {
+                Some(up) => probe = up,
+                None => break,
+            }
         }
 
         let wide = to_wide(&probe.to_string_lossy());
@@ -1700,6 +1741,13 @@ mod win {
                     }
                     unsafe {
                         CloseHandle(h);
+                    }
+                }
+                // A locked volume has no size to ask for; its place on the
+                // disk still has one.
+                if total == 0 {
+                    if let Some((_, _, len)) = volume_disk_extent(&raw_path) {
+                        total = len;
                     }
                 }
 
@@ -1941,6 +1989,32 @@ pub fn enumerate_devices() -> Vec<DeviceInfo> {
             .map_or(FileSystemKind::Unknown, |d| detect_filesystem(&d))
     };
     linux::list_devices(Path::new("/sys/block"), &mounts, &labels, &probe)
+}
+
+#[cfg(test)]
+mod disk_fallback_tests {
+    use super::*;
+
+    fn boot(oem: &[u8; 8]) -> [u8; 512] {
+        let mut b = [0u8; 512];
+        b[3..11].copy_from_slice(oem);
+        b
+    }
+
+    #[test]
+    fn a_blocked_volume_is_read_from_its_disk() {
+        assert!(disk_copy_usable(&boot(b"NTFS    "), || true));
+        assert!(!disk_copy_usable(&boot(b"????????"), || true));
+    }
+
+    #[test]
+    fn bitlocker_sectors_are_read_from_the_disk_only_while_locked() {
+        // Regression: a locked drive letter could not be unlocked, because
+        // neither the volume nor the disk was read.
+        let locked = boot(b"-FVE-FS-");
+        assert!(disk_copy_usable(&locked, || false));
+        assert!(!disk_copy_usable(&locked, || true));
+    }
 }
 
 #[cfg(all(test, windows))]

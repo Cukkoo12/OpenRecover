@@ -119,8 +119,8 @@ impl Sha256 {
         }
         self.update(&bits.to_be_bytes());
         let mut out = [0u8; 32];
-        for (o, w) in out.chunks_exact_mut(4).zip(self.h) {
-            o.copy_from_slice(&w.to_be_bytes());
+        for (o, w) in out.as_chunks_mut::<4>().0.iter_mut().zip(self.h) {
+            *o = w.to_be_bytes();
         }
         out
     }

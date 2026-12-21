@@ -336,8 +336,10 @@ fn rotl(x: u32, r: u32) -> u32 {
 fn diffuser_decrypt(sector: &mut [u8]) {
     let n = sector.len() / 4;
     let mut v: Vec<u32> = sector
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c))
         .collect();
     const RB: [u32; 4] = [0, 10, 0, 25];
     for _ in 0..3 {
@@ -353,8 +355,8 @@ fn diffuser_decrypt(sector: &mut [u8]) {
             v[i] = v[i].wrapping_add(x);
         }
     }
-    for (c, w) in sector.chunks_exact_mut(4).zip(v) {
-        c.copy_from_slice(&w.to_le_bytes());
+    for (c, w) in sector.as_chunks_mut::<4>().0.iter_mut().zip(v) {
+        *c = w.to_le_bytes();
     }
 }
 

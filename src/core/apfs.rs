@@ -72,8 +72,8 @@ fn bad(msg: &str) -> io::Error {
 fn fletcher64(block: &[u8]) -> u64 {
     const M: u64 = 0xFFFF_FFFF;
     let (mut s1, mut s2) = (0u64, 0u64);
-    for w in block[8..].chunks_exact(4) {
-        s1 = (s1 + u64::from(u32::from_le_bytes(w.try_into().unwrap()))) % M;
+    for w in block[8..].as_chunks::<4>().0 {
+        s1 = (s1 + u64::from(u32::from_le_bytes(*w))) % M;
         s2 = (s2 + s1) % M;
     }
     let c1 = M - ((s1 + s2) % M);

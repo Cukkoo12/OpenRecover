@@ -82,8 +82,8 @@ impl Aes {
         let rounds = nk + 6;
         let words = 4 * (rounds + 1);
         let mut enc = [0u32; 60];
-        for (i, w) in key.chunks_exact(4).enumerate() {
-            enc[i] = u32::from_be_bytes(w.try_into().unwrap());
+        for (i, w) in key.as_chunks::<4>().0.iter().enumerate() {
+            enc[i] = u32::from_be_bytes(*w);
         }
         let sub = |w: u32| {
             let b = w.to_be_bytes();
@@ -188,8 +188,7 @@ impl Aes {
 /// CBC decryption in place (`data` a multiple of 16 bytes).
 pub fn cbc_decrypt(aes: &Aes, iv: &[u8; 16], data: &mut [u8]) {
     let mut prev = *iv;
-    for chunk in data.chunks_exact_mut(16) {
-        let block: &mut [u8; 16] = chunk.try_into().unwrap();
+    for block in data.as_chunks_mut::<16>().0 {
         let ct = *block;
         aes.decrypt(block);
         for (b, p) in block.iter_mut().zip(prev) {
@@ -204,8 +203,7 @@ pub fn xts_decrypt(data_key: &Aes, tweak_key: &Aes, tweak: u64, data: &mut [u8])
     let mut t = [0u8; 16];
     t[..8].copy_from_slice(&tweak.to_le_bytes());
     tweak_key.encrypt(&mut t);
-    for chunk in data.chunks_exact_mut(16) {
-        let block: &mut [u8; 16] = chunk.try_into().unwrap();
+    for block in data.as_chunks_mut::<16>().0 {
         for (b, x) in block.iter_mut().zip(t) {
             *b ^= x;
         }

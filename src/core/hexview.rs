@@ -263,8 +263,8 @@ fn exfat_entries(page: &[u8]) -> Option<Vec<Field>> {
                 continue;
             }
             0x41 => {
-                for pair in e[2..32].chunks_exact(2) {
-                    let u = u16::from_le_bytes([pair[0], pair[1]]);
+                for pair in e[2..32].as_chunks::<2>().0 {
+                    let u = u16::from_le_bytes(*pair);
                     if u != 0 {
                         name.extend(char::decode_utf16([u]).map(|c| c.unwrap_or('?')));
                     }

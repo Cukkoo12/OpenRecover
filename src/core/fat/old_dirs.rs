@@ -133,7 +133,15 @@ impl Collector {
             .filter(|d| old(d.offset))
             .collect();
         let fat_sectors: Vec<u64> = self.fat_sectors.into_iter().filter(|&s| old(s)).collect();
-        let ex_sets: Vec<ExSet> = self.ex_sets.into_iter().filter(|s| old(s.offset)).collect();
+        // An exFAT format leaves the unused part of its FAT as it was, so an old
+        // folder can still sit in front of the new data area, which counts as
+        // in use. Entry sets are checksummed: nothing there passes by chance.
+        let before_data = |off: u64| geometry.is_some_and(|(_, data)| off < data);
+        let ex_sets: Vec<ExSet> = self
+            .ex_sets
+            .into_iter()
+            .filter(|s| old(s.offset) || before_data(s.offset))
+            .collect();
 
         let mut out = Out {
             dev: dev.as_ref(),
@@ -1192,6 +1200,20 @@ mod tests {
             find(&entries, "_OldRecords/Folder_20/Inner/b.txt").health,
             FileHealth::Overwritten
         );
+    }
+
+    #[test]
+    fn exfat_sets_left_in_the_new_fat_area_come_back() {
+        // A reformat with smaller clusters grows the FAT over old folders. An
+        // exFAT format leaves the unused part of its FAT as it was, so their
+        // entry sets are still there, in front of the new data area.
+        let mut img = formatted_exfat();
+        let at = 6 * 512;
+        let old = set("c.jpg", 0x20, 30, 100, true);
+        img[at..at + old.len()].copy_from_slice(&old);
+        let (_, entries) = run(img, FileSystemKind::ExFat);
+        assert_eq!(entries.len(), 3);
+        assert!(entries.iter().any(|e| e.rel_path.ends_with("/c.jpg")));
     }
 
     #[test]

@@ -191,13 +191,19 @@ fn scan_volume(
         let note = format!("{} scan note: {}", kind.as_str(), e);
         (Vec::new(), vec![note])
     });
-    match ntfs::old_records::scan(dev, kind, cancel, progress_cb) {
+    // FAT and exFAT folders are looked for in the same read of the volume.
+    let mut folders = fat::old_dirs::Collector::new(dev, kind);
+    let mut hook = |off: u64, buf: &[u8], len: usize| folders.feed(off, buf, len);
+    match ntfs::old_records::scan_with(dev, kind, &mut hook, cancel, progress_cb) {
         Ok((mut old, mut notes)) => {
             entries.append(&mut old);
             warnings.append(&mut notes);
         }
         Err(e) => warnings.push(format!("Old file records scan note: {e}")),
     }
+    let (mut old, mut notes) = folders.finish(dev, kind, cancel);
+    entries.append(&mut old);
+    warnings.append(&mut notes);
     Some(Ok((entries, warnings)))
 }
 

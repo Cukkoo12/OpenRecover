@@ -329,13 +329,13 @@ plain_strings! {
     }
 
     opt_old_records_hint {
-        en: "NTFS: reads the whole drive for old file records, which keep names and folders.",
-        tr: "NTFS: eski dosya kayıtları için tüm sürücüyü okur; bu kayıtlarda adlar ve klasörler durur.",
-        de: "NTFS: liest das ganze Laufwerk nach alten Dateieinträgen, die Namen und Ordner behalten.",
-        es: "NTFS: lee toda la unidad en busca de registros antiguos, que conservan nombres y carpetas.",
-        pt: "NTFS: lê a unidade inteira em busca de registros antigos, que guardam nomes e pastas.",
-        fr: "NTFS\u{a0}: lit tout le lecteur à la recherche d’anciens enregistrements, qui gardent noms et dossiers.",
-        ru: "NTFS: читает весь диск в поисках старых записей о файлах; в них остаются имена и папки.",
+        en: "NTFS, FAT32 and exFAT: reads the whole drive for old file records and folders, which keep names.",
+        tr: "NTFS, FAT32 ve exFAT: eski dosya kayıtları ve klasörler için tüm sürücüyü okur; bunlarda adlar durur.",
+        de: "NTFS, FAT32 und exFAT: liest das ganze Laufwerk nach alten Dateieinträgen und Ordnern, die Namen behalten.",
+        es: "NTFS, FAT32 y exFAT: lee toda la unidad en busca de registros y carpetas antiguos, que conservan los nombres.",
+        pt: "NTFS, FAT32 e exFAT: lê a unidade inteira em busca de registros e pastas antigos, que guardam os nomes.",
+        fr: "NTFS, FAT32 et exFAT\u{a0}: lit tout le lecteur à la recherche d’anciens enregistrements et dossiers, qui gardent les noms.",
+        ru: "NTFS, FAT32 и exFAT: читает весь диск в поисках старых записей о файлах и папок; в них остаются имена.",
     }
 
     empty_next_old_records {

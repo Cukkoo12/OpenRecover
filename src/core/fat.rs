@@ -151,6 +151,21 @@ fn dos_time_to_unix(dos_date: u16, dos_time: u16) -> i64 {
     days * 86400 + hour * 3600 + min * 60 + sec
 }
 
+pub mod old_dirs;
+
+/// Byte ranges of every folder cluster the normal scan of this FAT32 / exFAT
+/// volume reads, deleted folders included. Empty for other kinds.
+pub(crate) fn tree_dir_ranges(dev: &Arc<dyn BlockDevice>, kind: FileSystemKind) -> Vec<(u64, u64)> {
+    let never = AtomicBool::new(false);
+    let mut dirs = Vec::new();
+    let _ = match kind {
+        FileSystemKind::ExFat => scan_exfat_dirs(dev, false, &never, &mut |_| {}, &mut dirs),
+        FileSystemKind::Fat32 => scan_fat32_dirs(dev, false, &never, &mut |_| {}, &mut dirs),
+        _ => return dirs,
+    };
+    dirs
+}
+
 // ==================================== exFAT ====================================
 
 /// Reads the exFAT allocation bitmap (root directory entry 0x81): bit `n` is set
@@ -304,6 +319,18 @@ pub fn scan_exfat_ex(
     cancel: &AtomicBool,
     progress_cb: &mut dyn FnMut(ScanEvent),
 ) -> io::Result<(Vec<RecoveredEntry>, Vec<String>)> {
+    scan_exfat_dirs(dev, include_existing, cancel, progress_cb, &mut Vec::new())
+}
+
+/// [`scan_exfat_ex`] that also notes the byte range of every folder cluster
+/// it read in `dirs`.
+fn scan_exfat_dirs(
+    dev: &Arc<dyn BlockDevice>,
+    include_existing: bool,
+    cancel: &AtomicBool,
+    progress_cb: &mut dyn FnMut(ScanEvent),
+    dirs: &mut Vec<(u64, u64)>,
+) -> io::Result<(Vec<RecoveredEntry>, Vec<String>)> {
     let (boot, boot_from_backup) =
         crate::core::device::read_boot_sector(dev.as_ref(), FileSystemKind::ExFat, &|b| {
             b.len() >= 512 && &b[3..11] == b"EXFAT   "
@@ -397,6 +424,7 @@ pub fn scan_exfat_ex(
         let mut dir_bytes = Vec::new();
         for c in dir_clusters {
             let off = cluster_heap_off + ((c - 2) as u64) * cluster_size;
+            dirs.push((off, off + cluster_size));
             if let Ok(mut b) = dev.read_at(off, cluster_size as usize) {
                 dir_bytes.append(&mut b);
             }
@@ -630,6 +658,64 @@ fn lfn_chunk_chars(entry: &[u8]) -> Vec<u16> {
     chars
 }
 
+/// The 8.3 entries of a FAT folder up to its end marker, each with its name:
+/// the long name written for it when there is one, else the 8.3 name. Long-name
+/// pieces, volume labels and the `.` / `..` entries are left out.
+pub(crate) fn fat_dir_entries(dir_bytes: &[u8]) -> Vec<(&[u8; 32], String)> {
+    let mut out = Vec::new();
+    // LFN pieces seen so far and the 8.3-name checksum they all carry.
+    let mut lfn_parts: Vec<Vec<u16>> = Vec::new();
+    let mut lfn_chk: Option<u8> = None;
+    for e in dir_bytes.as_chunks::<32>().0 {
+        if e[0] == 0x00 {
+            break;
+        }
+        let attr = e[11];
+        // LFN entry (either active 0x01..0x54 or deleted 0xE5 with attr 0x0F)
+        if attr == 0x0F && e[12] == 0x00 && e[26] == 0x00 && e[27] == 0x00 {
+            // A new sequence (or a checksum change) drops leftovers of another file.
+            if lfn_chk != Some(e[13]) {
+                lfn_parts.clear();
+                lfn_chk = Some(e[13]);
+            }
+            lfn_parts.push(lfn_chunk_chars(e));
+            continue;
+        }
+        // Skip volume labels
+        if (attr & 0x08) != 0 {
+            lfn_parts.clear();
+            lfn_chk = None;
+            continue;
+        }
+        // Only use the long name if it was written for this 8.3 entry; otherwise
+        // it is a leftover of an older file whose slot was reused.
+        if lfn_chk.is_some_and(|chk| !lfn_belongs_to(e, chk)) {
+            lfn_parts.clear();
+        }
+        lfn_chk = None;
+        let name = if !lfn_parts.is_empty() {
+            let mut all_u16 = Vec::new();
+            for part in lfn_parts.iter().rev() {
+                all_u16.extend_from_slice(part);
+            }
+            lfn_parts.clear();
+            let s = String::from_utf16_lossy(&all_u16);
+            if s.is_empty() {
+                decode_sfn(e)
+            } else {
+                s
+            }
+        } else {
+            decode_sfn(e)
+        };
+        if name == "." || name == ".." || name.is_empty() {
+            continue;
+        }
+        out.push((e, name));
+    }
+    out
+}
+
 /// Scan a FAT32 volume for deleted files.
 pub fn scan_fat32(
     dev: &Arc<dyn BlockDevice>,
@@ -661,6 +747,18 @@ pub fn scan_fat32_ex(
     include_existing: bool,
     cancel: &AtomicBool,
     progress_cb: &mut dyn FnMut(ScanEvent),
+) -> io::Result<(Vec<RecoveredEntry>, Vec<String>)> {
+    scan_fat32_dirs(dev, include_existing, cancel, progress_cb, &mut Vec::new())
+}
+
+/// [`scan_fat32_ex`] that also notes the byte range of every folder cluster
+/// it read in `dirs`.
+fn scan_fat32_dirs(
+    dev: &Arc<dyn BlockDevice>,
+    include_existing: bool,
+    cancel: &AtomicBool,
+    progress_cb: &mut dyn FnMut(ScanEvent),
+    dirs: &mut Vec<(u64, u64)>,
 ) -> io::Result<(Vec<RecoveredEntry>, Vec<String>)> {
     let (boot, boot_from_backup) =
         crate::core::device::read_boot_sector(dev.as_ref(), FileSystemKind::Fat32, &fat32_boot_ok)?;
@@ -726,64 +824,15 @@ pub fn scan_fat32_ex(
         let mut dir_bytes = Vec::new();
         for c in dir_clusters {
             let off = data_offset + ((c - 2) as u64) * cluster_size;
+            dirs.push((off, off + cluster_size));
             if let Ok(mut b) = dev.read_at(off, cluster_size as usize) {
                 dir_bytes.append(&mut b);
             }
         }
 
-        // LFN pieces seen so far and the 8.3-name checksum they all carry.
-        let mut lfn_parts: Vec<Vec<u16>> = Vec::new();
-        let mut lfn_chk: Option<u8> = None;
-        for e in dir_bytes.as_chunks::<32>().0 {
-            let first = e[0];
-            if first == 0x00 {
-                break;
-            }
+        for (e, name) in fat_dir_entries(&dir_bytes) {
             let attr = e[11];
-            // LFN entry (either active 0x01..0x54 or deleted 0xE5 with attr 0x0F)
-            if attr == 0x0F && e[12] == 0x00 && e[26] == 0x00 && e[27] == 0x00 {
-                // A new sequence (or a checksum change) drops leftovers of another file.
-                if lfn_chk != Some(e[13]) {
-                    lfn_parts.clear();
-                    lfn_chk = Some(e[13]);
-                }
-                lfn_parts.push(lfn_chunk_chars(e));
-                continue;
-            }
-            // Skip volume labels
-            if (attr & 0x08) != 0 {
-                lfn_parts.clear();
-                lfn_chk = None;
-                continue;
-            }
-
-            let is_deleted = first == 0xE5 || parent_deleted;
-            // Only use the long name if it was written for this 8.3 entry; otherwise
-            // it is a leftover of an older file whose slot was reused.
-            if lfn_chk.is_some_and(|chk| !lfn_belongs_to(e, chk)) {
-                lfn_parts.clear();
-            }
-            lfn_chk = None;
-            let name = if !lfn_parts.is_empty() {
-                let mut all_u16 = Vec::new();
-                for part in lfn_parts.iter().rev() {
-                    all_u16.extend_from_slice(part);
-                }
-                lfn_parts.clear();
-                let s = String::from_utf16_lossy(&all_u16);
-                if s.is_empty() {
-                    decode_sfn(e)
-                } else {
-                    s
-                }
-            } else {
-                decode_sfn(e)
-            };
-
-            if name == "." || name == ".." || name.is_empty() {
-                continue;
-            }
-
+            let is_deleted = e[0] == 0xE5 || parent_deleted;
             let clus_hi = u16::from_le_bytes([e[20], e[21]]) as u32;
             let clus_lo = u16::from_le_bytes([e[26], e[27]]) as u32;
             let first_cluster = (clus_hi << 16) | clus_lo;

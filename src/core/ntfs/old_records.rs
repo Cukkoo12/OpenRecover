@@ -57,7 +57,7 @@ fn current_mft(dev: &dyn BlockDevice) -> Vec<(u64, u64)> {
 
 /// Whether `head` starts the way a file of this kind must; `None` for kinds
 /// without a fixed start.
-fn starts_like(ext: &str, head: &[u8]) -> Option<bool> {
+pub(crate) fn starts_like(ext: &str, head: &[u8]) -> Option<bool> {
     let magic: &[u8] = match ext {
         "jpg" | "jpeg" => b"\xFF\xD8\xFF",
         "png" => b"\x89PNG",
@@ -106,11 +106,17 @@ fn old_cluster_size(dev: &dyn BlockDevice, found: &[Old], current: u64) -> (u64,
     (best.0, best.1, samples.len())
 }
 
+/// What else looks at every part of the volume as this pass reads it: the
+/// byte offset of a chunk, the bytes read there and how many of them are the
+/// chunk itself (the rest is the start of the next one).
+pub type ChunkHook<'a> = &'a mut dyn FnMut(u64, &[u8], usize);
+
 /// Collects the records of the whole device that are not part of its current
 /// `$MFT`.
 fn collect(
     dev: &dyn BlockDevice,
     skip: &[(u64, u64)],
+    hook: ChunkHook,
     cancel: &AtomicBool,
     progress_cb: &mut dyn FnMut(ScanEvent),
 ) -> Vec<Old> {
@@ -130,6 +136,7 @@ fn collect(
         // A record may run past the chunk: read its longest possible tail too.
         let want = (len + 4096).min((total - off) as usize);
         let buf = dev.read_at(off, want).unwrap_or_default();
+        hook(off, &buf, len.min(buf.len()));
         let mut at = 0;
         while at + 48 <= len.min(buf.len()) {
             let pos = off + at as u64;
@@ -210,8 +217,20 @@ pub fn scan(
     cancel: &AtomicBool,
     progress_cb: &mut dyn FnMut(ScanEvent),
 ) -> io::Result<(Vec<RecoveredEntry>, Vec<String>)> {
+    scan_with(dev, fs_kind, &mut |_, _, _| {}, cancel, progress_cb)
+}
+
+/// [`scan`] that also hands every chunk it reads to `hook`, so other searches
+/// of the whole volume need no read of their own.
+pub fn scan_with(
+    dev: &Arc<dyn BlockDevice>,
+    fs_kind: FileSystemKind,
+    hook: ChunkHook,
+    cancel: &AtomicBool,
+    progress_cb: &mut dyn FnMut(ScanEvent),
+) -> io::Result<(Vec<RecoveredEntry>, Vec<String>)> {
     let skip = current_mft(dev.as_ref());
-    let found = collect(dev.as_ref(), &skip, cancel, progress_cb);
+    let found = collect(dev.as_ref(), &skip, hook, cancel, progress_cb);
     if found.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }

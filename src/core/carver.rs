@@ -254,6 +254,8 @@ fn carve_marker_end(
     let mut pos = 0u64;
     let chunk_sz = 256 * 1024usize;
     let overlap = end_marker.len() + 16;
+    // Never past the end of the device: a read there may come back padded.
+    let max_sz = max_sz.min(dev.total_size().saturating_sub(start));
     while pos < max_sz {
         let read_len = chunk_sz.min((max_sz - pos) as usize);
         let buf = dev.read_at(start + pos, read_len).ok()?;
@@ -263,10 +265,12 @@ fn carve_marker_end(
         if let Some(hit) = find_bytes(&buf, end_marker) {
             return Some(pos + hit as u64 + end_marker.len() as u64 + extra_after as u64);
         }
-        if buf.len() < read_len {
+        // The last read, or one too short to move on from: a step of
+        // `len - overlap` would stay put and search the same bytes forever.
+        if buf.len() < read_len || buf.len() <= overlap {
             break;
         }
-        pos += (buf.len().saturating_sub(overlap)) as u64;
+        pos += (buf.len() - overlap) as u64;
     }
     None
 }
@@ -2932,6 +2936,30 @@ mod tests {
         f.extend_from_slice(&main);
         f.extend_from_slice(&[0, 0, 0, 0, 3, 5, 0, 1]);
         f
+    }
+
+    #[test]
+    fn end_marker_search_stops_at_its_limit() {
+        // A limit that leaves fewer bytes than the read overlap after the
+        // first read used to loop forever on those last bytes (a GIF with no
+        // trailer within 50 MB did this in a real scan).
+        let dev = MemDev(vec![0x11; 300 * 1024]);
+        let overlap = 2 + 16;
+        for limit in [
+            256 * 1024 - overlap as u64 + 5,
+            256 * 1024 + 3,
+            300 * 1024,
+            1 << 30,
+        ] {
+            assert_eq!(carve_marker_end(&dev, 0, b"\x00;", 0, limit), None);
+        }
+        let mut data = vec![0x11; 300 * 1024];
+        data[280_000..280_002].copy_from_slice(b"\x00;");
+        let dev = MemDev(data);
+        assert_eq!(
+            carve_marker_end(&dev, 0, b"\x00;", 0, 1 << 30),
+            Some(280_002)
+        );
     }
 
     #[test]

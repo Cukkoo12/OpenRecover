@@ -1,3 +1,4 @@
+pub mod apfs;
 pub mod carver;
 pub mod containers;
 pub mod device;
@@ -165,6 +166,7 @@ fn scan_filesystem(
             ext4::scan_ext4(dev, include_existing, index_names, cancel, progress_cb)
         }
         FileSystemKind::HfsPlus => hfs::scan_hfs(dev, include_existing, cancel, progress_cb),
+        FileSystemKind::Apfs => apfs::scan_apfs(dev, include_existing, None, cancel, progress_cb),
         _ => return None,
     })
 }
@@ -179,6 +181,14 @@ fn scan_volume(
     cancel: &AtomicBool,
     progress_cb: &mut dyn FnMut(ScanEvent),
 ) -> Option<FsScanResult> {
+    if kind == FileSystemKind::Apfs && opts.old_records {
+        return Some(Ok(scan_apfs_whole(
+            dev,
+            include_existing,
+            cancel,
+            progress_cb,
+        )));
+    }
     let result = scan_filesystem(
         dev,
         kind,
@@ -209,6 +219,36 @@ fn scan_volume(
     entries.append(&mut old);
     warnings.append(&mut notes);
     Some(Ok((entries, warnings)))
+}
+
+/// APFS with "before a format": one read of the whole container finds the
+/// old tree nodes (and NTFS records left from before), then the container is
+/// listed with them.
+fn scan_apfs_whole(
+    dev: &Arc<dyn device::BlockDevice>,
+    include_existing: bool,
+    cancel: &AtomicBool,
+    progress_cb: &mut dyn FnMut(ScanEvent),
+) -> (Vec<RecoveredEntry>, Vec<String>) {
+    let mut nodes = apfs::OldNodes::new(dev.as_ref());
+    let pass = {
+        let mut hook = |off: u64, buf: &[u8], len: usize| {
+            if let Some(n) = nodes.as_mut() {
+                n.feed(off, buf, len);
+            }
+        };
+        ntfs::old_records::scan_with(dev, FileSystemKind::Apfs, &mut hook, cancel, progress_cb)
+    };
+    let (mut entries, mut warnings) =
+        pass.unwrap_or_else(|e| (Vec::new(), vec![format!("Old file records scan note: {e}")]));
+    match apfs::scan_apfs(dev, include_existing, nodes, cancel, progress_cb) {
+        Ok((mut e, mut w)) => {
+            entries.append(&mut e);
+            warnings.append(&mut w);
+        }
+        Err(e) => warnings.push(format!("APFS scan note: {e}")),
+    }
+    (entries, warnings)
 }
 
 /// Adds a file-system scan's entries and warnings, or its error as a warning.

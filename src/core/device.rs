@@ -422,6 +422,9 @@ pub fn detect_filesystem(dev: &dyn BlockDevice) -> FileSystemKind {
     if crate::core::hfs::looks_like_hfs_plus(&boot) {
         return FileSystemKind::HfsPlus;
     }
+    if crate::core::apfs::is_apfs_container(&boot) {
+        return FileSystemKind::Apfs;
+    }
     // A wiped or damaged primary superblock: ext keeps backups in later groups.
     // Only for a volume with no partition table / boot signature of its own
     // (a disk's table must not be taken for a file system), and only after

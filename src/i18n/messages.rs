@@ -318,6 +318,156 @@ plain_strings! {
         ru: "Если диск неисправен, сначала сделайте образ и сканируйте его.",
     }
 
+    btn_virtual_raid {
+        en: "Virtual RAID",
+        tr: "Sanal RAID",
+        de: "Virtuelles RAID",
+        es: "RAID virtual",
+        pt: "RAID virtual",
+        fr: "RAID virtuel",
+        ru: "Виртуальный RAID",
+    }
+
+    raid_hint {
+        en: "Read the disks or images of a RAID or NAS as the one volume they make up. Read only.",
+        tr: "Bir RAID'in ya da NAS'ın disklerini veya imajlarını oluşturdukları tek birim olarak okur. Salt okunur.",
+        de: "Liest die Laufwerke oder Abbilder eines RAID oder NAS als das eine Volume, das sie bilden. Nur lesend.",
+        es: "Lee los discos o imágenes de un RAID o NAS como el volumen único que forman. Solo lectura.",
+        pt: "Lê os discos ou imagens de um RAID ou NAS como o volume único que formam. Somente leitura.",
+        fr: "Lit les disques ou images d’un RAID ou NAS comme le volume unique qu’ils forment. Lecture seule.",
+        ru: "Читает диски или образы RAID или NAS как один том, который они образуют. Только чтение.",
+    }
+
+    raid_members {
+        en: "Disks, in order",
+        tr: "Diskler, sırasıyla",
+        de: "Laufwerke, in Reihenfolge",
+        es: "Discos, en orden",
+        pt: "Discos, em ordem",
+        fr: "Disques, dans l’ordre",
+        ru: "Диски по порядку",
+    }
+
+    raid_add_image {
+        en: "Add image…",
+        tr: "İmaj ekle…",
+        de: "Abbild hinzufügen…",
+        es: "Añadir imagen…",
+        pt: "Adicionar imagem…",
+        fr: "Ajouter une image…",
+        ru: "Добавить образ…",
+    }
+
+    raid_add_drive {
+        en: "Add drive",
+        tr: "Sürücü ekle",
+        de: "Laufwerk hinzufügen",
+        es: "Añadir unidad",
+        pt: "Adicionar unidade",
+        fr: "Ajouter un lecteur",
+        ru: "Добавить диск",
+    }
+
+    raid_add_missing {
+        en: "Add missing disk",
+        tr: "Eksik disk ekle",
+        de: "Fehlendes Laufwerk hinzufügen",
+        es: "Añadir disco que falta",
+        pt: "Adicionar disco ausente",
+        fr: "Ajouter un disque manquant",
+        ru: "Добавить отсутствующий диск",
+    }
+
+    raid_missing {
+        en: "missing",
+        tr: "eksik",
+        de: "fehlt",
+        es: "falta",
+        pt: "ausente",
+        fr: "manquant",
+        ru: "отсутствует",
+    }
+
+    raid_detect {
+        en: "Read settings from the disks",
+        tr: "Ayarları disklerden oku",
+        de: "Einstellungen von den Laufwerken lesen",
+        es: "Leer la configuración de los discos",
+        pt: "Ler as configurações dos discos",
+        fr: "Lire les réglages sur les disques",
+        ru: "Прочитать настройки с дисков",
+    }
+
+    raid_detect_hint {
+        en: "Linux software RAID (md), used by most NAS boxes, keeps the level, chunk size and disk order on every disk.",
+        tr: "Çoğu NAS'ın kullandığı Linux yazılım RAID'i (md) seviyeyi, parça boyutunu ve disk sırasını her diskte saklar.",
+        de: "Linux-Software-RAID (md), das die meisten NAS nutzen, speichert Level, Chunk-Größe und Reihenfolge auf jedem Laufwerk.",
+        es: "El RAID por software de Linux (md), que usan la mayoría de los NAS, guarda el nivel, el tamaño de bloque y el orden en cada disco.",
+        pt: "O RAID por software do Linux (md), usado pela maioria dos NAS, guarda o nível, o tamanho do bloco e a ordem em cada disco.",
+        fr: "Le RAID logiciel Linux (md), utilisé par la plupart des NAS, garde le niveau, la taille de bloc et l’ordre sur chaque disque.",
+        ru: "Программный RAID Linux (md), который используют большинство NAS, хранит уровень, размер блока и порядок на каждом диске.",
+    }
+
+    raid_level {
+        en: "Level",
+        tr: "Seviye",
+        de: "Level",
+        es: "Nivel",
+        pt: "Nível",
+        fr: "Niveau",
+        ru: "Уровень",
+    }
+
+    raid_chunk {
+        en: "Chunk size",
+        tr: "Parça boyutu",
+        de: "Chunk-Größe",
+        es: "Tamaño de bloque",
+        pt: "Tamanho do bloco",
+        fr: "Taille de bloc",
+        ru: "Размер блока",
+    }
+
+    raid_layout {
+        en: "Parity layout",
+        tr: "Eşlik düzeni",
+        de: "Paritätslayout",
+        es: "Disposición de paridad",
+        pt: "Layout de paridade",
+        fr: "Disposition de parité",
+        ru: "Схема чётности",
+    }
+
+    raid_offset {
+        en: "Data starts at",
+        tr: "Veri başlangıcı",
+        de: "Daten beginnen bei",
+        es: "Los datos empiezan en",
+        pt: "Os dados começam em",
+        fr: "Les données commencent à",
+        ru: "Данные начинаются с",
+    }
+
+    raid_create {
+        en: "Add as source",
+        tr: "Kaynak olarak ekle",
+        de: "Als Quelle hinzufügen",
+        es: "Añadir como origen",
+        pt: "Adicionar como origem",
+        fr: "Ajouter comme source",
+        ru: "Добавить как источник",
+    }
+
+    raid_cancel {
+        en: "Cancel",
+        tr: "Vazgeç",
+        de: "Abbrechen",
+        es: "Cancelar",
+        pt: "Cancelar",
+        fr: "Annuler",
+        ru: "Отмена",
+    }
+
     btn_hex_viewer {
         en: "Disk viewer",
         tr: "Disk görüntüleyici",

@@ -1,5 +1,6 @@
 mod hexview;
 mod home;
+mod raid;
 mod recover;
 mod results;
 mod scan;
@@ -259,6 +260,8 @@ pub struct OpenRecoverApp {
     active_reader: Option<Arc<dyn BlockDevice>>,
     /// The read-only disk viewer, while it is open.
     hex: Option<hexview::HexViewer>,
+    /// The "Virtual RAID" window, while it is open.
+    raid_dialog: Option<raid::RaidDialog>,
     entries: Vec<RecoveredEntry>,
     selected: Vec<bool>,
     folder_tree: FolderNode,
@@ -445,6 +448,7 @@ impl OpenRecoverApp {
 
             active_reader: None,
             hex: None,
+            raid_dialog: None,
             entries: Vec::new(),
             selected: Vec::new(),
             folder_tree: FolderNode::new("Root".to_string(), String::new()),
@@ -563,6 +567,7 @@ impl eframe::App for OpenRecoverApp {
         self.render_snapshot_offer(ctx);
         self.render_resume_offer(ctx);
         self.render_resume_dir_offer(ctx);
+        self.render_raid_dialog(ctx);
         if self.scanning || self.recovering {
             // Single, capped heartbeat that drives progress polling and all busy animations.
             ctx.request_repaint_after(BUSY_FRAME);

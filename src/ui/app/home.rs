@@ -526,6 +526,12 @@ impl OpenRecoverApp {
                                         {
                                             self.start_imaging(ctx);
                                         }
+                                        if subtle_button(ui, self.lang.btn_virtual_raid())
+                                            .on_hover_text(self.lang.raid_hint())
+                                            .clicked()
+                                        {
+                                            self.raid_dialog = Some(Default::default());
+                                        }
                                         let viewer = ui.add_enabled_ui(can_start, |ui| {
                                             subtle_button(ui, self.lang.btn_hex_viewer())
                                         });

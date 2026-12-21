@@ -4,11 +4,13 @@ use std::sync::Arc;
 
 use openrecover::core::device::{
     enumerate_devices, inspect_image_file, locate_folder, open_device_for_imaging,
-    open_device_reader, trims_deleted_data, volume_read_blocked, write_risk, WriteRisk,
+    open_device_reader, open_path, raid_device, trims_deleted_data, volume_read_blocked,
+    write_risk, WriteRisk,
 };
 use openrecover::core::imaging::{create_image, ImageOptions};
 use openrecover::core::lost_partitions::{as_devices, find_lost_partitions, probe_at};
 use openrecover::core::ptbackup::backup_partition_table;
+use openrecover::core::raid;
 use openrecover::core::recover::{recover_entries_with, RecoverOptions};
 use openrecover::core::resume;
 use openrecover::core::run_scan_resumable;
@@ -45,6 +47,11 @@ fn print_usage() {
     println!(
         r"  (shadow copies are listed by their device path, e.g. \\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy3)"
     );
+    println!("  (<source> can be a virtual RAID of disks or images: raid0:<chunk>:<a>,<b>  raid1:<a>,<b>");
+    println!(
+        "   raid5:<chunk>:<ls|la|rs|ra>:<a>,<b>,<c>  span:<a>,<b>  with 'missing' for a lost disk,"
+    );
+    println!("   e.g. raid5:64k:ls:d1.img,d2.img,missing; or md:<a>,<b>,<c> reads Linux / NAS md superblocks)");
     println!("  openrecover-cli find-partitions <source>");
     println!("  openrecover-cli backup-table <source> <out.txt> [--search]");
     println!(
@@ -99,6 +106,16 @@ fn whole_image(path: &Path) -> DeviceInfo {
 /// from `list`. With `whole`, an image file is opened as one raw device instead
 /// of its first partition.
 fn resolve_source(src: &str, whole: bool) -> DeviceInfo {
+    if let Some(members) = src.strip_prefix("md:") {
+        let paths: Vec<String> = members.split(',').map(str::to_string).collect();
+        let spec = raid::detect_md(&paths, &open_path).unwrap_or_else(|e| fail(&e, 1));
+        println!("Linux md array: {}", spec.to_spec());
+        return raid_device(&spec).unwrap_or_else(|e| fail(&e.to_string(), 2));
+    }
+    if raid::is_raid_id(src) {
+        let spec = raid::RaidSpec::parse(src).unwrap_or_else(|e| fail(&e, 1));
+        return raid_device(&spec).unwrap_or_else(|e| fail(&e.to_string(), 2));
+    }
     let p = PathBuf::from(src);
     if p.is_file() {
         if whole {

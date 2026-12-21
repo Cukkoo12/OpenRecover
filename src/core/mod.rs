@@ -10,6 +10,7 @@ pub mod linux;
 pub mod lost_partitions;
 pub mod ntfs;
 pub mod ptbackup;
+pub mod raid;
 pub mod recover;
 pub mod recycle;
 pub mod resume;

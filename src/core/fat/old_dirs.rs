@@ -541,7 +541,8 @@ fn fat_files(
         .map(|(e, name)| (name, first_cluster(e)))
         .collect();
     let samples = samples(named.iter().map(|(n, c)| (n.as_str(), *c)));
-    let Some((cluster, base)) = choose_layout(out.dev, votes, current, &samples) else {
+    // With no old folder to go by, loose entries are read in the current layout.
+    let Some((cluster, base)) = choose_layout(out.dev, votes, current, &samples).or(current) else {
         return;
     };
     let dev = out.dev;

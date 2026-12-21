@@ -725,8 +725,36 @@ impl<'a> BlockDevice for SliceDeviceProbe<'a> {
     }
 }
 
+/// Opens a disk or image by its path: a file as an image (VHD, VHDX, E01 or
+/// raw), anything else as a raw device. Used for the members of a virtual RAID.
+pub fn open_path(path: &str) -> io::Result<Arc<dyn BlockDevice>> {
+    if Path::new(path).is_file() {
+        return crate::core::containers::open_image(Path::new(path));
+    }
+    #[cfg(windows)]
+    {
+        Ok(Arc::new(WindowsRawDevice::open(path, 512)?))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(Arc::new(ImageFileDevice::open(Path::new(path))?))
+    }
+}
+
+/// The entry for the virtual RAID `spec` (see [`crate::core::raid`]), opened
+/// once to learn its size.
+pub fn raid_device(spec: &crate::core::raid::RaidSpec) -> io::Result<DeviceInfo> {
+    let dev = crate::core::raid::open(&spec.to_spec(), &open_path)?;
+    let mut info = crate::core::raid::device_info(spec, dev.total_size());
+    info.fs_kind = detect_filesystem(dev.as_ref());
+    Ok(info)
+}
+
 /// Opens the raw device behind `info` with no bad-sector handling and no cache.
 fn open_raw_device(info: &DeviceInfo) -> io::Result<Arc<dyn BlockDevice>> {
+    if crate::core::raid::is_raid_id(&info.id) {
+        return crate::core::raid::open(&info.raw_device_path, &open_path);
+    }
     if info.bus_kind == BusKind::ImageFile {
         crate::core::containers::open_image(Path::new(&info.raw_device_path))
     } else {

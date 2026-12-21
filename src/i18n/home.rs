@@ -261,13 +261,13 @@ plain_strings! {
     }
 
     mode_quick_hint {
-        en: "Finds deleted files & folder trees from NTFS, exFAT, FAT32 & ext4 metadata in seconds.",
-        tr: "Silinmiş dosya ve klasörleri dosya sisteminden (NTFS / exFAT / FAT32 / ext4) saniyeler içinde bulur.",
-        de: "Findet gelöschte Dateien und Ordnerstrukturen anhand der Metadaten von NTFS, exFAT, FAT32 und ext4 in Sekunden.",
-        es: "Encuentra en segundos archivos eliminados y árboles de carpetas a partir de los metadatos de NTFS, exFAT, FAT32 y ext4.",
-        pt: "Encontra em segundos arquivos excluídos e estruturas de pastas pelos metadados de NTFS, exFAT, FAT32 e ext4.",
-        fr: "Retrouve en quelques secondes les fichiers supprimés et l'arborescence à partir des métadonnées NTFS, exFAT, FAT32 et ext4.",
-        ru: "За считанные секунды находит удалённые файлы и структуру папок по метаданным NTFS, exFAT, FAT32 и ext4.",
+        en: "Finds deleted files & folder trees in seconds from the file system (NTFS / exFAT / FAT32 / ext4 / HFS+).",
+        tr: "Silinmiş dosya ve klasörleri dosya sisteminden (NTFS / exFAT / FAT32 / ext4 / HFS+) saniyeler içinde bulur.",
+        de: "Findet gelöschte Dateien und Ordnerstrukturen anhand der Metadaten von NTFS, exFAT, FAT32, ext4 und HFS+ in Sekunden.",
+        es: "Encuentra en segundos archivos eliminados y árboles de carpetas a partir de los metadatos de NTFS, exFAT, FAT32, ext4 y HFS+.",
+        pt: "Encontra em segundos arquivos excluídos e estruturas de pastas pelos metadados de NTFS, exFAT, FAT32, ext4 e HFS+.",
+        fr: "Retrouve en quelques secondes les fichiers supprimés et l'arborescence à partir des métadonnées NTFS, exFAT, FAT32, ext4 et HFS+.",
+        ru: "За считанные секунды находит удалённые файлы и структуру папок по метаданным NTFS, exFAT, FAT32, ext4 и HFS+.",
     }
 
     mode_carve {

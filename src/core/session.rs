@@ -114,6 +114,7 @@ fn fs_code(v: FileSystemKind) -> u8 {
         FileSystemKind::RawCarved => 3,
         FileSystemKind::Unknown => 4,
         FileSystemKind::Ext4 => 5,
+        FileSystemKind::HfsPlus => 6,
     }
 }
 fn fs_from(c: u8) -> io::Result<FileSystemKind> {
@@ -124,6 +125,7 @@ fn fs_from(c: u8) -> io::Result<FileSystemKind> {
         3 => FileSystemKind::RawCarved,
         4 => FileSystemKind::Unknown,
         5 => FileSystemKind::Ext4,
+        6 => FileSystemKind::HfsPlus,
         _ => return Err(bad("unknown file system code")),
     })
 }

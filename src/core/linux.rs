@@ -69,6 +69,7 @@ pub fn fs_kind_of(fs_type: &str) -> FileSystemKind {
         "exfat" => FileSystemKind::ExFat,
         "vfat" | "msdos" => FileSystemKind::Fat32,
         "ext2" | "ext3" | "ext4" => FileSystemKind::Ext4,
+        "hfsplus" => FileSystemKind::HfsPlus,
         _ => FileSystemKind::Unknown,
     }
 }

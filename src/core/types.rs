@@ -8,6 +8,8 @@ pub enum FileSystemKind {
     Fat32,
     /// ext2, ext3 and ext4 (told apart by feature flags only for display).
     Ext4,
+    /// HFS+ and HFSX (Mac OS Extended).
+    HfsPlus,
     RawCarved,
     Unknown,
 }
@@ -19,6 +21,7 @@ impl FileSystemKind {
             Self::ExFat => "exFAT",
             Self::Fat32 => "FAT32",
             Self::Ext4 => "ext2/3/4",
+            Self::HfsPlus => "HFS+",
             Self::RawCarved => "RAW",
             Self::Unknown => "Unknown",
         }
@@ -353,6 +356,8 @@ pub enum EntrySource {
     Ext4Inode(u32),
     /// ext2/3/4 inode rebuilt from an older copy kept in the journal.
     Ext4Journal(u32),
+    /// HFS+ catalog node id of a file.
+    Hfs(u32),
 }
 
 impl fmt::Display for EntrySource {
@@ -370,6 +375,7 @@ impl fmt::Display for EntrySource {
             Self::Ext4Inode(0) => write!(f, "ext4 dir entry"),
             Self::Ext4Inode(n) => write!(f, "ext4 inode #{}", n),
             Self::Ext4Journal(n) => write!(f, "ext4 journal inode #{}", n),
+            Self::Hfs(n) => write!(f, "HFS+ file #{}", n),
         }
     }
 }
@@ -396,6 +402,8 @@ impl EntrySource {
             Self::Ext4Inode(n as u32)
         } else if let Some(n) = s.strip_prefix("ext4 journal inode #").and_then(num) {
             Self::Ext4Journal(n as u32)
+        } else if let Some(n) = s.strip_prefix("HFS+ file #").and_then(num) {
+            Self::Hfs(n as u32)
         } else if let Some(c) = s.strip_prefix("exFAT clus #").and_then(num) {
             Self::ExFat(c as u32)
         } else if let Some(c) = s.strip_prefix("FAT32 clus #").and_then(num) {
@@ -629,6 +637,7 @@ mod entry_source_tests {
             EntrySource::Ext4Inode(0),
             EntrySource::Ext4Inode(12),
             EntrySource::Ext4Journal(4_000_000_000),
+            EntrySource::Hfs(16),
         ] {
             assert_eq!(EntrySource::parse(&s.to_string()), s);
         }

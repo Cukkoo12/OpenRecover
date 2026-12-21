@@ -419,6 +419,9 @@ pub fn detect_filesystem(dev: &dyn BlockDevice) -> FileSystemKind {
     if boot.len() >= 2048 && crate::core::ext4::is_ext_superblock(&boot[1024..2048]) {
         return FileSystemKind::Ext4;
     }
+    if crate::core::hfs::looks_like_hfs_plus(&boot) {
+        return FileSystemKind::HfsPlus;
+    }
     // A wiped or damaged primary superblock: ext keeps backups in later groups.
     // Only for a volume with no partition table / boot signature of its own
     // (a disk's table must not be taken for a file system), and only after

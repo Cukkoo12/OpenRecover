@@ -5,6 +5,7 @@ pub mod ext4;
 pub mod fat;
 pub mod freespace;
 pub mod hexview;
+pub mod hfs;
 pub mod imaging;
 pub mod linux;
 pub mod lost_partitions;
@@ -163,6 +164,7 @@ fn scan_filesystem(
         FileSystemKind::Ext4 => {
             ext4::scan_ext4(dev, include_existing, index_names, cancel, progress_cb)
         }
+        FileSystemKind::HfsPlus => hfs::scan_hfs(dev, include_existing, cancel, progress_cb),
         _ => return None,
     })
 }

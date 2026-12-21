@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use crate::core::device::{self, BlockDevice, SliceBlockDevice};
 use crate::core::types::FileSystemKind;
-use crate::core::{ext4, fat, ntfs};
+use crate::core::{ext4, fat, hfs, ntfs};
 
 /// One volume's area on the device.
 struct Region {
@@ -58,6 +58,19 @@ impl AllocMap {
             }
             FileSystemKind::Ext4 => {
                 let Some((block_size, bitmap)) = ext4::volume_allocation(vol) else {
+                    return false;
+                };
+                let end = base + (bitmap.len() as u64 * 8 * block_size).min(vol.total_size());
+                self.regions.push(Region {
+                    start: base,
+                    end,
+                    used: Some(bitmap),
+                    cluster_size: block_size,
+                });
+                return true;
+            }
+            FileSystemKind::HfsPlus => {
+                let Some((block_size, bitmap)) = hfs::volume_allocation(vol) else {
                     return false;
                 };
                 let end = base + (bitmap.len() as u64 * 8 * block_size).min(vol.total_size());

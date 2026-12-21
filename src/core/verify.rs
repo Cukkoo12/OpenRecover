@@ -110,15 +110,31 @@ impl Sha256 {
         self.buf_len = rest.len();
     }
 
-    /// Lower-case hex digest.
-    pub fn finish_hex(mut self) -> String {
+    /// The digest.
+    pub fn finish(mut self) -> [u8; 32] {
         let bits = self.total.wrapping_mul(8);
         self.update(&[0x80]);
         while self.buf_len != 56 {
             self.update(&[0]);
         }
         self.update(&bits.to_be_bytes());
-        self.h.iter().map(|w| format!("{:08x}", w)).collect()
+        let mut out = [0u8; 32];
+        for (o, w) in out.chunks_exact_mut(4).zip(self.h) {
+            o.copy_from_slice(&w.to_be_bytes());
+        }
+        out
+    }
+
+    /// Lower-case hex digest.
+    pub fn finish_hex(self) -> String {
+        self.finish().iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// The digest of `data`.
+    pub fn digest(data: &[u8]) -> [u8; 32] {
+        let mut h = Self::new();
+        h.update(data);
+        h.finish()
     }
 }
 

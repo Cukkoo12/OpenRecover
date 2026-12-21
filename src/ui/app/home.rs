@@ -532,6 +532,23 @@ impl OpenRecoverApp {
                                         {
                                             self.raid_dialog = Some(Default::default());
                                         }
+                                        let unlock = ui.add_enabled_ui(can_start, |ui| {
+                                            subtle_button(ui, self.lang.btn_unlock_bitlocker())
+                                        });
+                                        if unlock
+                                            .inner
+                                            .on_hover_text(self.lang.bitlocker_hint())
+                                            .clicked()
+                                        {
+                                            if let Some(info) = self
+                                                .selected_device_idx
+                                                .and_then(|i| self.devices.get(i))
+                                            {
+                                                self.bitlocker_dialog = Some(
+                                                    bitlocker::BitLockerDialog::new(info.clone()),
+                                                );
+                                            }
+                                        }
                                         let viewer = ui.add_enabled_ui(can_start, |ui| {
                                             subtle_button(ui, self.lang.btn_hex_viewer())
                                         });

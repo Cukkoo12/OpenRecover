@@ -516,7 +516,59 @@ pub fn detect_filesystem_from_backup(dev: &dyn BlockDevice) -> FileSystemKind {
 /// Boot sector of a BitLocker-encrypted volume (`-FVE-FS-`). On the disk
 /// it holds ciphertext; only Windows' own volume device shows the files.
 pub fn is_bitlocker_boot(boot: &[u8]) -> bool {
-    boot.len() >= 11 && &boot[3..11] == b"-FVE-FS-"
+    crate::core::bitlocker::is_bitlocker(boot)
+}
+
+/// Unlocked BitLocker volumes of this run: the volume as listed, and its keys.
+/// Kept in memory only, so a saved scan never holds a key.
+static UNLOCKED: Mutex<Vec<(DeviceInfo, Arc<crate::core::bitlocker::Keys>)>> =
+    Mutex::new(Vec::new());
+
+/// Whether `info` is a BitLocker volume (locked or not).
+pub fn is_bitlocker_volume(info: &DeviceInfo) -> bool {
+    open_raw_device(info)
+        .map(|raw| limit_to_range(raw, info))
+        .and_then(|d| d.read_at(0, 512))
+        .is_ok_and(|b| is_bitlocker_boot(&b))
+}
+
+/// Unlocks the BitLocker volume `base` with its password or recovery key
+/// (empty: only a suspended volume opens) and returns the entry that reads
+/// it decrypted.
+pub fn bitlocker_device(base: &DeviceInfo, secret: &str) -> io::Result<DeviceInfo> {
+    use crate::core::bitlocker::{unlock, BitLockerDevice, Secret};
+    let raw = limit_to_range(open_raw_device(base)?, base);
+    let secret = if secret.is_empty() {
+        Secret::None
+    } else {
+        Secret::Text(secret)
+    };
+    let keys = Arc::new(unlock(raw.as_ref(), &secret)?);
+    let plain = BitLockerDevice::new(raw, keys.clone());
+    let mut list = UNLOCKED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut info = base.clone();
+    info.id = format!("bitlocker:{}", list.len());
+    info.fs_kind = detect_filesystem(&plain);
+    info.display_name = format!("BitLocker: {}", base.display_name);
+    info.base_offset = 0;
+    info.part_length = 0;
+    info.total_bytes = plain.total_size();
+    list.push((base.clone(), keys));
+    Ok(info)
+}
+
+/// The volume behind an unlocked BitLocker entry, read decrypted.
+fn open_unlocked(id: &str) -> Option<io::Result<Arc<dyn BlockDevice>>> {
+    let n: usize = id.strip_prefix("bitlocker:")?.parse().ok()?;
+    let (base, keys) = UNLOCKED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(n)
+        .cloned()?;
+    Some(open_raw_device(&base).map(|raw| {
+        let raw = limit_to_range(raw, &base);
+        Arc::new(crate::core::bitlocker::BitLockerDevice::new(raw, keys)) as Arc<dyn BlockDevice>
+    }))
 }
 
 /// Whether Windows refuses raw reads of this mounted volume ("not
@@ -758,6 +810,9 @@ pub fn raid_device(spec: &crate::core::raid::RaidSpec) -> io::Result<DeviceInfo>
 
 /// Opens the raw device behind `info` with no bad-sector handling and no cache.
 fn open_raw_device(info: &DeviceInfo) -> io::Result<Arc<dyn BlockDevice>> {
+    if let Some(dev) = open_unlocked(&info.id) {
+        return dev;
+    }
     if crate::core::raid::is_raid_id(&info.id) {
         return crate::core::raid::open(&info.raw_device_path, &open_path);
     }
@@ -817,7 +872,8 @@ pub fn inspect_image_file(path: &Path) -> io::Result<Vec<DeviceInfo>> {
 
     let mut out = Vec::new();
     let fs_root = detect_filesystem(raw.as_ref());
-    if fs_root != FileSystemKind::Unknown {
+    let encrypted = raw.read_at(0, 512).is_ok_and(|b| is_bitlocker_boot(&b));
+    if fs_root != FileSystemKind::Unknown || encrypted {
         out.push(DeviceInfo {
             id: format!("img:{}:0", path_str),
             display_name: format!("{} ({})", filename, format_bytes(total)),

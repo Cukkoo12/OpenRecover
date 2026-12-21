@@ -64,6 +64,7 @@ I built it with AI assistance (Claude) and I don't hide that. The code is open, 
 - **Disk Imaging (safe for failing drives):** Make an exact copy (`.img`) and scan the copy. Healthy parts are read first; on a read error the area is skipped and revisited in later passes (small blocks, then sector by sector, then retries), ddrescue-style. Unreadable bytes stay zero in the image. Progress is saved to `<image>.map`; if it stops, pick the same image (or run the same CLI command, optionally with `--resume`) to continue.
 - **Recycle Bin:** Files from an emptied Recycle Bin (`$R…`) get their original names and folders back.
 - **Shadow Copies (Previous Versions):** The dated snapshots Windows takes of C: are listed on the home screen. Scanning one lists the files deleted or changed since it was taken; even files TRIM wiped on an SSD can be intact there. (Needs Administrator.)
+- **BitLocker Unlock:** Reads a BitLocker-encrypted volume or image (BitLocker To Go included) with its password or 48-digit recovery key, without Windows: **Unlock BitLocker** on the start screen, or just start a scan and it asks. A suspended volume opens by itself. The key stays in memory only. Volumes unlocked by TPM or a startup key alone, and Vista-era volumes, aren't supported. CLI: `--bitlocker`.
 - **BitLocker Drives:** Some Windows builds refuse raw reads of BitLocker-encrypted volumes. OpenRecover detects this and offers to scan through a temporary shadow copy (snapshot) of the drive, taken with your OK and deleted when the program closes. CLI: `--snapshot`. (Needs Administrator.)
 - **Recovery Report & Verification:** Every recovery writes a CSV to the destination with per-file status, size and error reason. With "Verify" on, each file is opened and tested (does the photo decode, do the ZIP/Office CRCs match, is the PDF / MP4 structure whole) and its SHA-256 goes into the report. Earlier recoveries are never overwritten.
 - **Thumbnail View:** Results can be shown as a photo grid, which makes finding the right one among thousands of `carved_…jpg` files much easier.
@@ -114,6 +115,9 @@ openrecover-cli backup-table phys:1 D:\disk1_partitions.txt --search
 
 # Scan a BitLocker drive through a temporary shadow copy (needs Administrator)
 openrecover-cli scan C: --mode quick --snapshot --out D:\Restored
+
+# Unlock a BitLocker image with its recovery key and scan it
+openrecover-cli scan E:\bitlocker.img --mode quick --bitlocker 111111-222222-333333-444444-555555-111111-222222-333333 --out D:\Restored
 ```
 
 ---
@@ -168,6 +172,7 @@ Geliştirirken yapay zekâ desteği (Claude) kullandım ve bunu saklamıyorum. K
 - **Disk İmajı Alma (arızalı disklere uygun):** Diskin birebir kopyasını (`.img`) alıp kopyayı taramanızı sağlar. Önce sağlam bölümler okunur; okuma hatasında o alan atlanıp sonraki turlarda küçük bloklarla ve sektör sektör yeniden denenir (ddrescue gibi), okunamayanlar imajda sıfır kalır. İlerleme `<imaj>.map` dosyasına düzenli kaydedilir; yarım kalırsa aynı imaj seçilerek kaldığı yerden devam edilir.
 - **Geri Dönüşüm Kutusu:** Boşaltılmış Geri Dönüşüm Kutusundaki `$R…` dosyalarına orijinal adları ve klasörleri geri verilir.
 - **Gölge Kopyalar (Önceki Sürümler):** Windows'un C: için aldığı tarihli anlık görüntüler ana ekranda listelenir. Birini taradığınızda o tarihten sonra silinen ya da değişen dosyalar gösterilir; SSD'de TRIM ile silinmiş dosyalar bile burada sağlam durabilir. (Yönetici yetkisi gerekir.)
+- **BitLocker Kilidini Açma:** BitLocker ile şifrelenmiş bir birimi ya da imajı (BitLocker To Go dahil) Windows olmadan, parolası veya 48 haneli kurtarma anahtarıyla okur: ana ekranda **BitLocker kilidini aç**'a basın ya da taramayı başlatın, program sorar. Askıya alınmış birim kendiliğinden açılır. Anahtar yalnızca bellekte kalır. Yalnızca TPM ya da başlangıç anahtarıyla açılan birimler ve Vista dönemi birimler desteklenmez. CLI: `--bitlocker`.
 - **BitLocker'lı Sürücüler:** Bazı Windows sürümleri BitLocker ile şifreli birimlerin ham okunmasını reddeder. OpenRecover bunu algılar ve sürücünün geçici bir gölge kopyası (anlık görüntüsü) üzerinden taramayı önerir; kopya onayınızla alınır ve program kapanınca silinir. CLI: `--snapshot`. (Yönetici yetkisi gerekir.)
 - **Kurtarma Raporu ve Doğrulama:** Her kurtarmada hedef klasöre dosya dosya durum, boyut ve hata nedenini içeren bir CSV rapor yazılır. "Doğrula" açıkken her dosya açılıp denenir (fotoğraf çözülüyor mu, ZIP/Office CRC'leri tutuyor mu, PDF ve MP4 yapısı tam mı) ve SHA-256 özeti rapora yazılır. Önceki kurtarmaların üzerine asla yazılmaz.
 - **Küçük Resim Görünümü:** Sonuçlar fotoğraf ızgarası olarak da görüntülenebilir; binlerce `carved_…jpg` arasında aradığınızı bulmak kolaylaşır.
@@ -222,6 +227,9 @@ openrecover-cli backup-table phys:1 D:\disk1_bolumler.txt --search
 
 # BitLocker'lı sürücüyü geçici gölge kopya üzerinden tara (Yönetici gerekir)
 openrecover-cli scan C: --mode quick --snapshot --out D:\Restored
+
+# BitLocker'lı bir imajın kilidini kurtarma anahtarıyla açıp tara
+openrecover-cli scan E:\bitlocker.img --mode quick --bitlocker 111111-222222-333333-444444-555555-111111-222222-333333 --out D:\Restored
 ```
 
 ---

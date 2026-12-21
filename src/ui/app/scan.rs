@@ -96,6 +96,19 @@ impl OpenRecoverApp {
             self.snapshot_offer = Some(device);
             return;
         }
+        // A BitLocker volume reads as ciphertext until it is unlocked. A
+        // suspended one opens by itself; otherwise ask for its password.
+        if !device.id.starts_with("bitlocker:") && is_bitlocker_volume(&device) {
+            match bitlocker_device(&device, "") {
+                Ok(info) => {
+                    self.devices.push(info.clone());
+                    self.selected_device_idx = Some(self.devices.len() - 1);
+                    self.begin_scan(ctx, info);
+                }
+                Err(_) => self.bitlocker_dialog = Some(bitlocker::BitLockerDialog::new(device)),
+            }
+            return;
+        }
         self.begin_scan(ctx, device);
     }
 

@@ -328,6 +328,56 @@ plain_strings! {
         ru: "Виртуальный RAID",
     }
 
+    btn_unlock_bitlocker {
+        en: "Unlock BitLocker",
+        tr: "BitLocker kilidini aç",
+        de: "BitLocker entsperren",
+        es: "Desbloquear BitLocker",
+        pt: "Desbloquear BitLocker",
+        fr: "Déverrouiller BitLocker",
+        ru: "Разблокировать BitLocker",
+    }
+
+    bitlocker_hint {
+        en: "Read a BitLocker-encrypted volume or image with its password or 48-digit recovery key. The key stays in memory only.",
+        tr: "BitLocker ile şifrelenmiş bir birimi ya da imajı parolası veya 48 haneli kurtarma anahtarıyla okur. Anahtar yalnızca bellekte kalır.",
+        de: "Liest ein mit BitLocker verschlüsseltes Volume oder Abbild mit seinem Kennwort oder 48-stelligen Wiederherstellungsschlüssel. Der Schlüssel bleibt nur im Speicher.",
+        es: "Lee un volumen o imagen cifrado con BitLocker con su contraseña o su clave de recuperación de 48 dígitos. La clave solo queda en memoria.",
+        pt: "Lê um volume ou imagem criptografado com BitLocker com a senha ou a chave de recuperação de 48 dígitos. A chave fica só na memória.",
+        fr: "Lit un volume ou une image chiffré par BitLocker avec son mot de passe ou sa clé de récupération à 48 chiffres. La clé reste uniquement en mémoire.",
+        ru: "Читает том или образ, зашифрованный BitLocker, по паролю или 48-значному ключу восстановления. Ключ хранится только в памяти.",
+    }
+
+    bitlocker_secret_hint {
+        en: "Password or recovery key",
+        tr: "Parola veya kurtarma anahtarı",
+        de: "Kennwort oder Wiederherstellungsschlüssel",
+        es: "Contraseña o clave de recuperación",
+        pt: "Senha ou chave de recuperação",
+        fr: "Mot de passe ou clé de récupération",
+        ru: "Пароль или ключ восстановления",
+    }
+
+    bitlocker_unlock {
+        en: "Unlock",
+        tr: "Kilidi aç",
+        de: "Entsperren",
+        es: "Desbloquear",
+        pt: "Desbloquear",
+        fr: "Déverrouiller",
+        ru: "Разблокировать",
+    }
+
+    bitlocker_unlocking {
+        en: "Unlocking…",
+        tr: "Kilit açılıyor…",
+        de: "Wird entsperrt…",
+        es: "Desbloqueando…",
+        pt: "Desbloqueando…",
+        fr: "Déverrouillage…",
+        ru: "Разблокировка…",
+    }
+
     raid_hint {
         en: "Read the disks or images of a RAID or NAS as the one volume they make up. Read only.",
         tr: "Bir RAID'in ya da NAS'ın disklerini veya imajlarını oluşturdukları tek birim olarak okur. Salt okunur.",

@@ -1,4 +1,5 @@
 pub mod apfs;
+pub mod bitlocker;
 pub mod carver;
 pub mod containers;
 pub mod device;

@@ -1,3 +1,4 @@
+mod bitlocker;
 mod hexview;
 mod home;
 mod raid;
@@ -15,6 +16,7 @@ use std::sync::{mpsc, Arc};
 use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke, TextureHandle, Vec2};
 use egui_extras::{Column, TableBuilder};
 
+use crate::core::device::{bitlocker_device, is_bitlocker_volume};
 use crate::core::device::{
     enumerate_devices, inspect_image_file, is_elevated, locate_folder, open_device_for_imaging,
     open_device_reader, relaunch_as_admin, trims_deleted_data, volume_read_blocked, write_risk,
@@ -262,6 +264,8 @@ pub struct OpenRecoverApp {
     hex: Option<hexview::HexViewer>,
     /// The "Virtual RAID" window, while it is open.
     raid_dialog: Option<raid::RaidDialog>,
+    /// The "Unlock BitLocker" window, while it is open.
+    bitlocker_dialog: Option<bitlocker::BitLockerDialog>,
     entries: Vec<RecoveredEntry>,
     selected: Vec<bool>,
     folder_tree: FolderNode,
@@ -449,6 +453,7 @@ impl OpenRecoverApp {
             active_reader: None,
             hex: None,
             raid_dialog: None,
+            bitlocker_dialog: None,
             entries: Vec::new(),
             selected: Vec::new(),
             folder_tree: FolderNode::new("Root".to_string(), String::new()),
@@ -568,6 +573,7 @@ impl eframe::App for OpenRecoverApp {
         self.render_resume_offer(ctx);
         self.render_resume_dir_offer(ctx);
         self.render_raid_dialog(ctx);
+        self.render_bitlocker_dialog(ctx);
         if self.scanning || self.recovering {
             // Single, capped heartbeat that drives progress polling and all busy animations.
             ctx.request_repaint_after(BUSY_FRAME);

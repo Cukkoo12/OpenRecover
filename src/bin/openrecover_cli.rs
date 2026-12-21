@@ -3,9 +3,9 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use openrecover::core::device::{
-    enumerate_devices, inspect_image_file, locate_folder, open_device_for_imaging,
-    open_device_reader, open_path, raid_device, trims_deleted_data, volume_read_blocked,
-    write_risk, WriteRisk,
+    bitlocker_device, enumerate_devices, inspect_image_file, is_bitlocker_volume, locate_folder,
+    open_device_for_imaging, open_device_reader, open_path, raid_device, trims_deleted_data,
+    volume_read_blocked, write_risk, WriteRisk,
 };
 use openrecover::core::imaging::{create_image, ImageOptions};
 use openrecover::core::lost_partitions::{as_devices, find_lost_partitions, probe_at};
@@ -31,8 +31,9 @@ fn print_usage() {
     println!("        [--free-space]  deep scan skips space used by existing files");
     println!("        [--names]  NTFS / ext4: also list names left in folder indexes (data gone)");
     println!("        [--snapshot]  read a drive Windows won't read raw (BitLocker) through a temporary shadow copy");
+    println!("        [--bitlocker <password or recovery key>]  unlock a locked BitLocker volume and scan it decrypted");
     println!("        [--verify]  open each recovered file to check it, SHA-256 in the report");
-    println!("        [--old-records]  NTFS, FAT32, exFAT: also find files from before a format (reads the whole drive)");
+    println!("        [--old-records]  NTFS, FAT32, exFAT: also find files from before a format; APFS: deleted files in old tree nodes (reads the whole drive)");
     println!("        [--low-power]  scan with fewer threads: slower, less CPU");
     println!("        [--resume]  continue an interrupted carve / combined scan of the same drive and options");
     println!(
@@ -57,7 +58,9 @@ fn print_usage() {
     println!(
         "        saves the partition table (+ .bin of the raw sectors); never writes to the disk"
     );
-    println!("  openrecover-cli image <source> <output.img>");
+    println!(
+        "  openrecover-cli image <source> <output.img> [--bitlocker <password or recovery key>]"
+    );
     println!("Examples:");
     println!("  openrecover-cli list");
     println!("  openrecover-cli scan C: --mode quick --filter AppData/Roaming --out D:\\Restored");
@@ -256,6 +259,7 @@ fn backup_table_cmd(src: &str, out: &str, search: bool) {
 fn image_cmd(args: &[String]) {
     let (src, out) = (&args[2], &args[3]);
     let mut opts = ImageOptions::default();
+    let mut bitlocker: Option<String> = None;
     let mut i = 4;
     while i < args.len() {
         match args[i].as_str() {
@@ -267,6 +271,10 @@ fn image_cmd(args: &[String]) {
             }
             "--resume" => opts.resume = true,
             "--force" => opts.force = true,
+            "--bitlocker" if i + 1 < args.len() => {
+                bitlocker = Some(args[i + 1].clone());
+                i += 1;
+            }
             other => fail(&format!("Unknown image option: {}", other), 1),
         }
         i += 1;
@@ -274,7 +282,11 @@ fn image_cmd(args: &[String]) {
     if opts.resume && opts.force {
         fail("--resume and --force cannot be used together", 1);
     }
-    let source = resolve_source(src, true);
+    let mut source = resolve_source(src, true);
+    // A decrypted copy of a BitLocker volume.
+    if let Some(secret) = &bitlocker {
+        source = bitlocker_device(&source, secret).unwrap_or_else(|e| fail(&e.to_string(), 2));
+    }
     let out = PathBuf::from(out);
     guard_write(&source, &out, "write the image");
     let dev = open_device_for_imaging(&source).unwrap_or_else(|e| fail(&e.to_string(), 2));
@@ -353,6 +365,7 @@ fn scan_cmd(args: &[String]) {
     let mut opts = ScanOptions::default();
     let mut verify = false;
     let mut snapshot = false;
+    let mut bitlocker: Option<String> = None;
     let mut resume_flag = false;
     let mut resume_dir: Option<PathBuf> = None;
 
@@ -386,6 +399,10 @@ fn scan_cmd(args: &[String]) {
             "--snapshot" => {
                 snapshot = true;
                 i += 1;
+            }
+            "--bitlocker" if i + 1 < args.len() => {
+                bitlocker = Some(args[i + 1].clone());
+                i += 2;
             }
             "--low-power" => {
                 openrecover::core::set_low_power(true);
@@ -467,6 +484,24 @@ fn scan_cmd(args: &[String]) {
                 .unwrap_or_else(|| fail(&format!("No boot sector at offset {}", offset), 2));
             as_devices(&parent, &[part], false).remove(0)
         }
+    };
+
+    // A locked BitLocker volume: unlocked with --bitlocker, or by itself when
+    // BitLocker is suspended.
+    let device = if is_bitlocker_volume(&device) {
+        match bitlocker_device(&device, bitlocker.as_deref().unwrap_or("")) {
+            Ok(d) => {
+                eprintln!("Unlocked BitLocker volume {}", device.display_name);
+                d
+            }
+            Err(_) if bitlocker.is_none() => fail(
+                "This volume is encrypted with BitLocker. Add --bitlocker <password or recovery key> to unlock it.",
+                2,
+            ),
+            Err(e) => fail(&e.to_string(), 2),
+        }
+    } else {
+        device
     };
 
     // Windows refuses raw reads of BitLocker volumes on some builds; a shadow

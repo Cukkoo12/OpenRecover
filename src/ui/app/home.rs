@@ -2,6 +2,12 @@
 
 use super::*;
 
+/// Whether the source is shown only with "show raw physical disks" ticked: a
+/// whole disk of this PC. The partitions of an image the user opened are not.
+fn is_raw_disk_entry(dev: &DeviceInfo) -> bool {
+    dev.is_physical_partition && dev.bus_kind != BusKind::ImageFile
+}
+
 impl OpenRecoverApp {
     pub(super) fn render_top_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         egui::Panel::top("top_bar")
@@ -236,7 +242,7 @@ impl OpenRecoverApp {
                                 .devices
                                 .iter()
                                 .enumerate()
-                                .filter(|(_, d)| d.is_removable && !d.is_physical_partition)
+                                .filter(|(_, d)| d.is_removable && !is_raw_disk_entry(d))
                                 .map(|(i, _)| i)
                                 .collect();
                             if !removable_indices.is_empty() {
@@ -291,7 +297,7 @@ impl OpenRecoverApp {
                                     .devices
                                     .iter()
                                     .enumerate()
-                                    .filter(|(_, d)| d.is_physical_partition)
+                                    .filter(|(_, d)| is_raw_disk_entry(d))
                                     .map(|(i, _)| i)
                                     .collect();
                                 if !phys_indices.is_empty() {
@@ -973,5 +979,52 @@ impl OpenRecoverApp {
                     }
                 });
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partitions_of_an_opened_image_are_shown() {
+        // Regression: they were listed with the raw disks, so a picked image
+        // with a partition table showed no card at all.
+        let mut img = vec![0u8; 4096 * 512];
+        img[446 + 4] = 0x07;
+        img[446 + 8..446 + 12].copy_from_slice(&2048u32.to_le_bytes());
+        img[446 + 12..446 + 16].copy_from_slice(&2048u32.to_le_bytes());
+        img[510..512].copy_from_slice(&[0x55, 0xAA]);
+        let path = std::env::temp_dir().join(format!("or-mbr-{}.img", std::process::id()));
+        std::fs::write(&path, img).unwrap();
+        let listed = crate::core::device::inspect_image_file(&path);
+        let _ = std::fs::remove_file(&path);
+        let listed = listed.unwrap();
+        assert!(!listed.is_empty());
+        assert!(listed.iter().all(|d| !is_raw_disk_entry(d)));
+    }
+
+    #[test]
+    fn an_unlocked_drive_is_named_apart_from_the_locked_one() {
+        let mut dev = DeviceInfo {
+            id: "vol:E:".into(),
+            display_name: "E: (Virtual Disk) - Unknown (600 MB)".into(),
+            mount_point: Some(r"E:\".into()),
+            volume_label: String::new(),
+            fs_kind: crate::core::types::FileSystemKind::Unknown,
+            bus_kind: BusKind::Virtual,
+            is_removable: false,
+            is_physical_partition: false,
+            total_bytes: 0,
+            free_bytes: 0,
+            sector_size: 512,
+            base_offset: 0,
+            part_length: 0,
+            raw_device_path: r"\\.\E:".into(),
+            physical_disk_number: None,
+        };
+        let locked = short_device_title(&dev);
+        dev.id = "bitlocker:0".into();
+        assert_eq!(short_device_title(&dev), format!("BitLocker: {locked}"));
     }
 }

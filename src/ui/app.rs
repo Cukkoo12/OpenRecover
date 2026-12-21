@@ -688,19 +688,25 @@ fn is_whole_disk(dev: &DeviceInfo) -> bool {
 }
 
 fn short_device_title(dev: &DeviceInfo) -> String {
-    if let Some(mp) = &dev.mount_point {
-        let drive = mp.trim_end_matches('\\');
-        if !dev.volume_label.is_empty() {
-            return format!("{}  {}", drive, dev.volume_label);
-        }
-        if let (Some(l), Some(r)) = (dev.display_name.find('('), dev.display_name.find(')')) {
-            if r > l + 1 {
-                return format!("{}  {}", drive, &dev.display_name[l + 1..r]);
-            }
-        }
-        return drive.to_string();
+    let Some(mp) = &dev.mount_point else {
+        return dev.display_name.clone();
+    };
+    // An unlocked copy sits next to the locked drive: tell them apart.
+    let unlocked = if dev.id.starts_with("bitlocker:") {
+        "BitLocker: "
+    } else {
+        ""
+    };
+    let drive = mp.trim_end_matches('\\');
+    if !dev.volume_label.is_empty() {
+        return format!("{unlocked}{drive}  {}", dev.volume_label);
     }
-    dev.display_name.clone()
+    if let (Some(l), Some(r)) = (dev.display_name.find('('), dev.display_name.find(')')) {
+        if r > l + 1 {
+            return format!("{unlocked}{drive}  {}", &dev.display_name[l + 1..r]);
+        }
+    }
+    format!("{unlocked}{drive}")
 }
 
 /// `folder_path` equals `folder` or lies below it, ignoring ASCII case.

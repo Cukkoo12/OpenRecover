@@ -1845,7 +1845,12 @@ pub fn enumerate_devices() -> Vec<DeviceInfo> {
         .map(|t| linux::parse_mountinfo(&t))
         .unwrap_or_default();
     let labels = linux::read_labels(Path::new("/dev/disk/by-label"));
-    linux::list_devices(Path::new("/sys/block"), &mounts, &labels)
+    // Reading a device needs root; without it every probe says Unknown.
+    let probe = |path: &str| {
+        ImageFileDevice::open(Path::new(path))
+            .map_or(FileSystemKind::Unknown, |d| detect_filesystem(&d))
+    };
+    linux::list_devices(Path::new("/sys/block"), &mounts, &labels, &probe)
 }
 
 #[cfg(all(test, windows))]

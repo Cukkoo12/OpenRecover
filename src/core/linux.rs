@@ -114,10 +114,15 @@ pub fn read_labels(by_label: &Path) -> HashMap<String, String> {
 /// Disks and partitions under a `/sys/block` style directory. Disks are raw
 /// sources (`is_physical_partition`), partitions are volumes with their mount
 /// point, file system and label when known.
+/// Disks under `sys_block` with their partitions. `probe` tells the file
+/// system on an unmounted device from its path (`Unknown` when it can't be
+/// read, as without root). A disk with a file system and no partition table,
+/// like a USB stick formatted as a whole, is listed as a volume too.
 pub fn list_devices(
     sys_block: &Path,
     mounts: &[Mount],
     labels: &HashMap<String, String>,
+    probe: &dyn Fn(&str) -> FileSystemKind,
 ) -> Vec<DeviceInfo> {
     let mut disks: Vec<_> = match std::fs::read_dir(sys_block) {
         Ok(rd) => rd.flatten().collect(),
@@ -154,6 +159,12 @@ pub fn list_devices(
             BusKind::Nvme
         } else if name.starts_with("mmcblk") {
             BusKind::SdMmc
+        } else if ["vd", "xvd", "dm-", "md"]
+            .iter()
+            .any(|p| name.starts_with(p))
+        {
+            // Virtual machine disks, device-mapper (LVM, LUKS) and software RAID.
+            BusKind::Virtual
         } else if removable {
             BusKind::Usb
         } else {
@@ -197,7 +208,10 @@ pub fn list_devices(
                 continue;
             }
             let mount = mount_of(pdev);
-            let fs_kind = mount.map_or(FileSystemKind::Unknown, |m| fs_kind_of(&m.fs_type));
+            let fs_kind = mount.map_or_else(
+                || probe(&format!("/dev/{pname}")),
+                |m| fs_kind_of(&m.fs_type),
+            );
             let label = labels.get(&pname).cloned().unwrap_or_default();
             let mut title = format!("/dev/{}", pname);
             if !label.is_empty() {
@@ -218,6 +232,30 @@ pub fn list_devices(
                 raw_device_path: format!("/dev/{}", pname),
                 ..base.clone()
             });
+        }
+        if !out.iter().any(|d| d.physical_disk_number == Some(disk_no)) {
+            let mount = mount_of(dev);
+            let fs_kind =
+                mount.map_or_else(|| probe(&base.raw_device_path), |m| fs_kind_of(&m.fs_type));
+            if mount.is_some() || fs_kind != FileSystemKind::Unknown {
+                let label = labels.get(&name).cloned().unwrap_or_default();
+                let mut title = format!("/dev/{}", name);
+                if !label.is_empty() {
+                    title = format!("{} [{}]", title, label);
+                }
+                if let Some(m) = mount {
+                    title = format!("{} on {}", title, m.mount_point);
+                }
+                out.push(DeviceInfo {
+                    id: format!("/dev/{}:volume", name),
+                    display_name: format!("{} - {} ({})", title, fs_kind, format_bytes(total)),
+                    mount_point: mount.map(|m| m.mount_point.clone()),
+                    volume_label: label,
+                    fs_kind,
+                    is_physical_partition: false,
+                    ..base.clone()
+                });
+            }
         }
         out.push(base);
     }
@@ -427,14 +465,42 @@ garbage line
         write(&sb.join("sdb/sdb1/dev"), "8:17\n");
         write(&sb.join("loop0/size"), "1000\n");
         write(&sb.join("loop0/dev"), "7:0\n");
+        // A card formatted as a whole, with no partition table, and an empty disk.
+        write(&sb.join("sdc/size"), "4000\n");
+        write(&sb.join("sdc/dev"), "8:32\n");
+        write(&sb.join("sdc/removable"), "1\n");
+        write(&sb.join("sdd/size"), "4000\n");
+        write(&sb.join("sdd/dev"), "8:48\n");
 
         let mounts = parse_mountinfo(MOUNTINFO);
         let labels = HashMap::from([("sdb1".to_string(), "My Photos".to_string())]);
-        let devs = list_devices(&sb, &mounts, &labels);
+        let probe = |path: &str| {
+            if path == "/dev/sdc" {
+                FileSystemKind::Fat32
+            } else {
+                FileSystemKind::Unknown
+            }
+        };
+        let devs = list_devices(&sb, &mounts, &labels, &probe);
         let _ = std::fs::remove_dir_all(&root);
 
         let ids: Vec<_> = devs.iter().map(|d| d.id.as_str()).collect();
-        assert_eq!(ids, ["/dev/sdb1", "/dev/sdb2", "/dev/sdb"]);
+        assert_eq!(
+            ids,
+            [
+                "/dev/sdb1",
+                "/dev/sdb2",
+                "/dev/sdb",
+                "/dev/sdc:volume",
+                "/dev/sdc",
+                "/dev/sdd"
+            ]
+        );
+        let card = &devs[3];
+        assert_eq!(card.fs_kind, FileSystemKind::Fat32);
+        assert!(!card.is_physical_partition);
+        assert_eq!(card.raw_device_path, "/dev/sdc");
+        assert_eq!(card.total_bytes, 4000 * 512);
         let p1 = &devs[0];
         assert_eq!(p1.mount_point.as_deref(), Some("/media/me/My Photos"));
         assert_eq!(p1.fs_kind, FileSystemKind::ExFat);

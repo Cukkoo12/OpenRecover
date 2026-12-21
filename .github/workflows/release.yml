@@ -67,21 +67,14 @@ jobs:
           mkdir -p AppDir/usr/bin
           cp target/release/openrecover target/release/openrecover-cli AppDir/usr/bin/
           cp docs/icon_256.png AppDir/openrecover.png
-          cat > AppDir/openrecover.desktop <<'EOF'
-          [Desktop Entry]
-          Type=Application
-          Name=OpenRecover
-          Comment=Recover deleted files from disks, SSDs, USB drives and SD cards
-          Exec=openrecover
-          Icon=openrecover
-          Categories=Utility;System;
-          Terminal=false
-          EOF
+          cp packaging/linux/openrecover.desktop AppDir/
           ln -s usr/bin/openrecover AppDir/AppRun
           wget -q https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage -O appimagetool
           chmod +x appimagetool
           # CI runners have no FUSE: let the tool unpack itself instead.
           ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 ./appimagetool AppDir "dist/OpenRecover-$tag-x86_64.AppImage"
+
+          bash packaging/linux/build-deb.sh "${tag/latest/0.0.0}" target/release "dist/OpenRecover-$tag-amd64.deb"
       - name: Upload artifact (Linux)
         if: runner.os == 'Linux'
         uses: actions/upload-artifact@v7

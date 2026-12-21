@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=OpenRecover
+Comment=Recover deleted files from disks, SSDs, USB drives and SD cards
+Exec=openrecover
+Icon=openrecover
+Categories=Utility;System;
+Terminal=false

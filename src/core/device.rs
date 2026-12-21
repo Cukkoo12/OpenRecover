@@ -415,6 +415,9 @@ pub fn detect_filesystem(dev: &dyn BlockDevice) -> FileSystemKind {
     if &boot[82..90] == b"FAT32   " {
         return FileSystemKind::Fat32;
     }
+    if crate::core::refs::is_refs_boot(&boot) {
+        return FileSystemKind::ReFs;
+    }
     // ext2/3/4: the superblock sits 1024 bytes in, whatever the block size.
     if boot.len() >= 2048 && crate::core::ext4::is_ext_superblock(&boot[1024..2048]) {
         return FileSystemKind::Ext4;
@@ -532,7 +535,10 @@ fn disk_copy_usable(boot: &[u8], file_system_readable: impl FnOnce() -> bool) ->
         // they must not be read in place of the files.
         return !file_system_readable();
     }
-    &boot[3..11] == b"NTFS    " || &boot[3..11] == b"EXFAT   " || &boot[82..90] == b"FAT32   "
+    &boot[3..11] == b"NTFS    "
+        || &boot[3..11] == b"EXFAT   "
+        || &boot[82..90] == b"FAT32   "
+        || crate::core::refs::is_refs_boot(boot)
 }
 
 /// Unlocked BitLocker volumes of this run: the volume as listed, and its keys.
@@ -1697,6 +1703,7 @@ mod win {
                     "NTFS" => FileSystemKind::Ntfs,
                     "EXFAT" => FileSystemKind::ExFat,
                     "FAT32" | "FAT" => FileSystemKind::Fat32,
+                    "REFS" => FileSystemKind::ReFs,
                     _ => FileSystemKind::Unknown,
                 };
 

@@ -40,6 +40,11 @@ const WARNINGS: &[(&str, &[&str])] = &[
     ("No deleted FAT32 directory entries found; try Deep Carving.", &["FAT32"]),
     ("No deleted ext2/3/4 entries found; try Deep Carving.", &["ext2/3/4"]),
     (
+        "ReFS: deleted files were searched for in the drive's metadata areas. For a deeper search tick \"Also find files from before a format\".",
+        &["ReFS"],
+    ),
+    ("ReFS: 3 folders could not be read completely", &["ReFS", "3"]),
+    (
         "Unknown/RAW filesystem: run Deep Carving to recover by file signatures.",
         &["RAW"],
     ),

@@ -33,7 +33,7 @@ fn print_usage() {
     println!("        [--snapshot]  read a drive Windows won't read raw (BitLocker) through a temporary shadow copy");
     println!("        [--bitlocker <password or recovery key>]  unlock a locked BitLocker volume and scan it decrypted");
     println!("        [--verify]  open each recovered file to check it, SHA-256 in the report");
-    println!("        [--old-records]  NTFS, FAT32, exFAT: also find files from before a format; APFS: deleted files in old tree nodes (reads the whole drive)");
+    println!("        [--old-records]  NTFS, FAT32, exFAT: also find files from before a format; APFS: deleted files in old tree nodes; ReFS: deleted files anywhere on the drive (reads the whole drive)");
     println!("        [--low-power]  scan with fewer threads: slower, less CPU");
     println!("        [--resume]  continue an interrupted carve / combined scan of the same drive and options");
     println!(

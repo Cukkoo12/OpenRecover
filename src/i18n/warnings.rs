@@ -35,6 +35,9 @@ enum Warning<'a> {
     DeepScanStopped,
     FreeSpaceMapUnavailable,
     UnreadableSectors(&'a str),
+    /// The quick scan of ReFS searched its metadata areas only.
+    RefsMetadataOnly,
+    RefsUnreadFolders(&'a str),
 }
 
 /// The number in front of the first space of `rest`.
@@ -68,6 +71,14 @@ fn parse_warning(warning: &str) -> Option<Warning<'_>> {
         }
         _ => {}
     }
+    if warning.starts_with("ReFS: deleted files were searched for in the drive's metadata") {
+        return Some(RefsMetadataOnly);
+    }
+    if let Some(rest) = warning.strip_prefix("ReFS: ") {
+        if rest.ends_with(" folders could not be read completely") {
+            return Some(RefsUnreadFolders(first_word(rest)));
+        }
+    }
     if let Some(rest) = warning.strip_prefix("Old file records: only ") {
         let mut words = rest.split(' ');
         let agreed = words.next().unwrap_or("?");
@@ -76,7 +87,14 @@ fn parse_warning(warning: &str) -> Option<Warning<'_>> {
     if let Some(rest) = warning.strip_prefix("Old file records: ") {
         return Some(OldRecords(first_word(rest)));
     }
-    for fs in ["NTFS", "ext2/3/4", "exFAT", "FAT32", "Old file records"] {
+    for fs in [
+        "NTFS",
+        "ext2/3/4",
+        "exFAT",
+        "FAT32",
+        "ReFS",
+        "Old file records",
+    ] {
         if let Some(rest) = warning
             .strip_prefix(fs)
             .and_then(|r| r.strip_prefix(" scan note: "))
@@ -447,6 +465,27 @@ impl Lang {
                 pt: format!("Registros antigos: só {agreed} de {checked} arquivos verificados começam como o tipo indica; muitos podem estar ilegíveis"),
                 fr: format!("Anciens enregistrements\u{a0}: seuls {agreed} fichiers vérifiés sur {checked} commencent comme leur type\u{a0}; beaucoup sont peut-être illisibles"),
                 ru: format!("Старые записи: только {agreed} из {checked} проверенных файлов начинаются как положено; многие могут не читаться"),
+            ),
+            Warning::RefsMetadataOnly => {
+                let option = self.opt_old_records();
+                t!(self;
+                    en: format!("ReFS: deleted files were searched for in the drive's metadata areas. For a deeper search tick \"{option}\"."),
+                    tr: format!("ReFS: silinen dosyalar sürücünün metadata alanlarında arandı. Daha derin arama için \"{option}\" seçeneğini işaretleyin."),
+                    de: format!("ReFS: Gelöschte Dateien wurden in den Metadatenbereichen des Laufwerks gesucht. Für eine gründlichere Suche \"{option}\" aktivieren."),
+                    es: format!("ReFS: los archivos eliminados se buscaron en las áreas de metadatos de la unidad. Para una búsqueda más profunda marca \"{option}\"."),
+                    pt: format!("ReFS: os arquivos excluídos foram procurados nas áreas de metadados da unidade. Para uma busca mais profunda marque \"{option}\"."),
+                    fr: format!("ReFS\u{a0}: les fichiers supprimés ont été cherchés dans les zones de métadonnées du lecteur. Pour une recherche plus poussée, cochez «\u{a0}{option}\u{a0}»."),
+                    ru: format!("ReFS: удалённые файлы искались в областях метаданных диска. Для более глубокого поиска отметьте «{option}»."),
+                )
+            }
+            Warning::RefsUnreadFolders(n) => t!(self;
+                en: format!("ReFS: {n} folders could not be read completely"),
+                tr: format!("ReFS: {n} klasör tam okunamadı"),
+                de: format!("ReFS: {n} Ordner konnten nicht vollständig gelesen werden"),
+                es: format!("ReFS: {n} carpetas no se pudieron leer por completo"),
+                pt: format!("ReFS: {n} pastas não puderam ser lidas por completo"),
+                fr: format!("ReFS\u{a0}: {n} dossiers n’ont pas pu être lus en entier"),
+                ru: format!("ReFS: не удалось полностью прочитать папки ({n})"),
             ),
             Warning::CarvedDuplicates(n) => {
                 let files = self.count_str(n, Noun::File);

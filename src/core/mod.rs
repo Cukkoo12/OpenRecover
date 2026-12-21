@@ -16,6 +16,7 @@ pub mod ptbackup;
 pub mod raid;
 pub mod recover;
 pub mod recycle;
+pub mod refs;
 pub mod resume;
 pub mod session;
 pub mod shadow;
@@ -168,6 +169,7 @@ fn scan_filesystem(
         }
         FileSystemKind::HfsPlus => hfs::scan_hfs(dev, include_existing, cancel, progress_cb),
         FileSystemKind::Apfs => apfs::scan_apfs(dev, include_existing, None, cancel, progress_cb),
+        FileSystemKind::ReFs => refs::scan_refs(dev, include_existing, false, cancel, progress_cb),
         _ => return None,
     })
 }
@@ -189,6 +191,17 @@ fn scan_volume(
             cancel,
             progress_cb,
         )));
+    }
+    // "Before a format" reads the whole drive: deleted files are looked for
+    // everywhere then.
+    if kind == FileSystemKind::ReFs && opts.old_records {
+        return Some(refs::scan_refs(
+            dev,
+            include_existing,
+            true,
+            cancel,
+            progress_cb,
+        ));
     }
     let result = scan_filesystem(
         dev,

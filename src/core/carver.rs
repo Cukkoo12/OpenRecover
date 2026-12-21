@@ -1369,11 +1369,21 @@ fn classify_zip(dev: &dyn BlockDevice, start: u64, size: u64) -> (&'static str, 
 }
 
 /// Where a fragmented file continues: its first `first_len` bytes are at the hit
-/// offset, the remaining `size - first_len` bytes at `second_off`.
-#[derive(Clone, Copy, Debug)]
+/// offset, the rest in the pieces `rest` as `(offset, length)`, in order.
+#[derive(Clone, Debug)]
 pub(crate) struct Frag {
     pub(crate) first_len: u64,
-    pub(crate) second_off: u64,
+    pub(crate) rest: Vec<(u64, u64)>,
+}
+
+impl Frag {
+    /// A file in two pieces: `size - first_len` bytes at `second_off`.
+    pub(crate) fn two(first_len: u64, second_off: u64, size: u64) -> Self {
+        Self {
+            first_len,
+            rest: vec![(second_off, size - first_len)],
+        }
+    }
 }
 
 /// A signature hit found by a worker: offset, extension, folder label, carved
@@ -1410,7 +1420,7 @@ impl Tracker {
     /// The state that is safe to resume from right now.
     fn snapshot(&self, step: usize) -> CarveState {
         let next = self.next;
-        let hits = self.hits.iter().filter(|h| h.0 < next).copied().collect();
+        let hits = self.hits.iter().filter(|h| h.0 < next).cloned().collect();
         CarveState {
             next_offset: next,
             hits: select_hits(hits, step, &|h| h.4.is_some() || !size_from_header(h.1)),
@@ -1470,13 +1480,10 @@ fn detect_kind(
             JpegCarve::Whole(size) => Some(("jpg", "JPG", size)),
             JpegCarve::Fragmented {
                 first_len,
-                second_off,
+                rest,
                 size,
             } => {
-                *frag = Some(Frag {
-                    first_len,
-                    second_off,
-                });
+                *frag = Some(Frag { first_len, rest });
                 Some(("jpg", "JPG", size))
             }
             JpegCarve::Unknown => carve_jpeg_size(dev, abs_off).map(|s| ("jpg", "JPG", s)),
@@ -1492,10 +1499,7 @@ fn detect_kind(
                 second_off,
                 size,
             } => {
-                *frag = Some(Frag {
-                    first_len,
-                    second_off,
-                });
+                *frag = Some(Frag::two(first_len, second_off, size));
                 Some(("png", "PNG", size))
             }
             PngCarve::Unknown => carve_png_size(dev, abs_off).map(|s| ("png", "PNG", s)),
@@ -1537,10 +1541,7 @@ fn detect_kind(
                 second_off,
                 size,
             } => {
-                *frag = Some(Frag {
-                    first_len,
-                    second_off,
-                });
+                *frag = Some(Frag::two(first_len, second_off, size));
                 Some((ext, folder, size))
             }
             Mp4Carve::Unknown => carve_mp4_size(dev, abs_off).map(|s| (ext, folder, s)),
@@ -1743,7 +1744,7 @@ fn is_text_kind(ext: &str) -> bool {
 
 /// Checks the content of `hit`; reads from the device for MP4-like and AVI files.
 fn extent_of(dev: &dyn BlockDevice, hit: &Hit) -> Extent {
-    let (off, ext, _, size, frag) = *hit;
+    let (off, ext, _, size, ref frag) = *hit;
     // A reassembled file was checked piece by piece while it was put together.
     if frag.is_some() || !size_from_header(ext) {
         return Extent::Confirmed;
@@ -1834,7 +1835,7 @@ fn select_hits(mut hits: Vec<Hit>, step: usize, covers: &dyn Fn(&Hit) -> bool) -
     // Second fragments of kept files: nothing starts inside them.
     let mut second_parts: Vec<(u64, u64)> = Vec::new();
     let mut kept = Vec::with_capacity(hits.len());
-    let mut pending = hits.iter().copied().peekable();
+    let mut pending = hits.iter().cloned().peekable();
     while let Some(h) = pending.next() {
         second_parts.retain(|&(_, end)| end > h.0);
         // A resumed scan can meet the same file twice (an ISO is noticed 32 KB
@@ -1844,15 +1845,15 @@ fn select_hits(mut hits: Vec<Hit>, step: usize, covers: &dyn Fn(&Hit) -> bool) -
             continue;
         }
         // A fragmented file only occupies its first fragment up to the gap.
-        let first = h.4.map_or(h.3, |f| f.first_len);
+        let first = h.4.as_ref().map_or(h.3, |f| f.first_len);
         let mut advance = first.div_ceil(step).max(1) * step;
         let something_inside = pending.peek().is_some_and(|n| n.0 < h.0 + advance);
         if something_inside && !covers(&h) {
             advance = step;
         }
         next_allowed = h.0 + advance;
-        if let Some(f) = h.4 {
-            second_parts.push((f.second_off, f.second_off + (h.3 - f.first_len)));
+        if let Some(f) = &h.4 {
+            second_parts.extend(f.rest.iter().map(|&(off, len)| (off, off + len)));
         }
         kept.push(h);
     }
@@ -1998,10 +1999,9 @@ fn hit_to_entry(
         source: EntrySource::Carved(abs_off),
         payload: FilePayload::Extents {
             runs: match frag {
-                Some(f) => vec![
-                    (Some(abs_off), f.first_len),
-                    (Some(f.second_off), size - f.first_len),
-                ],
+                Some(f) => std::iter::once((Some(abs_off), f.first_len))
+                    .chain(f.rest.iter().map(|&(off, len)| (Some(off), len)))
+                    .collect(),
                 None => vec![(Some(abs_off), size)],
             },
             unit_bytes: 1,
@@ -2242,13 +2242,13 @@ pub(crate) fn scan_carve_resumable(
     let mut entries = hits
         .iter()
         .enumerate()
-        .map(|(i, &h)| {
+        .map(|(i, h)| {
             let part = (h.1 == "rar")
                 .then(|| rar_volume_part(dev.as_ref(), h.0))
                 .flatten();
-            let mut entry = hit_to_entry(i + 1, h, part);
+            let mut entry = hit_to_entry(i + 1, h.clone(), part);
             // Another file starting inside an unconfirmed one contradicts its size.
-            let extent = extent_of(dev.as_ref(), &h);
+            let extent = extent_of(dev.as_ref(), h);
             // Programs and disk images really do hold other files, and text
             // turns up inside many formats: neither speaks against the size.
             let holds_others = !matches!(h.1, "exe" | "dll" | "iso" | "vhdx")

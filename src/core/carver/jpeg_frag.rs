@@ -48,10 +48,11 @@ const RING: usize = BREAK_CANDIDATES as usize + 2;
 pub(super) enum JpegCarve {
     /// Contiguous file of this size, decoded cleanly up to its EOI.
     Whole(u64),
-    /// First `first_len` bytes at the start offset, the rest at `second_off`.
+    /// First `first_len` bytes at the start offset, the rest in the pieces
+    /// `rest` as `(offset, length)`, in order.
     Fragmented {
         first_len: u64,
-        second_off: u64,
+        rest: Vec<(u64, u64)>,
         size: u64,
     },
     /// Not decodable here (progressive, odd header, truncated, no continuation
@@ -749,8 +750,11 @@ fn follow_to_eoi(
     mut limit: u64,
     budget: &mut u64,
 ) -> Option<u64> {
+    // Small reads first: most wrong continuations break within a few clusters.
+    let mut step = 16 * 1024;
     while limit > 0 && *budget > 0 && at < total {
-        let n = READ_CHUNK.min((total - at) as usize);
+        let n = step.min((total - at) as usize);
+        step = (step * 2).min(READ_CHUNK);
         let chunk = dev.read_at(at, n).ok()?;
         if chunk.is_empty() {
             return None;
@@ -767,35 +771,100 @@ fn follow_to_eoi(
     None
 }
 
-/// Looks for the second fragment after the break `broken` found. Returns
-/// `(first_len, second_off, size)`.
-fn find_second(
+/// How far a search looks.
+struct Deep {
+    /// Reading candidate data costs budget too.
+    charge_reads: bool,
+    /// Bytes after a break where the next piece is looked for.
+    window: u64,
+    /// Cluster boundaries before a failure where the piece may end.
+    breaks: u64,
+    /// Breaks that may still be searched from.
+    searches: std::cell::Cell<u32>,
+}
+
+/// A possible middle piece: its offset, the length of the piece before it,
+/// and the decode that went on through it.
+type Middle<'a> = (u64, u64, Stream<'a>);
+
+/// Whether `data` can start a piece of entropy-coded data: up to an EOI, a
+/// 0xFF byte is only ever followed by a stuffed zero, a fill byte or a restart
+/// marker. Other data has some other marker within a cluster nearly always.
+fn may_be_entropy_data(data: &[u8]) -> bool {
+    let mut i = 0;
+    while let Some(p) = data[i..].iter().position(|&b| b == 0xFF) {
+        i += p + 1;
+        match data.get(i) {
+            None | Some(0x00 | 0xFF | 0xD0..=0xD7) => {}
+            Some(0xD9) => return true,
+            Some(_) => return false,
+        }
+    }
+    true
+}
+
+/// Pieces a JPEG is joined from at most: a big photo written to a nearly full
+/// card can be split more than once.
+const MAX_PIECES: usize = 4;
+/// Breaks searched from, in all, when looking for three or more pieces.
+const MAX_DEEP_SEARCHES: u32 = 64;
+/// Possible middle pieces followed from one break.
+const MAX_MIDDLES: usize = 12;
+
+/// A stream that continues `snap` with the data at device offset `off`, and
+/// keeps snapshots at that piece's cluster boundaries so it can break again.
+fn resume_at<'a>(jpeg: &'a Jpeg, snap: &Snap, off: u64, cluster: u64) -> Stream<'a> {
+    let mut s = Stream::resume(jpeg, snap);
+    s.origin = off.saturating_sub(snap.tail.len() as u64);
+    s.grid = Some(Grid {
+        next: off + cluster,
+        cluster,
+    });
+    s
+}
+
+/// Where the rest of a JPEG is, after `broken` (which decoded the piece that
+/// starts at `piece_start`) failed. `start` is the file's start and `before`
+/// the bytes of it in earlier pieces. Returns the length of the broken piece
+/// up to its end and the later pieces as `(offset, length)`.
+#[allow(clippy::too_many_arguments)]
+fn find_rest<'a>(
     dev: &dyn BlockDevice,
-    jpeg: &Jpeg,
+    jpeg: &'a Jpeg,
     broken: &Stream,
     start: u64,
+    piece_start: u64,
+    before: u64,
     total: u64,
     cluster: u64,
     alloc: Option<&AllocMap>,
-) -> Option<(u64, u64, u64)> {
+    budget: &mut u64,
+    pieces_left: usize,
+    deep: &Deep,
+    mut keep: Option<&mut Vec<Middle<'a>>>,
+) -> Option<(u64, Vec<(u64, u64)>)> {
+    if pieces_left == 0 || deep.searches.get() == 0 {
+        return None;
+    }
+    deep.searches.set(deep.searches.get() - 1);
     let (s0, fail_idx) = broken.fail.as_ref()?;
     let base = broken.origin + broken.dropped;
     let fail_abs = base + *fail_idx as u64;
-    let top = start + (fail_abs - start) / cluster * cluster;
+    let top = start + (fail_abs.checked_sub(start)?) / cluster * cluster;
+    let floor = piece_start.max(jpeg.scan_start);
 
-    // Candidate ends of the first fragment, nearest to the failure first.
+    // Candidate ends of this piece, nearest to the failure first.
     let mut snaps: Vec<Snap> = Vec::new();
-    for j in 0..BREAK_CANDIDATES {
+    for j in 0..deep.breaks {
         let Some(b) = top.checked_sub(j * cluster) else {
             break;
         };
-        if b <= jpeg.scan_start {
+        if b <= floor {
             break;
         }
-        let Some(b_idx) = b.checked_sub(base).map(|i| i as usize) else {
-            continue;
-        };
-        if b_idx >= s0.pos && b_idx <= broken.buf.len() {
+        // Boundaries before the data still buffered come from the ring.
+        let b_idx = b.checked_sub(base).map(|i| i as usize);
+        if let Some(b_idx) = b_idx.filter(|&i| i >= s0.pos && i <= broken.buf.len()) {
             let mut st = s0.clone();
             let tail = broken.buf[s0.pos..b_idx].to_vec();
             st.pos = 0;
@@ -809,16 +878,21 @@ fn find_second(
         }
     }
     let (first, last) = (snaps.first()?.boundary, snaps.last()?.boundary);
-    let window_end = first.saturating_add(FRAG_WINDOW).min(total);
+    let window_end = first.saturating_add(deep.window).min(total);
 
     let chunk_len = cluster * ((1 << 20) / cluster).max(1);
-    let mut budget_left = FOLLOW_BUDGET;
     // Clusters inside data that an earlier candidate decoded "validly" up to a
     // failure belong to the same other file: not worth following again.
     let mut skip_until = 0u64;
+    // Continuations that decode a whole cluster or more and then break: maybe
+    // a middle piece, followed once no candidate finishes the file here.
+    let mut middles: Vec<Middle> = Vec::new();
     let mut c = last + cluster;
     while c + 512 <= window_end {
         let want = chunk_len.min(window_end - c) as usize;
+        if deep.charge_reads {
+            *budget = budget.checked_sub(want as u64)?;
+        }
         let chunk = dev.read_at(c, want).ok()?;
         if chunk.is_empty() {
             return None;
@@ -830,47 +904,83 @@ fn find_second(
                 || alloc.is_some_and(|m| m.is_used(off))
                 || is_sector_zero(&data[..512])
                 || starts_with_known_signature(data)
+                || !may_be_entropy_data(data)
             {
                 continue;
             }
             for snap in snaps.iter().filter(|s| s.boundary < off) {
-                let mut s = Stream::resume(jpeg, snap);
+                let mut s = resume_at(jpeg, snap, off, cluster);
                 let probe = data.len().min(PROBE_LEN);
                 let first = match s.feed(&data[..probe]) {
                     Step::Need if probe < data.len() => s.feed(&data[probe..]),
                     r => r,
                 };
+                let here = snap.boundary - piece_start;
+                let tail = snap.tail.len() as u64;
                 let end = match first {
                     Step::Done(end) => Some(end),
                     Step::Need => {
-                        if budget_left < data.len() as u64 {
+                        if *budget < data.len() as u64 {
                             return None;
                         }
-                        budget_left -= data.len() as u64;
-                        let first_len = snap.boundary - start;
-                        let limit = MAX_CARVE_IMAGE.saturating_sub(first_len);
+                        *budget -= data.len() as u64;
+                        let limit = MAX_CARVE_IMAGE.saturating_sub(before + here);
                         let at = off + data.len() as u64;
-                        let end = follow_to_eoi(dev, &mut s, at, total, limit, &mut budget_left);
+                        let end = follow_to_eoi(dev, &mut s, at, total, limit, budget);
                         if end.is_none() {
-                            if let Some(f) = s.fail_index() {
-                                let tail = snap.tail.len() as u64;
-                                skip_until = skip_until.max(off + f.saturating_sub(tail));
+                            let failed_at = s.fail_index().map(|f| s.origin + f);
+                            if let Some(f) = failed_at {
+                                // Not the cluster it broke in: the next piece
+                                // of this file may start right there.
+                                skip_until = skip_until.max(off + (f - off) / cluster * cluster);
+                                // Broken again after a whole cluster of valid
+                                // data: this may be a middle piece. Clusters
+                                // of this same piece decode on to the very
+                                // place it broke, so those are not.
+                                let same_piece = off < fail_abs && f.abs_diff(fail_abs) < cluster;
+                                let list = keep.as_deref_mut().unwrap_or(&mut middles);
+                                if (pieces_left > 1 || list.capacity() > 0)
+                                    && f >= off + cluster
+                                    && !same_piece
+                                    && !list.iter().any(|m| m.0 == off && m.1 == here)
+                                    && list.len() < MAX_MIDDLES
+                                {
+                                    list.push((off, here, s));
+                                }
                             }
+                            None
+                        } else {
+                            end
                         }
-                        end
                     }
                     _ => None,
                 };
-                if let Some(end) = end {
-                    let second_len = end.checked_sub(snap.tail.len() as u64)?;
-                    if second_len > 0 {
-                        let first_len = snap.boundary - start;
-                        return Some((first_len, off, first_len + second_len));
-                    }
+                if let Some(len) = end.and_then(|e| e.checked_sub(tail)).filter(|&l| l > 0) {
+                    return Some((here, vec![(off, len)]));
                 }
             }
         }
         c += chunk.len() as u64;
+    }
+    for (off, here, s) in middles {
+        if let Some((len, mut more)) = find_rest(
+            dev,
+            jpeg,
+            &s,
+            start,
+            off,
+            before + here,
+            total,
+            cluster,
+            alloc,
+            budget,
+            pieces_left - 1,
+            deep,
+            None,
+        ) {
+            more.insert(0, (off, len));
+            return Some((here, more));
+        }
     }
     None
 }
@@ -914,11 +1024,68 @@ pub(super) fn carve_jpeg(
             Step::Unsupported => return JpegCarve::Unknown,
         }
     }
-    match find_second(dev, &jpeg, &s, start, total, cluster, alloc) {
-        Some((first_len, second_off, size)) => JpegCarve::Fragmented {
+    // Two pieces first, as most fragmented files are. Then, from the data
+    // that went on from the break for a cluster or more, one more piece at a
+    // time: Huffman data falls back in step after a skipped cluster, so wrong
+    // middle pieces decode "validly" too, and a search that may use fewer
+    // pieces finishes the right file sooner. Those searches look nearer and
+    // share a smaller budget that also pays for reading.
+    let mut middles = Vec::with_capacity(MAX_MIDDLES);
+    let mut deep = Deep {
+        charge_reads: false,
+        window: FRAG_WINDOW,
+        breaks: BREAK_CANDIDATES,
+        searches: std::cell::Cell::new(1),
+    };
+    let mut budget = FOLLOW_BUDGET;
+    let found = find_rest(
+        dev,
+        &jpeg,
+        &s,
+        start,
+        start,
+        0,
+        total,
+        cluster,
+        alloc,
+        &mut budget,
+        1,
+        &deep,
+        Some(&mut middles),
+    )
+    .or_else(|| {
+        deep.charge_reads = false;
+        deep.window = FRAG_WINDOW / 4;
+        deep.breaks = BREAK_CANDIDATES;
+        deep.searches.set(MAX_DEEP_SEARCHES);
+        let mut budget = FOLLOW_BUDGET / 8;
+        (1..MAX_PIECES - 1).find_map(|pieces| {
+            middles.iter().find_map(|(off, here, m)| {
+                let (len, mut more) = find_rest(
+                    dev,
+                    &jpeg,
+                    m,
+                    start,
+                    *off,
+                    *here,
+                    total,
+                    cluster,
+                    alloc,
+                    &mut budget,
+                    pieces,
+                    &deep,
+                    None,
+                )?;
+                more.insert(0, (*off, len));
+                Some((*here, more))
+            })
+        })
+    });
+    match found {
+        Some((first_len, rest)) => JpegCarve::Fragmented {
             first_len,
-            second_off,
-            size,
+            size: first_len + rest.iter().map(|r| r.1).sum::<u64>(),
+            rest,
         },
         None => JpegCarve::Unknown,
     }
@@ -1129,16 +1296,69 @@ mod tests {
                 match carve_jpeg(&dev, 0, total, CL as u64, None) {
                     JpegCarve::Fragmented {
                         first_len,
-                        second_off,
+                        rest,
                         size,
                     } => assert_eq!(
-                        (first_len, second_off, size),
-                        ((split * CL) as u64, (60 * CL) as u64, jpg.len() as u64),
+                        (first_len, rest, size),
+                        (
+                            (split * CL) as u64,
+                            vec![((60 * CL) as u64, b.len() as u64)],
+                            jpg.len() as u64
+                        ),
                         "split {split}, gap {gap}"
                     ),
                     _ => panic!("not reassembled: split {split}, gap {gap}"),
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_jpeg_in_several_pieces_is_joined() {
+        // Split up to three times (some pieces a single cluster), the pieces
+        // spread forwards with other data or zeros between them, or with the
+        // end of another photo before the last one.
+        let jpg = noise_jpeg(21, 320, 256);
+        let decoy = noise_jpeg(22, 320, 256);
+        let cases: [&[usize]; 6] = [
+            &[3, 7],
+            &[2, 3, 9],
+            &[1, 2, 3],
+            &[4, 8, 12],
+            &[3, 7, 11],
+            &[5, 10, 20],
+        ];
+        let mut bad = Vec::new();
+        for cuts in cases {
+            for (other_photo, shift) in [(false, 0), (false, 1), (true, 0), (true, 1)] {
+                let mut disk = vec![0u8; 8 << 20];
+                let mut at = 4 * CL;
+                let mut want = Vec::new();
+                let mut from = 0;
+                let ends = cuts
+                    .iter()
+                    .map(|c| c * CL)
+                    .chain(std::iter::once(jpg.len()));
+                for (n, end) in ends.enumerate() {
+                    put(&mut disk, at, &jpg[from..end]);
+                    want.push((at as u64, (end - from) as u64));
+                    at += (end - from).div_ceil(CL) * CL;
+                    if other_photo && n + 1 == cuts.len() {
+                        // Its last clusters: data that decodes, then its EOI.
+                        put(&mut disk, at, &decoy[decoy.len() - 4 * CL - CL / 2..]);
+                    } else if (n + shift) % 2 == 0 {
+                        put(&mut disk, at, &junk(n as u32 + 50, 5 * CL));
+                    }
+                    at += 5 * CL;
+                    from = end;
+                }
+                let (dev, entries) = carve(disk);
+                match entries.first() {
+                    Some(e) if runs(e) == want && content(&dev, e) == jpg => {}
+                    _ => bad.push((cuts, other_photo, shift)),
+                }
+            }
+        }
+        assert!(bad.is_empty(), "not joined: {bad:?}");
     }
 }

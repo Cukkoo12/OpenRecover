@@ -402,11 +402,16 @@ fn write_hit<W: Write>(e: &mut Enc<W>, h: &Hit) -> io::Result<()> {
     e.str(h.1)?;
     e.str(h.2)?;
     e.u64(h.3)?;
-    match h.4 {
+    match &h.4 {
         Some(f) => {
-            e.u8(1)?;
+            e.u8(2)?;
             e.u64(f.first_len)?;
-            e.u64(f.second_off)
+            e.u32(f.rest.len() as u32)?;
+            for &(off, len) in &f.rest {
+                e.u64(off)?;
+                e.u64(len)?;
+            }
+            Ok(())
         }
         None => e.u8(0),
     }
@@ -417,13 +422,27 @@ fn read_hit<R: Read>(d: &mut Dec<R>) -> io::Result<Hit> {
     let ext = intern(&d.str()?)?;
     let folder = intern(&d.str()?)?;
     let size = d.u64()?;
-    let frag = if d.u8()? == 1 {
-        Some(Frag {
-            first_len: d.u64()?,
-            second_off: d.u64()?,
-        })
-    } else {
-        None
+    let frag = match d.u8()? {
+        // Checkpoints of 0.3.x: two pieces.
+        1 => {
+            let first_len = d.u64()?;
+            Some(Frag::two(first_len, d.u64()?, size))
+        }
+        2 => {
+            let first_len = d.u64()?;
+            let n = d.u32()?;
+            if n > 64 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "too many pieces",
+                ));
+            }
+            let rest = (0..n)
+                .map(|_| Ok((d.u64()?, d.u64()?)))
+                .collect::<io::Result<Vec<_>>>()?;
+            Some(Frag { first_len, rest })
+        }
+        _ => None,
     };
     Ok((off, ext, folder, size, frag))
 }
@@ -952,7 +971,7 @@ mod tests {
                     9000,
                     Some(Frag {
                         first_len: 4096,
-                        second_off: 1_000_000,
+                        rest: vec![(1_000_000, 4000), (2_000_000, 904)],
                     }),
                 ),
             ],

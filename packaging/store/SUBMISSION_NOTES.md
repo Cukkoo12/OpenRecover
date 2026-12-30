@@ -108,12 +108,9 @@ Key capabilities:
 - Free, open source, 100% offline, no file-size limits; interface in 7 languages
 
 **What's new in this version:**
-- ReFS drives (experimental): only tested on ReFS 3.14 disks written by Windows 11
-- Unlock BitLocker with its password or recovery key
-- Find files from before a format on FAT32 and exFAT too
-- Mac drives (HFS+, APFS), RAID and NAS disks
-- Read-only disk viewer
-- Fixed: a deep scan could stop at 99%
+- Files stored in several pieces on exFAT USB sticks and SD cards, often large videos, now come back whole, with their names: deleted ones and ones from before a quick format
+- Files whose pieces can't be located for sure are marked as possibly damaged
+- Fixed: some files in large folders were missed after a format
 
 **Search keywords:**
 - file recovery
@@ -168,12 +165,9 @@ OpenRecover; tamamen Pure Rust ile geliştirilmiş, %100 çevrimdışı çalış
 - Ücretsiz, açık kaynaklı, %100 çevrimdışı, dosya boyutu sınırı yok; 7 dilde arayüz
 
 **Bu sürümdeki yenilikler:**
-- ReFS sürücüler (deneysel): yalnız Windows 11'in yazdığı ReFS 3.14 disklerde denendi
-- BitLocker'ı parola veya kurtarma anahtarıyla açma
-- Biçimlendirme öncesi dosyaları FAT32 ve exFAT'te de bulma
-- Mac diskleri (HFS+, APFS), RAID ve NAS diskleri
-- Salt okunur disk görüntüleyici
-- Düzeltildi: derin tarama %99'da takılabiliyordu
+- exFAT USB ve SD kartlarda parçalar halinde duran dosyalar (çoğunlukla büyük videolar) artık adlarıyla ve bütün olarak geliyor: hem silinenler hem hızlı biçimlendirme öncesinden kalanlar
+- Parçalarının yeri kesin bulunamayan dosyalar hasarlı olabilir diye işaretleniyor
+- Düzeltildi: biçimlendirme sonrası büyük klasörlerdeki bazı dosyalar atlanıyordu
 
 **Arama anahtar kelimeleri:**
 - dosya kurtarma
@@ -228,12 +222,9 @@ Die wichtigsten Funktionen:
 - Kostenlos, quelloffen, 100 % offline, ohne Größenlimit; Oberfläche in 7 Sprachen
 
 **Neu in dieser Version:**
-- ReFS-Laufwerke (experimentell): nur mit von Windows 11 geschriebenen ReFS-3.14-Datenträgern getestet
-- BitLocker mit Kennwort oder Wiederherstellungsschlüssel entsperren
-- Dateien von vor der Formatierung auch auf FAT32 und exFAT
-- Mac-Laufwerke (HFS+, APFS), RAID- und NAS-Datenträger
-- Nur lesender Datenträger-Betrachter
-- Behoben: ein Tiefenscan konnte bei 99 % stehen bleiben
+- Dateien, die auf exFAT-USB-Sticks und SD-Karten in mehreren Teilen liegen (oft große Videos), kommen jetzt vollständig und mit Namen zurück: gelöschte und solche von vor einer Schnellformatierung
+- Dateien, deren Teile sich nicht sicher finden lassen, werden als möglicherweise beschädigt markiert
+- Behoben: nach einer Formatierung fehlten einige Dateien aus großen Ordnern
 
 **Suchbegriffe:**
 - Datenrettung
@@ -288,12 +279,9 @@ Características principales:
 - Gratuito, de código abierto, 100 % sin conexión y sin límite de tamaño; interfaz en 7 idiomas
 
 **Novedades de esta versión:**
-- Unidades ReFS (experimental): solo probado en discos ReFS 3.14 escritos por Windows 11
-- Desbloquear BitLocker con contraseña o clave de recuperación
-- Archivos anteriores a un formateo también en FAT32 y exFAT
-- Unidades Mac (HFS+, APFS), discos RAID y NAS
-- Visor de disco de solo lectura
-- Corregido: el análisis profundo podía quedarse en el 99 %
+- Los archivos guardados en varios fragmentos en memorias USB y tarjetas SD exFAT (a menudo vídeos grandes) ahora se recuperan enteros y con su nombre: los eliminados y los anteriores a un formateo rápido
+- Los archivos cuyos fragmentos no se pueden localizar con seguridad se marcan como posiblemente dañados
+- Corregido: tras un formateo faltaban algunos archivos de carpetas grandes
 
 **Palabras clave:**
 - recuperar archivos
@@ -348,12 +336,9 @@ Principais recursos:
 - Gratuito, de código aberto, 100% offline e sem limite de tamanho; interface em 7 idiomas
 
 **Novidades desta versão:**
-- Unidades ReFS (experimental): testado só em discos ReFS 3.14 gravados pelo Windows 11
-- Desbloquear o BitLocker com senha ou chave de recuperação
-- Arquivos de antes da formatação também em FAT32 e exFAT
-- Unidades Mac (HFS+, APFS), discos RAID e NAS
-- Visualizador de disco somente leitura
-- Corrigido: a varredura profunda podia parar em 99%
+- Arquivos guardados em vários pedaços em pen drives e cartões SD exFAT (geralmente vídeos grandes) agora voltam inteiros e com o nome: os excluídos e os de antes de uma formatação rápida
+- Arquivos cujos pedaços não podem ser localizados com certeza são marcados como possivelmente danificados
+- Corrigido: após uma formatação, faltavam alguns arquivos de pastas grandes
 
 **Palavras-chave:**
 - recuperar arquivos
@@ -408,12 +393,9 @@ Fonctions principales :
 - Gratuit, open source, 100 % hors ligne, sans limite de taille ; interface en 7 langues
 
 **Nouveautés de cette version :**
-- Disques ReFS (expérimental) : testé uniquement sur des disques ReFS 3.14 écrits par Windows 11
-- Déverrouiller BitLocker avec le mot de passe ou la clé de récupération
-- Fichiers d’avant un formatage aussi sur FAT32 et exFAT
-- Disques Mac (HFS+, APFS), disques RAID et NAS
-- Visionneuse de disque en lecture seule
-- Corrigé : l’analyse approfondie pouvait rester à 99 %
+- Les fichiers stockés en plusieurs morceaux sur des clés USB et cartes SD exFAT (souvent de grandes vidéos) reviennent maintenant entiers, avec leur nom : les fichiers supprimés et ceux d’avant un formatage rapide
+- Les fichiers dont les morceaux ne peuvent pas être localisés avec certitude sont signalés comme peut-être endommagés
+- Corrigé : après un formatage, certains fichiers de grands dossiers manquaient
 
 **Mots-clés de recherche :**
 - récupération de fichiers
@@ -468,12 +450,9 @@ OpenRecover — бесплатная программа для восстано�
 - Бесплатно, с открытым кодом, полностью офлайн, без ограничений на размер; интерфейс на 7 языках
 
 **Что нового в этой версии:**
-- Диски ReFS (экспериментально): проверено только на дисках ReFS 3.14, записанных Windows 11
-- Открытие BitLocker по паролю или ключу восстановления
-- Файлы до форматирования теперь и на FAT32 и exFAT
-- Диски Mac (HFS+, APFS), диски RAID и NAS
-- Просмотр диска только для чтения
-- Исправлено: глубокое сканирование могло зависнуть на 99%
+- Файлы, записанные на USB-накопителях и SD-картах exFAT по частям (часто это большие видео), теперь восстанавливаются целиком и с именами: удалённые и сохранившиеся до быстрого форматирования
+- Файлы, части которых нельзя найти наверняка, помечаются как возможно повреждённые
+- Исправлено: после форматирования терялись некоторые файлы из больших папок
 
 **Ключевые слова:**
 - восстановление файлов

@@ -1895,7 +1895,7 @@ pub fn volume_identity(path: &Path) -> Option<(String, Vec<u32>)> {
     for member in &members {
         let rdev = std::fs::metadata(Path::new("/dev").join(member))
             .map(|m| linux::dev_of_st_dev(m.rdev()));
-        let under = rdev.map(&disks_of).unwrap_or_default();
+        let under = rdev.map(disks_of).unwrap_or_default();
         if under.is_empty() {
             return Some((members.join(","), Vec::new()));
         }

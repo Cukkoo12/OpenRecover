@@ -14,12 +14,17 @@
 //! - exFAT entry sets (file, stream extension and name entries), which carry a
 //!   checksum. A folder's set says where its own entries start.
 //!
-//! The old FAT is gone, so a folder's later clusters are matched to it by
-//! position: each one goes to the unfinished folder that ends closest before
+//! On FAT32 the old FAT is gone, so a folder's later clusters are matched to it
+//! by position: each one goes to the unfinished folder that ends closest before
 //! it, as files are mostly written forwards. Each file is read as one run of
 //! clusters from its first one, the way most files on a card or stick are
 //! stored; files whose start doesn't look like their type are marked as
 //! possibly damaged.
+//!
+//! An exFAT quick format leaves the old FAT's links where they were, even when
+//! the new clusters have another size. Files and folders whose entry says they
+//! need the FAT are put together from it (see [`old_fat`]); where a link is
+//! lost, the rest is guessed as above and the file marked as possibly damaged.
 //!
 //! Names of the folders that sat in the old root are lost with it: those come
 //! back as `Folder_<cluster>`.
@@ -126,6 +131,7 @@ impl Collector {
         let live = |off: u64| alloc.as_ref().is_some_and(|m| m.is_used(off));
         let old = |off: u64| !in_current(off) && !live(off);
         let geometry = current_geometry(dev.as_ref(), kind);
+        let layout = geometry.as_ref().map(|g| (g.cluster, g.data));
 
         let fat_dirs: Vec<FatDir> = self
             .fat_dirs
@@ -133,31 +139,33 @@ impl Collector {
             .filter(|d| old(d.offset))
             .collect();
         let fat_sectors: Vec<u64> = self.fat_sectors.into_iter().filter(|&s| old(s)).collect();
-        // An exFAT format leaves the unused part of its FAT as it was, so an old
-        // folder can still sit in front of the new data area, which counts as
-        // in use. Entry sets are checksummed: nothing there passes by chance.
-        let before_data = |off: u64| geometry.is_some_and(|(_, data)| off < data);
+        // An exFAT format leaves the unused part of its FAT as it was, and that
+        // of the clusters of its bitmap and upper-case table, which come before
+        // its root folder. Old folders can still sit there, in space that counts
+        // as in use. Entry sets are checksummed: nothing there passes by chance.
+        let before_root = |off: u64| geometry.as_ref().is_some_and(|g| off < g.root);
         let ex_sets: Vec<ExSet> = self
             .ex_sets
             .into_iter()
-            .filter(|s| old(s.offset) || before_data(s.offset))
+            .filter(|s| old(s.offset) || before_root(s.offset))
             .collect();
 
         let mut out = Out {
             dev: dev.as_ref(),
             total: dev.total_size(),
             live: &live,
+            live_step: geometry.as_ref().map(|g| g.cluster),
             entries: Vec::new(),
         };
         fat_files(
             &mut out,
             fat_dirs,
             &fat_sectors,
-            geometry,
+            layout,
             self.machine_offset,
             cancel,
         );
-        exfat_files(&mut out, ex_sets, geometry, cancel);
+        exfat_files(&mut out, ex_sets, layout, self.machine_offset, cancel);
 
         let mut entries = out.entries;
         for (i, e) in entries.iter_mut().enumerate() {
@@ -174,15 +182,27 @@ impl Collector {
     }
 }
 
-/// The current volume's cluster size and the byte offset of its cluster 2,
-/// when it is FAT32 or exFAT.
-fn current_geometry(dev: &dyn BlockDevice, kind: FileSystemKind) -> Option<(u64, u64)> {
+/// The current volume's layout.
+struct Geometry {
+    cluster: u64,
+    /// The byte offset of cluster 2.
+    data: u64,
+    /// The byte offset of an exFAT root folder; that of `data` on FAT32.
+    root: u64,
+}
+
+/// The current volume's layout, when it is FAT32 or exFAT.
+fn current_geometry(dev: &dyn BlockDevice, kind: FileSystemKind) -> Option<Geometry> {
     let map = match kind {
         FileSystemKind::ExFat => exfat_allocation(dev),
         FileSystemKind::Fat32 => fat32_allocation(dev),
         _ => None,
     }?;
-    Some((map.cluster_size, map.data_offset))
+    Some(Geometry {
+        cluster: map.cluster_size,
+        data: map.data_offset,
+        root: map.root.unwrap_or(map.data_offset),
+    })
 }
 
 /// The own and parent cluster of a FAT sub-folder starting at `slot`.
@@ -426,6 +446,8 @@ struct Out<'a> {
     dev: &'a dyn BlockDevice,
     total: u64,
     live: &'a dyn Fn(u64) -> bool,
+    /// The current volume's cluster size: `live` is asked once for each.
+    live_step: Option<u64>,
     entries: Vec<RecoveredEntry>,
 }
 
@@ -436,10 +458,19 @@ struct OldFile<'a> {
     size: u64,
     modified: i64,
     kind: FileSystemKind,
+    /// Its clusters, when it wasn't stored in one run.
+    chain: Option<GoneChain>,
 }
 
 impl Out<'_> {
-    /// Adds a file stored as one run of clusters from `first`.
+    /// Whether any of the old cluster of `len` bytes at `off` is in use now.
+    fn in_use(&self, off: u64, len: u64) -> bool {
+        let step = self.live_step.map_or(len, |s| s.min(len)).max(512);
+        (off..off + len).step_by(step as usize).any(self.live)
+    }
+
+    /// Adds a file, stored as one run of clusters from `first` unless it comes
+    /// with a chain.
     fn push(&mut self, f: OldFile, (cluster, base): (u64, u64)) {
         let ext = f
             .name
@@ -454,18 +485,31 @@ impl Out<'_> {
             (FileHealth::PartialOrCorrupted, FilePayload::Empty)
         } else {
             let end = (start + clusters * cluster).min(self.total);
-            let reused = (0..clusters.min(4096))
-                .map(|i| start + i * cluster)
-                .take_while(|&o| o < end)
-                .any(self.live);
+            let (runs, reused, short) = match &f.chain {
+                Some(c) => (
+                    clusters_to_byte_runs(&c.clusters, base, cluster),
+                    c.clusters
+                        .iter()
+                        .any(|&c| self.in_use(base + u64::from(c - 2) * cluster, cluster)),
+                    !c.whole || (c.clusters.len() as u64) < clusters,
+                ),
+                None => (
+                    vec![(Some(start), (start + f.size).min(end) - start)],
+                    (0..clusters.min(4096))
+                        .map(|i| start + i * cluster)
+                        .take_while(|&o| o < end)
+                        .any(|o| self.in_use(o, cluster)),
+                    end < start + f.size,
+                ),
+            };
             let head = self
                 .dev
                 .read_at(start, (f.size as usize).min(4096))
                 .unwrap_or_default();
-            let health = if end < start + f.size {
-                FileHealth::PartialOrCorrupted
-            } else if reused {
+            let health = if reused {
                 FileHealth::Overwritten
+            } else if short {
+                FileHealth::PartialOrCorrupted
             } else if !head.is_empty() && head.iter().all(|&b| b == 0) {
                 FileHealth::LikelyTrimmedZero
             } else if starts_like(&ext, &head) == Some(false) {
@@ -477,7 +521,7 @@ impl Out<'_> {
             (
                 health,
                 FilePayload::Extents {
-                    runs: vec![(Some(start), (start + f.size).min(end) - start)],
+                    runs,
                     unit_bytes: 1,
                     file_size: f.size,
                     compressed: false,
@@ -674,6 +718,7 @@ fn fat_files(
                     size: u64::from(u32::from_le_bytes(e[28..32].try_into().unwrap())),
                     modified: local_to_utc(dos_time_to_unix(date, time), None, machine_offset),
                     kind: FileSystemKind::Fat32,
+                    chain: None,
                 },
                 (cluster, base),
             );
@@ -708,13 +753,19 @@ fn fat_path(
 
 // ================================== exFAT ==================================
 
-fn exfat_files(out: &mut Out, sets: Vec<ExSet>, current: Option<(u64, u64)>, cancel: &AtomicBool) {
+fn exfat_files(
+    out: &mut Out,
+    mut sets: Vec<ExSet>,
+    current: Option<(u64, u64)>,
+    machine_offset: i64,
+    cancel: &AtomicBool,
+) {
     if sets.is_empty() {
         return;
     }
     let spots: std::collections::HashSet<u64> = sets.iter().map(|s| s.offset).collect();
     let mut seen_first = std::collections::HashSet::new();
-    let folders: Vec<usize> = (0..sets.len())
+    let mut folders: Vec<usize> = (0..sets.len())
         .filter(|&i| {
             sets[i].is_dir
                 && sets[i].first >= 2
@@ -774,17 +825,59 @@ fn exfat_files(out: &mut Out, sets: Vec<ExSet>, current: Option<(u64, u64)>, can
         return;
     };
     let cluster_of = |off: u64| off.saturating_sub(base) / cluster + 2;
+    // Files and folders that weren't stored in one run are put together from
+    // the old FAT, where it is still there.
+    let count = out.total.saturating_sub(base) / cluster;
+    let fat = old_fat(out.dev, base, cluster, count, &sets, cancel);
+    let gone_chain = |out: &Out, s: &ExSet| {
+        gone_exfat_chain(
+            fat.map(|at| FatLinks::new(out.dev, at)),
+            s.first,
+            count,
+            clusters_for(s.len, cluster, count),
+            &|c| out.in_use(base + u64::from(c - 2) * cluster, cluster),
+        )
+    };
     let set_clusters: std::collections::HashSet<u64> =
         sets.iter().map(|s| cluster_of(s.offset)).collect();
 
     // Each folder's clusters: all of its size when it was stored in one run,
-    // else the ones from its first that hold entry sets, and the rest later.
+    // the ones the old FAT links when all of them are known, else the ones from
+    // its first that hold entry sets, and the rest later.
     let mut owner: HashMap<u64, usize> = HashMap::new();
     let mut unfinished = Vec::new();
-    for &f in &folders {
+    let mut next = 0;
+    while next < folders.len() {
+        let f = folders[next];
+        next += 1;
         let first = u64::from(sets[f].first);
         let need = sets[f].len.div_ceil(cluster).clamp(1, MAX_DIR_CLUSTERS);
         let mut have = 1;
+        if !sets[f].contiguous {
+            // Its clusters may count as in use (see `before_root`): what is
+            // still in them is told by the entry sets' checksums.
+            let chain = gone_exfat_chain(
+                fat.map(|at| FatLinks::new(out.dev, at)),
+                sets[f].first,
+                count,
+                clusters_for(sets[f].len, cluster, count),
+                &|_| false,
+            );
+            if chain.whole {
+                let mut mine = chain.clusters;
+                mine.truncate(MAX_DIR_CLUSTERS as usize);
+                for &c in &mine {
+                    owner.entry(u64::from(c)).or_insert(f);
+                }
+                for s in split_sets(out.dev, &mine, (cluster, base), machine_offset) {
+                    if s.is_dir && s.first >= 2 && s.len > 0 && seen_first.insert(s.first) {
+                        folders.push(sets.len());
+                    }
+                    sets.push(s);
+                }
+                continue;
+            }
+        }
         if sets[f].contiguous {
             have = need;
         } else {
@@ -842,6 +935,7 @@ fn exfat_files(out: &mut Out, sets: Vec<ExSet>, current: Option<(u64, u64)>, can
         if !seen.insert((folder.clone(), s.name.clone(), s.first, s.len)) {
             continue;
         }
+        let chain = (!s.contiguous && s.first >= 2 && s.len > 0).then(|| gone_chain(out, s));
         out.push(
             OldFile {
                 path: join(&folder, &s.name),
@@ -850,10 +944,102 @@ fn exfat_files(out: &mut Out, sets: Vec<ExSet>, current: Option<(u64, u64)>, can
                 size: s.len,
                 modified: s.modified,
                 kind: FileSystemKind::ExFat,
+                chain,
             },
             (cluster, base),
         );
     }
+}
+
+/// The entry sets of a folder in more than one piece that start in one piece
+/// and end in the next, which reading the volume in order doesn't put together.
+fn split_sets(
+    dev: &dyn BlockDevice,
+    clusters: &[u32],
+    (cluster, base): (u64, u64),
+    machine_offset: i64,
+) -> Vec<ExSet> {
+    // The longest set: 19 entries of 32 bytes.
+    let span = cluster.min(19 * 32);
+    let at = |c: u32| base + u64::from(c - 2) * cluster;
+    let mut found = Vec::new();
+    for pair in clusters.windows(2).filter(|p| p[1] != p[0] + 1) {
+        let tail_at = at(pair[0]) + cluster - span;
+        let Ok(mut bytes) = dev.read_at(tail_at, span as usize) else {
+            continue;
+        };
+        if bytes.len() != span as usize {
+            continue;
+        }
+        bytes.extend(dev.read_at(at(pair[1]), span as usize).unwrap_or_default());
+        for i in (0..span as usize).step_by(32) {
+            let ends = i + (usize::from(bytes[i + 1]) + 1) * 32;
+            if bytes[i] & 0x7F == 0x05 && ends > span as usize {
+                found.extend(exfat_set(&bytes[i..], tail_at + i as u64, machine_offset));
+            }
+        }
+    }
+    found
+}
+
+/// How far in front of the old data area its FAT is looked for: enough for 64
+/// million clusters.
+const MAX_FAT_SPAN: u64 = 256 << 20;
+/// The most files and folders whose chains tell the old FAT from others.
+const FAT_PROBES: usize = 64;
+
+/// Where the old exFAT volume's FAT starts, when its links are still there. A
+/// FAT starts with a fixed pair of entries and sits in front of its data area
+/// (`base`); with a new FAT there too, the one with the most links for the old
+/// files is theirs.
+fn old_fat(
+    dev: &dyn BlockDevice,
+    base: u64,
+    cluster: u64,
+    count: u64,
+    sets: &[ExSet],
+    cancel: &AtomicBool,
+) -> Option<u64> {
+    const START: [u8; 8] = [0xF8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+    const CHUNK: u64 = 1 << 20;
+    let probes: Vec<&ExSet> = sets
+        .iter()
+        .filter(|s| !s.contiguous && s.len > cluster)
+        .take(FAT_PROBES)
+        .collect();
+    if probes.is_empty() {
+        return None;
+    }
+    let mut best = None;
+    let mut most = 0;
+    // From a sector boundary, whatever the old data area's own alignment.
+    let mut at = base.saturating_sub(MAX_FAT_SPAN) / 512 * 512;
+    while at < base && !cancel.load(Ordering::Relaxed) {
+        let buf = dev
+            .read_at(at, (base - at).min(CHUNK) as usize)
+            .unwrap_or_default();
+        for (i, sector) in buf.chunks(512).enumerate() {
+            if !sector.starts_with(&START) {
+                continue;
+            }
+            let fat = at + i as u64 * 512;
+            let links: usize = probes
+                .iter()
+                .map(|s| {
+                    let needed = clusters_for(s.len, cluster, count);
+                    follow_fat32_chain(dev, fat, s.first, count, needed)
+                        .len()
+                        .saturating_sub(1)
+                })
+                .sum();
+            if links > most {
+                most = links;
+                best = Some(fat);
+            }
+        }
+        at += CHUNK;
+    }
+    best
 }
 
 /// The path of the exFAT folder holding the entry set at `off`.
@@ -1213,6 +1399,132 @@ mod tests {
         img[at..at + old.len()].copy_from_slice(&old);
         let (_, entries) = run(img, FileSystemKind::ExFat);
         assert_eq!(entries.len(), 3);
+        assert!(entries.iter().any(|e| e.rel_path.ends_with("/c.jpg")));
+    }
+
+    /// `set`, marked as stored in pieces that the FAT links.
+    fn linked(name: &str, attrs: u16, first: u32, len: u64) -> Vec<u8> {
+        let mut b = set(name, attrs, first, len, true);
+        b[33] = 0x01;
+        let mut sum = 0u16;
+        for (i, &x) in b.iter().enumerate() {
+            if i != 2 && i != 3 {
+                sum = sum.rotate_right(1).wrapping_add(u16::from(x));
+            }
+        }
+        b[2..4].copy_from_slice(&sum.to_le_bytes());
+        b
+    }
+
+    fn link(img: &mut [u8], fat: usize, chain: &[u32]) {
+        for (i, &c) in chain.iter().enumerate() {
+            let next = chain.get(i + 1).copied().unwrap_or(0xFFFF_FFFF);
+            let at = fat + c as usize * 4;
+            img[at..at + 4].copy_from_slice(&next.to_le_bytes());
+        }
+    }
+
+    const FAT_START: [u8; 8] = [0xF8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+
+    /// `formatted_exfat` with "movie.mp4" in clusters 40, 41, 60 and 50, whose
+    /// links are in the FAT at byte `fat`.
+    fn formatted_exfat_with_movie(fat: usize) -> (Vec<u8>, Vec<u8>) {
+        let mut img = formatted_exfat();
+        img[fat..fat + 8].copy_from_slice(&FAT_START);
+        at_cluster(&mut img, 20, 6, &linked("movie.mp4", 0x20, 40, 1800));
+        link(&mut img, fat, &[40, 41, 60, 50]);
+        let mut movie = Vec::new();
+        for (i, c) in [40usize, 41, 60, 50].into_iter().enumerate() {
+            let mut piece = vec![i as u8 + 1; 512];
+            if i == 0 {
+                piece[..12].copy_from_slice(b"\0\0\0\x18ftypmp42");
+            }
+            at_cluster(&mut img, c, 0, &piece);
+            movie.extend(piece);
+        }
+        movie.truncate(1800);
+        (img, movie)
+    }
+
+    #[test]
+    fn exfat_files_in_pieces_follow_the_old_fat() {
+        let (img, movie) = formatted_exfat_with_movie(4 * 512);
+        let (dev, entries) = run(img, FileSystemKind::ExFat);
+        let e = find(&entries, "_OldRecords/Folder_20/movie.mp4");
+        assert_eq!(e.health, FileHealth::Intact);
+        assert_eq!(read_entry_bytes(dev.as_ref(), e, 1 << 20).unwrap(), movie);
+    }
+
+    #[test]
+    fn the_old_exfat_fat_is_found_beside_a_new_one() {
+        // Another cluster size puts the new FAT elsewhere: here the current one
+        // is at sector 4 and has no links, the old one starts at sector 8.
+        let (mut img, movie) = formatted_exfat_with_movie(8 * 512);
+        img[4 * 512..4 * 512 + 8].copy_from_slice(&FAT_START);
+        let (dev, entries) = run(img, FileSystemKind::ExFat);
+        let e = find(&entries, "_OldRecords/Folder_20/movie.mp4");
+        assert_eq!(e.health, FileHealth::Intact);
+        assert_eq!(read_entry_bytes(dev.as_ref(), e, 1 << 20).unwrap(), movie);
+    }
+
+    #[test]
+    fn exfat_files_in_pieces_with_lost_links_are_not_called_intact() {
+        // The FAT was wiped: where the later pieces are isn't known.
+        let (mut img, _) = formatted_exfat_with_movie(4 * 512);
+        img[4 * 512 + 40 * 4..4 * 512 + 61 * 4].fill(0);
+        let (_, entries) = run(img, FileSystemKind::ExFat);
+        let e = find(&entries, "_OldRecords/Folder_20/movie.mp4");
+        assert_eq!(e.health, FileHealth::PartialOrCorrupted);
+
+        // A new file took cluster 60, and its link with it.
+        let (mut img, _) = formatted_exfat_with_movie(4 * 512);
+        link(&mut img, 4 * 512, &[60]);
+        img[HEAP + 512 + 58 / 8] |= 1 << (58 % 8);
+        let (_, entries) = run(img, FileSystemKind::ExFat);
+        let e = find(&entries, "_OldRecords/Folder_20/movie.mp4");
+        assert_eq!(e.health, FileHealth::Overwritten);
+    }
+
+    #[test]
+    fn exfat_folders_in_pieces_keep_their_files_and_the_one_across_the_gap() {
+        let mut img = formatted_exfat();
+        let fat = 4 * 512;
+        img[fat..fat + 8].copy_from_slice(&FAT_START);
+        at_cluster(&mut img, 20, 6, &linked("Many", 0x10, 100, 1024));
+        link(&mut img, fat, &[100, 120]);
+        // Five sets of three entries, and one that starts in the last entry of
+        // cluster 100 and goes on in cluster 120.
+        for i in 0..5 {
+            let s = set(&format!("n{i}.txt"), 0x20, 130, 5, true);
+            at_cluster(&mut img, 100, i * 3, &s);
+        }
+        let s = set("across.txt", 0x20, 131, 5, true);
+        at_cluster(&mut img, 100, 15, &s[..32]);
+        at_cluster(&mut img, 120, 0, &s[32..]);
+        at_cluster(&mut img, 120, 2, &set("last.txt", 0x20, 132, 5, true));
+        at_cluster(&mut img, 131, 0, b"hello");
+        let (dev, entries) = run(img, FileSystemKind::ExFat);
+        find(&entries, "_OldRecords/Folder_20/Many/n4.txt");
+        find(&entries, "_OldRecords/Folder_20/Many/last.txt");
+        let across = find(&entries, "_OldRecords/Folder_20/Many/across.txt");
+        assert_eq!(
+            read_entry_bytes(dev.as_ref(), across, 16).unwrap(),
+            b"hello"
+        );
+    }
+
+    #[test]
+    fn exfat_sets_in_the_slack_of_the_new_tables_come_back() {
+        // The new bitmap (cluster 3) only fills the start of its cluster, and
+        // the root folder comes after it.
+        let mut img = formatted_exfat();
+        img.copy_within(HEAP..HEAP + 512, HEAP + 2 * 512);
+        img[HEAP..HEAP + 512].fill(0);
+        img[96..100].copy_from_slice(&4u32.to_le_bytes());
+        img[HEAP + 512] = 0x07;
+        link(&mut img, 4 * 512, &[4]);
+        at_cluster(&mut img, 3, 8, &set("c.jpg", 0x20, 30, 100, true));
+        let (_, entries) = run(img, FileSystemKind::ExFat);
         assert!(entries.iter().any(|e| e.rel_path.ends_with("/c.jpg")));
     }
 

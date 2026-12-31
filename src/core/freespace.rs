@@ -136,6 +136,32 @@ impl AllocMap {
         self.region_at(off).map(|r| r.cluster_size)
     }
 
+    /// Whether any byte of `off..off + len` belongs to a live file or to metadata.
+    pub fn any_used(&self, off: u64, len: u64) -> bool {
+        let end = off.saturating_add(len);
+        let i = self.regions.partition_point(|r| r.end <= off);
+        self.regions[i..]
+            .iter()
+            .take_while(|r| r.start < end)
+            .any(|r| {
+                let Some(bits) = &r.used else {
+                    return true;
+                };
+                let mut c = (off.max(r.start) - r.start) / r.cluster_size;
+                let last = (end.min(r.end) - r.start).div_ceil(r.cluster_size);
+                while c < last {
+                    match bits.get((c / 8) as usize) {
+                        None => return false,
+                        // Eight free clusters at once.
+                        Some(0) => c = (c / 8 + 1) * 8,
+                        Some(b) if (b >> (c % 8)) & 1 == 1 => return true,
+                        Some(_) => c += 1,
+                    }
+                }
+                false
+            })
+    }
+
     /// Whether every byte of `off..off + len` is in use (nothing to scan there).
     pub fn all_used(&self, off: u64, len: u64) -> bool {
         let end = off.saturating_add(len);
@@ -250,5 +276,8 @@ mod tests {
         assert!(!m.all_used(0, 1101));
         assert!(m.all_used(1200, 100));
         assert!(!m.all_used(1200, 101));
+        assert!(m.any_used(999, 2) && m.any_used(1100, 101));
+        assert!(!m.any_used(1100, 100)); // only cluster 1
+        assert!(!m.any_used(1300, 9000)); // to the end and past it
     }
 }

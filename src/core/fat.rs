@@ -552,6 +552,7 @@ fn scan_exfat_dirs(
                         let no_fat_chain = (s_ext[1] & 0x02) != 0;
                         let name_len = s_ext[3] as usize;
                         let first_cluster = u32::from_le_bytes(s_ext[20..24].try_into().unwrap());
+                        let written = u64::from_le_bytes(s_ext[8..16].try_into().unwrap());
                         let data_len = u64::from_le_bytes(s_ext[24..32].try_into().unwrap());
 
                         let mut utf16_chars = Vec::with_capacity(name_len);
@@ -600,7 +601,7 @@ fn scan_exfat_dirs(
                                         &in_use,
                                     )
                                 });
-                                let (health, payload) = build_fat_payload(
+                                let (mut health, payload) = build_fat_payload(
                                     dev.as_ref(),
                                     fat_offset,
                                     cluster_heap_off,
@@ -613,6 +614,11 @@ fn scan_exfat_dirs(
                                     !entry_deleted,
                                     &|chain: &[u32]| chain.iter().any(|&c| in_use(c)),
                                 );
+                                // Space was set aside for it, but not all of it
+                                // was ever written: a copy that was cut off.
+                                if health == FileHealth::Intact && written < data_len {
+                                    health = FileHealth::PartialOrCorrupted;
+                                }
                                 entries.push(RecoveredEntry {
                                     id: next_id,
                                     rel_path,
@@ -1159,6 +1165,7 @@ mod tests {
         img[s] = 0x40;
         img[s + 1] = 0x02; // NoFatChain
         img[s + 3] = 9; // "photo.jpg".len()
+        img[s + 8..s + 16].copy_from_slice(&(EXFAT_PAYLOAD.len() as u64).to_le_bytes());
         img[s + 20..s + 24].copy_from_slice(&5u32.to_le_bytes());
         img[s + 24..s + 32].copy_from_slice(&(EXFAT_PAYLOAD.len() as u64).to_le_bytes());
         // Entry 2: 0x41 deleted Name
@@ -1208,12 +1215,22 @@ mod tests {
         assert_eq!(reused[0].health, FileHealth::Overwritten);
     }
 
+    #[test]
+    fn deleted_exfat_files_never_written_to_the_end_are_not_called_intact() {
+        let mut img = exfat_image(None);
+        let written = 16 * 512 + 32 + 8;
+        img[written..written + 8].copy_from_slice(&3u64.to_le_bytes());
+        let (entries, _) = scan_exfat_image(img);
+        assert_eq!(entries[0].health, FileHealth::PartialOrCorrupted);
+    }
+
     /// `exfat_image` whose deleted file is two and a half clusters, stored in
     /// clusters 5, 9 and 7 as its FAT `links` say.
     fn exfat_image_in_pieces(links: &[(u32, u32)], bitmap: u8) -> Vec<u8> {
         let mut img = exfat_image(Some(bitmap));
         let heap = 16 * 512;
         img[heap + 33] = 0x01; // the FAT is needed
+        img[heap + 40..heap + 48].copy_from_slice(&10_240u64.to_le_bytes());
         img[heap + 56..heap + 64].copy_from_slice(&10_240u64.to_le_bytes());
         for (cluster, fill) in [(5usize, 0x55u8), (9, 0x99), (7, 0x77)] {
             img[heap + (cluster - 2) * 4096..heap + (cluster - 1) * 4096].fill(fill);

@@ -33,7 +33,7 @@ Architecture: amd64
 Depends: libc6 (>= 2.35), libgl1, libxkbcommon0, libxkbcommon-x11-0, libx11-6, libxcursor1, libxi6, libxrandr2
 Recommends: pkexec | policykit-1, libwayland-client0, libwayland-egl1, xdg-desktop-portal
 Installed-Size: $(du -sk "$PKG/usr" | cut -f1)
-Maintainer: Cukkoo12 <https://github.com/Cukkoo12/OpenRecover>
+Maintainer: Cukkoo12 <Cukkoo12@users.noreply.github.com>
 Homepage: https://github.com/Cukkoo12/OpenRecover
 Description: Free, open-source file recovery
  Finds and recovers deleted files from SSDs, hard disks, USB drives, SD cards

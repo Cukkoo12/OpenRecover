@@ -139,6 +139,7 @@ const STAGES: &[&str] = &[
     "NTFS Index",
     "NTFS Journal",
     "Old Records",
+    "Video Pieces",
     "ext4",
     "ext4 Journal",
     "ext4 Inodes",

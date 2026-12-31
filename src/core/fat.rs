@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use crate::core::device::BlockDevice;
+use crate::core::stitch::{self, Volume};
 use crate::core::types::{
     EntrySource, FileCategory, FileHealth, FilePayload, FileSystemKind, RecoveredEntry, ScanEvent,
 };
@@ -163,6 +164,69 @@ fn clusters_for(size: u64, cluster_size: u64, cluster_count: u64) -> usize {
     size.div_ceil(cluster_size).clamp(1, cluster_count + 1) as usize
 }
 
+/// How much of the volume a scan that isn't asked to read all of it may read to
+/// find the pieces of videos.
+const QUICK_STITCH: u64 = 8 << 30;
+
+/// Puts the videos among `entries[i]` for `i` in `which`, FAT32 files whose
+/// links are gone, back together from their own index (see [`crate::core::stitch`]).
+fn stitch_videos(
+    volume: &Volume,
+    entries: &mut [RecoveredEntry],
+    which: &[usize],
+    budget: u64,
+    cancel: &AtomicBool,
+    progress_cb: &mut dyn FnMut(ScanEvent),
+) {
+    let first = |e: &RecoveredEntry| match e.source {
+        EntrySource::Fat32(c) => c,
+        _ => 0,
+    };
+    // Entries for the same file, as after it was moved, are done once.
+    let mut files: Vec<(u32, u64)> = which
+        .iter()
+        .map(|&i| &entries[i])
+        .filter(|e| stitch::is_video(&e.ext) && !matches!(e.payload, FilePayload::Empty))
+        .map(|e| (first(e), e.size))
+        .collect();
+    files.sort_unstable();
+    files.dedup();
+    if files.is_empty() {
+        return;
+    }
+    let found = entries.len();
+    let done = stitch::reassemble(volume, &files, budget, cancel, &mut |fraction, left| {
+        progress_cb(ScanEvent::Progress {
+            stage: "Video Pieces".to_string(),
+            fraction: fraction.min(1.0),
+            found_count: found,
+            detail: format!("{left} videos"),
+        });
+    });
+    for &i in which {
+        let e = &mut entries[i];
+        let Ok(at) = files.binary_search(&(first(e), e.size)) else {
+            continue;
+        };
+        if !stitch::is_video(&e.ext) {
+            continue;
+        }
+        let Some(p) = &done[at] else { continue };
+        if p.whole {
+            e.health = FileHealth::Intact;
+        } else if e.health == FileHealth::Intact {
+            e.health = FileHealth::PartialOrCorrupted;
+        }
+        e.payload = FilePayload::Extents {
+            runs: clusters_to_byte_runs(&p.clusters, volume.base, volume.cluster),
+            unit_bytes: 1,
+            file_size: e.size,
+            compressed: false,
+            compression_unit_bytes: 0,
+        };
+    }
+}
+
 fn clusters_to_byte_runs(
     clusters: &[u32],
     data_offset: u64,
@@ -171,6 +235,8 @@ fn clusters_to_byte_runs(
     let mut runs: Vec<(Option<u64>, u64)> = Vec::new();
     for &c in clusters {
         if c < 2 {
+            // Off the volume: nothing to read, but what follows keeps its place.
+            runs.push((None, cluster_size));
             continue;
         }
         let byte_off = data_offset + ((c - 2) as u64) * cluster_size;
@@ -917,6 +983,8 @@ fn scan_fat32_dirs(
     let mut visited_dirs: HashSet<u32> = HashSet::new();
     let mut queue: Vec<(u32, bool, String)> = vec![(root_clus, false, String::new())];
     let mut next_id = 1u64;
+    let mut starts: HashSet<u32> = HashSet::new();
+    let mut unplaced = Vec::new();
 
     while let Some((dir_clus, parent_deleted, prefix)) = queue.pop() {
         if cancel.load(Ordering::Relaxed) {
@@ -954,6 +1022,7 @@ fn scan_fat32_dirs(
             let modified_unix =
                 local_to_utc(dos_time_to_unix(mod_date, mod_time), None, machine_offset);
             let is_dir = (attr & 0x10) != 0;
+            starts.insert(first_cluster);
 
             let rel_path = if prefix.is_empty() {
                 name.clone()
@@ -986,6 +1055,9 @@ fn scan_fat32_dirs(
                     // FAT32 clears a deleted file's FAT links; a non-zero entry means reuse.
                     &|chain: &[u32]| fat32_any_in_use(dev.as_ref(), fat_offset, chain),
                 );
+                if is_deleted && file_size > cluster_size {
+                    unplaced.push(entries.len());
+                }
                 entries.push(RecoveredEntry {
                     id: next_id,
                     rel_path,
@@ -1009,6 +1081,26 @@ fn scan_fat32_dirs(
             detail: format!("{} dirs", visited_dirs.len()),
         });
     }
+
+    let volume = Volume {
+        dev: dev.as_ref(),
+        base: data_offset,
+        cluster: cluster_size,
+        count: cluster_count,
+        in_use: &|off, _| {
+            let c = (off - data_offset) / cluster_size + 2;
+            fat32_any_in_use(dev.as_ref(), fat_offset, &[c as u32])
+        },
+        starts: &starts,
+    };
+    stitch_videos(
+        &volume,
+        &mut entries,
+        &unplaced,
+        QUICK_STITCH,
+        cancel,
+        progress_cb,
+    );
 
     if entries.is_empty() {
         warnings.push("No deleted FAT32 directory entries found; try Deep Carving.".to_string());

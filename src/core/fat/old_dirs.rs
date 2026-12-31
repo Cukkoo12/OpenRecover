@@ -129,6 +129,7 @@ impl Collector {
         dev: &Arc<dyn BlockDevice>,
         kind: FileSystemKind,
         cancel: &AtomicBool,
+        progress_cb: &mut dyn FnMut(ScanEvent),
     ) -> (Vec<RecoveredEntry>, Vec<String>) {
         let in_current = |off: u64| {
             let i = self.current.partition_point(|r| r.0 <= off);
@@ -171,6 +172,7 @@ impl Collector {
             layout,
             self.machine_offset,
             cancel,
+            progress_cb,
         );
         exfat_files(&mut out, ex_sets, layout, self.machine_offset, cancel);
 
@@ -568,6 +570,7 @@ fn fat_files(
     current: Option<(u64, u64)>,
     machine_offset: i64,
     cancel: &AtomicBool,
+    progress_cb: &mut dyn FnMut(ScanEvent),
 ) {
     // Each folder says which cluster it is: those that agree give the layout.
     let mut votes: HashMap<(u64, u64), usize> = HashMap::new();
@@ -772,6 +775,7 @@ fn fat_files(
         (None, crossed)
     };
 
+    let mut unplaced = Vec::new();
     for (c, orphan_name, bytes) in &listed {
         if cancel.load(Ordering::Relaxed) {
             return;
@@ -788,6 +792,9 @@ fn fat_files(
             let date = u16::from_le_bytes([e[24], e[25]]);
             let (first, size) = (first_cluster(e), file_size(e));
             let (chain, doubtful) = place(first, size, e[0] == 0xE5);
+            if size > cluster && chain.as_ref().is_none_or(|c| !c.whole) {
+                unplaced.push(out.entries.len());
+            }
             out.push(
                 OldFile {
                     path: join(&folder, &name),
@@ -803,6 +810,25 @@ fn fat_files(
             );
         }
     }
+    // Videos whose links are gone say themselves where their pieces are.
+    let starts = begins.iter().map(|b| b.0).collect();
+    let volume = Volume {
+        dev,
+        base,
+        cluster,
+        count,
+        in_use,
+        starts: &starts,
+    };
+    let budget = count.saturating_mul(cluster).saturating_mul(3);
+    stitch_videos(
+        &volume,
+        &mut out.entries,
+        &unplaced,
+        budget,
+        cancel,
+        progress_cb,
+    );
 }
 
 fn file_size(e: &[u8]) -> u64 {
@@ -1289,7 +1315,7 @@ mod tests {
         let half = all.len() / 2;
         c.feed(0, &all, half);
         c.feed(half as u64, &all[half..], all.len() - half);
-        let (entries, warnings) = c.finish(&dev, kind, &AtomicBool::new(false));
+        let (entries, warnings) = c.finish(&dev, kind, &AtomicBool::new(false), &mut |_| {});
         if !entries.is_empty() {
             assert!(
                 warnings[0].starts_with("Old file records: "),
@@ -1498,6 +1524,8 @@ mod tests {
         for c in [82usize, 99, 110] {
             let at = DATA + (c - 2) * CL;
             img[at..at + 12].copy_from_slice(b"\0\0\0\x18ftypmp42");
+            // Nothing else in it: 1000 unused bytes.
+            img[at + 24..at + 32].copy_from_slice(b"\0\0\x03\xE8free");
         }
         let fat = 2 * 512;
         img[fat..fat + 8].copy_from_slice(&[0xF8, 0xFF, 0xFF, 0x0F, 0xFF, 0xFF, 0xFF, 0x0F]);
@@ -1532,6 +1560,47 @@ mod tests {
         let get = |n: &str| find(&entries, &format!("_OldRecords/Folder_10/{n}"));
         assert_eq!(get("MOVIE.MP4").health, FileHealth::PartialOrCorrupted);
         assert_eq!(get("NEXT.MP4").health, FileHealth::Intact);
+    }
+
+    /// `formatted_fat32` with a video in two pieces and no links to them: listed
+    /// in the root folder, deleted, and in the old folder.
+    fn fat32_with_video() -> (Vec<u8>, Vec<u8>) {
+        let mut img = formatted_fat32();
+        let video = crate::core::stitch::tests::video(9, 400, true, false);
+        for (piece, c) in video.chunks(CL).zip((200..230).chain(400..)) {
+            let at = DATA + (c - 2) * CL;
+            img[at..at + piece.len()].copy_from_slice(piece);
+        }
+        let size = video.len() as u32;
+        put(&mut img, 2, 0, &sfn(b"\xE5ILM    MP4", 0x20, 200, size));
+        put(&mut img, 60, 1, &sfn(b"FILM    MP4", 0x20, 200, size));
+        (img, video)
+    }
+
+    #[test]
+    fn fat32_videos_without_links_are_put_back_together() {
+        let (img, video) = fat32_with_video();
+        let (dev, entries) = run(img, FileSystemKind::Fat32);
+        let e = find(&entries, "_OldRecords/Folder_10/FILM.MP4");
+        assert_eq!(e.health, FileHealth::Intact);
+        assert!(read_entry_bytes(dev.as_ref(), e, 1 << 20).unwrap() == video);
+
+        let (entries, _) = scan_fat32(&dev, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        let e = entries.iter().find(|e| e.ext == "mp4").unwrap();
+        assert_eq!(e.health, FileHealth::Intact);
+        assert!(read_entry_bytes(dev.as_ref(), e, 1 << 20).unwrap() == video);
+    }
+
+    #[test]
+    fn fat32_videos_with_a_lost_piece_are_not_called_intact() {
+        let (mut img, _) = fat32_with_video();
+        img[DATA + 398 * CL..].fill(0);
+        let (dev, entries) = run(img, FileSystemKind::Fat32);
+        let e = find(&entries, "_OldRecords/Folder_10/FILM.MP4");
+        assert_eq!(e.health, FileHealth::PartialOrCorrupted);
+        let (entries, _) = scan_fat32(&dev, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        let e = entries.iter().find(|e| e.ext == "mp4").unwrap();
+        assert_eq!(e.health, FileHealth::PartialOrCorrupted);
     }
 
     // --------------------------------- exFAT ---------------------------------

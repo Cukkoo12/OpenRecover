@@ -235,6 +235,15 @@ impl Lang {
                 fr: "Recherche d’anciens enregistrements",
                 ru: "Поиск старых записей о файлах",
             ),
+            "Video Pieces" => t!(self;
+                en: "Looking for Pieces of Videos",
+                tr: "Videoların Parçaları Aranıyor",
+                de: "Videoteile werden gesucht",
+                es: "Buscando partes de los vídeos",
+                pt: "Procurando partes dos vídeos",
+                fr: "Recherche des morceaux de vidéos",
+                ru: "Поиск частей видео",
+            ),
             "NTFS Journal" => t!(self;
                 en: "Reading NTFS Journals",
                 tr: "NTFS Günlükleri Okunuyor",

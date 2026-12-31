@@ -20,6 +20,7 @@ pub mod refs;
 pub mod resume;
 pub mod session;
 pub mod shadow;
+pub mod stitch;
 pub mod types;
 pub mod verify;
 
@@ -229,7 +230,7 @@ fn scan_volume(
         }
         Err(e) => warnings.push(format!("Old file records scan note: {e}")),
     }
-    let (mut old, mut notes) = folders.finish(dev, kind, cancel);
+    let (mut old, mut notes) = folders.finish(dev, kind, cancel, progress_cb);
     entries.append(&mut old);
     warnings.append(&mut notes);
     Some(Ok((entries, warnings)))

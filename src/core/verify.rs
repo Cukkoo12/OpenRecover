@@ -8,6 +8,8 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
+use crate::core::stitch;
+
 // ================================== SHA-256 ==================================
 
 const K: [u32; 64] = [
@@ -506,12 +508,13 @@ fn check_zip(path: &Path) -> Result<bool, String> {
 }
 
 /// MP4 / MOV: the top-level boxes must chain to the end of the file and
-/// include the `moov` index without which players refuse the file.
+/// include the `moov` index without which players refuse the file. H.264 and
+/// H.265 frames have to be where the index says.
 fn check_isobmff(path: &Path) -> Result<bool, String> {
     let mut f = File::open(path).map_err(io_err)?;
     let len = f.metadata().map_err(io_err)?.len();
     let mut pos = 0u64;
-    let mut has_moov = false;
+    let mut moov = None;
     while pos + 8 <= len {
         let h = read_at(&mut f, pos, (len - pos).min(16) as usize)?;
         let mut size = u32::from_be_bytes(h[..4].try_into().unwrap()) as u64;
@@ -534,7 +537,7 @@ fn check_isobmff(path: &Path) -> Result<bool, String> {
             return bad(format!("damaged box at offset {}", pos));
         }
         if kind == b"moov" {
-            has_moov = true;
+            moov = Some((pos + 8, size - 8));
         }
         if pos + size > len {
             return bad(format!(
@@ -544,8 +547,23 @@ fn check_isobmff(path: &Path) -> Result<bool, String> {
         }
         pos += size;
     }
-    if !has_moov {
+    let Some((at, size)) = moov else {
         return bad("no 'moov' index (players cannot open it)");
+    };
+    if size > 64 << 20 {
+        return Ok(true);
+    }
+    let index = read_at(&mut f, at, size as usize)?;
+    let mut f = io::BufReader::with_capacity(256 * 1024, f);
+    let mut now = f.stream_position().map_err(io_err)?;
+    let mut read = |off: u64, out: &mut [u8]| {
+        // A short way on, this stays in the buffer.
+        let ok = f.seek_relative(off as i64 - now as i64).is_ok() && f.read_exact(out).is_ok();
+        now = off + out.len() as u64;
+        ok
+    };
+    if let Some(Some(at)) = stitch::first_misfit(&index, len, &mut read) {
+        return bad(format!("damaged video data at {}%", at * 100 / len.max(1)));
     }
     Ok(true)
 }
@@ -723,6 +741,13 @@ mod tests {
         }
         let t = tmp("ok.mp4", &mp4);
         assert_eq!(verify_file(&t.0, "mp4"), Verdict::Ok);
+        let film = crate::core::stitch::tests::video(1, 200, false, false);
+        let t = tmp("film.mp4", &film);
+        assert_eq!(verify_file(&t.0, "mp4"), Verdict::Ok);
+        let mut broken = film.clone();
+        broken[film.len() / 2..][..600].fill(0x55);
+        let t = tmp("broken.mp4", &broken);
+        assert!(matches!(verify_file(&t.0, "mp4"), Verdict::Bad(_)));
         let t = tmp("cut.mp4", &mp4[..mp4.len() - 10]);
         assert!(matches!(verify_file(&t.0, "mp4"), Verdict::Bad(_)));
 

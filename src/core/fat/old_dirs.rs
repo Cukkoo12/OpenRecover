@@ -14,17 +14,18 @@
 //! - exFAT entry sets (file, stream extension and name entries), which carry a
 //!   checksum. A folder's set says where its own entries start.
 //!
-//! On FAT32 the old FAT is gone, so a folder's later clusters are matched to it
-//! by position: each one goes to the unfinished folder that ends closest before
-//! it, as files are mostly written forwards. Each file is read as one run of
-//! clusters from its first one, the way most files on a card or stick are
-//! stored; files whose start doesn't look like their type are marked as
-//! possibly damaged.
+//! A FAT32 format clears the FATs, so a folder's later clusters are matched to
+//! it by position: each one goes to the unfinished folder that ends closest
+//! before it, as files are mostly written forwards. Each file is read as one run
+//! of clusters from its first one, the way most files on a card or stick are
+//! stored; files whose start doesn't look like their type, or whose run goes
+//! over the start of another, are marked as possibly damaged.
 //!
-//! An exFAT quick format leaves the old FAT's links where they were, even when
-//! the new clusters have another size. Files and folders whose entry says they
-//! need the FAT are put together from it (see [`old_fat`]); where a link is
-//! lost, the rest is guessed as above and the file marked as possibly damaged.
+//! An exFAT quick format leaves the links of the old FAT where they were, that
+//! of an exFAT volume (even when the new clusters have another size) as well as
+//! those of a FAT32 one. Files and folders are put together from it (see
+//! [`old_fat`]); where a link is lost, the rest is guessed as above and the file
+//! marked as possibly damaged.
 //!
 //! Names of the folders that sat in the old root are lost with it: those come
 //! back as `Folder_<cluster>`.
@@ -468,6 +469,8 @@ struct OldFile<'a> {
     kind: FileSystemKind,
     /// Its clusters, when it wasn't stored in one run.
     chain: Option<GoneChain>,
+    /// Something says that it isn't whole, or not where it is taken to be.
+    doubtful: bool,
 }
 
 impl Out<'_> {
@@ -507,7 +510,7 @@ impl Out<'_> {
                 .unwrap_or_default();
             let health = if reused {
                 FileHealth::Overwritten
-            } else if short {
+            } else if short || f.doubtful {
                 FileHealth::PartialOrCorrupted
             } else if !head.is_empty() && head.iter().all(|&b| b == 0) {
                 FileHealth::LikelyTrimmedZero
@@ -612,14 +615,44 @@ fn fat_files(
     let mut starts: Vec<u32> = by_cluster.keys().copied().collect();
     starts.sort_unstable();
 
-    // Each folder's clusters: its first one and the ones right behind it that
-    // go on with its entries.
+    // The old FAT, when it is still there: told by the files in a few folders,
+    // and in loose sectors, which may be all there is of the root folder.
+    let count = out.total.saturating_sub(base) / cluster;
+    let mut probes = Vec::new();
+    let some_folders = starts.iter().take(VOTERS).map(|&c| read(u64::from(c)));
+    let some_sectors = sectors
+        .iter()
+        .take(VOTE_SPOTS)
+        .map(|&s| dev.read_at(s, 512).unwrap_or_default());
+    for bytes in some_folders.chain(some_sectors) {
+        for (e, _) in fat_dir_entries(&bytes) {
+            let size = file_size(e);
+            if e[0] != 0xE5 && e[11] & 0x10 == 0 && size > cluster {
+                probes.push((first_cluster(e), size));
+            }
+        }
+        if probes.len() >= FAT_PROBES {
+            break;
+        }
+    }
+    let mut links = old_fat(dev, (cluster, base), count, &probes, cancel)
+        .map(|at| (at, FatLinks::new(dev, at)));
+
+    // Each folder's clusters: those the old FAT links, else its first one and
+    // the ones right behind it that go on with its entries.
     let mut folders: Vec<Vec<u64>> = Vec::new();
     let mut owned: std::collections::HashSet<u64> = std::collections::HashSet::new();
     let mut unfinished = Vec::new();
     for &c in &starts {
         if cancel.load(Ordering::Relaxed) {
             return;
+        }
+        if let Some((_, links)) = &mut links {
+            if let Some(mine) = linked_folder(links, c, count) {
+                owned.extend(mine.iter().copied());
+                folders.push(mine);
+                continue;
+            }
         }
         let c = u64::from(c);
         let mut mine = vec![c];
@@ -695,6 +728,50 @@ fn fat_files(
     }
     let mut paths: HashMap<u32, String> = HashMap::new();
 
+    // Where files and folders start, which their entries tell for sure:
+    // (cluster, deleted).
+    let mut begins: Vec<(u32, bool)> = starts.iter().map(|&c| (c, false)).collect();
+    for (_, _, bytes) in &listed {
+        for (e, _) in fat_dir_entries(bytes) {
+            if e[11] & 0x10 == 0 && file_size(e) > 0 {
+                begins.push((first_cluster(e), e[0] == 0xE5));
+            }
+        }
+    }
+    begins.sort_unstable();
+    // The clusters of a file, unless it is taken to be one run, and whether that
+    // is doubtful.
+    let in_use = out.in_use;
+    let mut place = |first: u32, size: u64, deleted: bool| {
+        let needed = clusters_for(size, cluster, count);
+        if first < 2 || needed <= 1 {
+            return (None, false);
+        }
+        if let Some((fat, links)) = &mut links {
+            // Deleting a file clears its links.
+            if links.get(first).is_some_and(|n| n != 0) {
+                let chain =
+                    gone_chain(Some(FatLinks::new(dev, *fat)), first, count, needed, &|c| {
+                        in_use(at(u64::from(c)), cluster)
+                    });
+                return (Some(chain), false);
+            }
+            // Clusters in the run that belonged to other files.
+            let last = u64::from(first) + needed as u64;
+            if (u64::from(first)..last.min(count + 2))
+                .any(|c| links.get(c as u32).is_some_and(|n| n != 0))
+            {
+                return (None, true);
+            }
+        }
+        let from = begins.partition_point(|b| b.0 <= first);
+        let crossed = begins[from..]
+            .iter()
+            .take_while(|b| u64::from(b.0 - first) < needed as u64)
+            .any(|b| deleted || !b.1);
+        (None, crossed)
+    };
+
     for (c, orphan_name, bytes) in &listed {
         if cancel.load(Ordering::Relaxed) {
             return;
@@ -709,19 +786,45 @@ fn fat_files(
             }
             let time = u16::from_le_bytes([e[22], e[23]]);
             let date = u16::from_le_bytes([e[24], e[25]]);
+            let (first, size) = (first_cluster(e), file_size(e));
+            let (chain, doubtful) = place(first, size, e[0] == 0xE5);
             out.push(
                 OldFile {
                     path: join(&folder, &name),
                     name: &name,
-                    first: first_cluster(e),
-                    size: u64::from(u32::from_le_bytes(e[28..32].try_into().unwrap())),
+                    first,
+                    size,
                     modified: local_to_utc(dos_time_to_unix(date, time), None, machine_offset),
                     kind: FileSystemKind::Fat32,
-                    chain: None,
+                    chain,
+                    doubtful,
                 },
                 (cluster, base),
             );
         }
+    }
+}
+
+fn file_size(e: &[u8]) -> u64 {
+    u64::from(u32::from_le_bytes(e[28..32].try_into().unwrap()))
+}
+
+/// The clusters of the FAT32 folder that starts at `first`, when the old FAT
+/// links them all.
+fn linked_folder(links: &mut FatLinks, first: u32, count: u64) -> Option<Vec<u64>> {
+    let mut clusters = vec![u64::from(first)];
+    let mut cur = first;
+    loop {
+        let next = links.get(cur)?;
+        if next >= END_OF_CHAIN {
+            return Some(clusters);
+        }
+        let valid = next >= 2 && u64::from(next) < count + 2;
+        if !valid || clusters.len() as u64 >= MAX_DIR_CLUSTERS {
+            return None;
+        }
+        clusters.push(u64::from(next));
+        cur = next;
     }
 }
 
@@ -827,9 +930,15 @@ fn exfat_files(
     // Files and folders that weren't stored in one run are put together from
     // the old FAT, where it is still there.
     let count = out.total.saturating_sub(base) / cluster;
-    let fat = old_fat(out.dev, base, cluster, count, &sets, cancel);
-    let gone_chain = |out: &Out, s: &ExSet| {
-        gone_exfat_chain(
+    let probes: Vec<(u32, u64)> = sets
+        .iter()
+        .filter(|s| !s.contiguous && s.len > cluster)
+        .map(|s| (s.first, s.len))
+        .take(FAT_PROBES)
+        .collect();
+    let fat = old_fat(out.dev, (cluster, base), count, &probes, cancel);
+    let chain_of = |out: &Out, s: &ExSet| {
+        gone_chain(
             fat.map(|at| FatLinks::new(out.dev, at)),
             s.first,
             count,
@@ -855,7 +964,7 @@ fn exfat_files(
         if !sets[f].contiguous {
             // Its clusters may count as in use (see `before_root`): what is
             // still in them is told by the entry sets' checksums.
-            let chain = gone_exfat_chain(
+            let chain = gone_chain(
                 fat.map(|at| FatLinks::new(out.dev, at)),
                 sets[f].first,
                 count,
@@ -935,7 +1044,7 @@ fn exfat_files(
         if !seen.insert((folder.clone(), s.name.clone(), s.first, s.len)) {
             continue;
         }
-        let chain = (!s.contiguous && s.first >= 2 && s.len > 0).then(|| gone_chain(out, s));
+        let chain = (!s.contiguous && s.first >= 2 && s.len > 0).then(|| chain_of(out, s));
         let place_known = chain.as_ref().is_none_or(|c| c.whole);
         out.push(
             OldFile {
@@ -946,15 +1055,12 @@ fn exfat_files(
                 modified: s.modified,
                 kind: FileSystemKind::ExFat,
                 chain,
+                // Space was set aside for it, but not all of it was ever
+                // written: a copy or download that was cut off.
+                doubtful: s.written < s.len,
             },
             (cluster, base),
         );
-        let entry = out.entries.last_mut().unwrap();
-        if entry.health == FileHealth::Intact && s.written < s.len {
-            // Space was set aside for it, but not all of it was ever written:
-            // a copy or download that was cut off.
-            entry.health = FileHealth::PartialOrCorrupted;
-        }
         if place_known {
             claims.push(Claim {
                 entry: out.entries.len() - 1,
@@ -1064,25 +1170,28 @@ const MAX_FAT_SPAN: u64 = 256 << 20;
 /// The most files and folders whose chains tell the old FAT from others.
 const FAT_PROBES: usize = 64;
 
-/// Where the old exFAT volume's FAT starts, when its links are still there. A
-/// FAT starts with a fixed pair of entries and sits in front of its data area
-/// (`base`); with a new FAT there too, the one with the most links for the old
-/// files is theirs.
+/// Where the old volume's FAT starts, when its links are still there. A FAT
+/// starts with a fixed pair of entries and sits in front of its data area
+/// (`base`); with a new FAT there too, or a second copy, the one with the most
+/// links for some old files (`probes`: first cluster and size) is taken.
 fn old_fat(
     dev: &dyn BlockDevice,
-    base: u64,
-    cluster: u64,
+    (cluster, base): (u64, u64),
     count: u64,
-    sets: &[ExSet],
+    probes: &[(u32, u64)],
     cancel: &AtomicBool,
 ) -> Option<u64> {
-    const START: [u8; 8] = [0xF8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
     const CHUNK: u64 = 1 << 20;
-    let probes: Vec<&ExSet> = sets
-        .iter()
-        .filter(|s| !s.contiguous && s.len > cluster)
-        .take(FAT_PROBES)
-        .collect();
+    // The top four bits of a FAT32 entry are undefined, and the two below them
+    // in the second one tell whether the volume was cleanly removed.
+    let starts_fat = |b: &[u8]| {
+        b.len() >= 8
+            && b[0] == 0xF8
+            && b[1..3] == [0xFF; 2]
+            && b[3] & 0x0F == 0x0F
+            && b[4..7] == [0xFF; 3]
+            && b[7] & 0x03 == 0x03
+    };
     if probes.is_empty() {
         return None;
     }
@@ -1095,15 +1204,15 @@ fn old_fat(
             .read_at(at, (base - at).min(CHUNK) as usize)
             .unwrap_or_default();
         for (i, sector) in buf.chunks(512).enumerate() {
-            if !sector.starts_with(&START) {
+            if !starts_fat(sector) {
                 continue;
             }
             let fat = at + i as u64 * 512;
             let links: usize = probes
                 .iter()
-                .map(|s| {
-                    let needed = clusters_for(s.len, cluster, count);
-                    follow_fat32_chain(dev, fat, s.first, count, needed)
+                .map(|&(first, size)| {
+                    let needed = clusters_for(size, cluster, count);
+                    follow_fat32_chain(dev, fat, first, count, needed)
                         .len()
                         .saturating_sub(1)
                 })
@@ -1365,6 +1474,64 @@ mod tests {
             read_entry_bytes(dev.as_ref(), pic, 8).unwrap(),
             b"\x89PNG\r\n\x1a\n"
         );
+    }
+
+    /// `formatted_fat32` after an exFAT format, which leaves the old FAT, with
+    /// more files: "MOVIE.MP4" in clusters 80, 81, 100 and 90, "NEXT.MP4" in 82
+    /// and 83, and two deleted ones, at 99 (in the movie's way) and 110.
+    fn fat32_then_exfat() -> (Vec<u8>, Vec<u8>) {
+        let mut img = formatted_fat32();
+        put(&mut img, 60, 1, &sfn(b"MOVIE   MP4", 0x20, 80, 1800));
+        put(&mut img, 60, 2, &sfn(b"NEXT    MP4", 0x20, 82, 1024));
+        put(&mut img, 60, 3, &sfn(b"\xE5ONE    MP4", 0x20, 99, 1024));
+        put(&mut img, 60, 4, &sfn(b"\xE5LAST   MP4", 0x20, 110, 1024));
+        let mut movie = Vec::new();
+        for (i, c) in [80usize, 81, 100, 90].into_iter().enumerate() {
+            let mut piece = vec![i as u8 + 1; 512];
+            if i == 0 {
+                piece[..12].copy_from_slice(b"\0\0\0\x18ftypmp42");
+            }
+            img[DATA + (c - 2) * CL..DATA + (c - 1) * CL].copy_from_slice(&piece);
+            movie.extend(piece);
+        }
+        movie.truncate(1800);
+        for c in [82usize, 99, 110] {
+            let at = DATA + (c - 2) * CL;
+            img[at..at + 12].copy_from_slice(b"\0\0\0\x18ftypmp42");
+        }
+        let fat = 2 * 512;
+        img[fat..fat + 8].copy_from_slice(&[0xF8, 0xFF, 0xFF, 0x0F, 0xFF, 0xFF, 0xFF, 0x0F]);
+        for chain in [&[80, 81, 100, 90][..], &[82, 83], &[10, 60], &[40], &[2]] {
+            link(&mut img, fat, chain);
+        }
+        img[..512].fill(0);
+        img[3..11].copy_from_slice(b"EXFAT   ");
+        (img, movie)
+    }
+
+    #[test]
+    fn fat32_files_in_pieces_follow_the_fat_an_exfat_format_left() {
+        let (img, movie) = fat32_then_exfat();
+        let (dev, entries) = run(img, FileSystemKind::ExFat);
+        let get = |n: &str| find(&entries, &format!("_OldRecords/Folder_10/{n}"));
+        let e = get("MOVIE.MP4");
+        assert_eq!(e.health, FileHealth::Intact);
+        assert_eq!(read_entry_bytes(dev.as_ref(), e, 1 << 20).unwrap(), movie);
+        assert_eq!(get("NEXT.MP4").health, FileHealth::Intact);
+        // Deleted ones have no links: this one's run goes over the movie's.
+        assert_eq!(get("_ONE.MP4").health, FileHealth::PartialOrCorrupted);
+        assert_eq!(get("_LAST.MP4").health, FileHealth::Intact);
+    }
+
+    #[test]
+    fn fat32_files_that_run_into_another_are_not_called_intact() {
+        // No links left: the movie is read as one run, over NEXT.MP4's start.
+        let (mut img, _) = fat32_then_exfat();
+        img[2 * 512..10 * 512].fill(0);
+        let (_, entries) = run(img, FileSystemKind::ExFat);
+        let get = |n: &str| find(&entries, &format!("_OldRecords/Folder_10/{n}"));
+        assert_eq!(get("MOVIE.MP4").health, FileHealth::PartialOrCorrupted);
+        assert_eq!(get("NEXT.MP4").health, FileHealth::Intact);
     }
 
     // --------------------------------- exFAT ---------------------------------

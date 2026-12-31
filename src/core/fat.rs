@@ -87,12 +87,12 @@ struct GoneChain {
     whole: bool,
 }
 
-/// Where a deleted exFAT file, or one from before a format, was stored when its
-/// entry says it needs the FAT (it isn't one run of clusters). exFAT marks free
-/// clusters in its bitmap only: neither deleting nor a quick format clears
-/// their FAT links. From the first link that is lost, or that belongs to a
-/// newer file (`in_use`), the rest is taken to follow in one run.
-fn gone_exfat_chain(
+/// Where a deleted exFAT file that isn't one run of clusters was stored, or a
+/// file from before a format. exFAT marks free clusters in its bitmap only:
+/// neither deleting nor a quick format clears their FAT links, nor those of a
+/// FAT32 volume that was there before. From the first link that is lost, or that
+/// belongs to a newer file (`in_use`), the rest is taken to follow in one run.
+fn gone_chain(
     mut links: Option<FatLinks>,
     first: u32,
     cluster_count: u64,
@@ -593,7 +593,7 @@ fn scan_exfat_dirs(
                                     .unwrap_or("")
                                     .to_ascii_lowercase();
                                 let gone = (entry_deleted && !no_fat_chain).then(|| {
-                                    gone_exfat_chain(
+                                    gone_chain(
                                         Some(FatLinks::new(dev.as_ref(), fat_offset)),
                                         first_cluster,
                                         cluster_count,

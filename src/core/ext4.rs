@@ -2003,7 +2003,7 @@ impl<'f, 'd> Scan<'f, 'd> {
         let rel = join_path(dir_path, &d.name);
         if d.ino == 0 {
             // The inode number was cleared with the entry: nothing to follow.
-            if d.ftype != 2 {
+            if d.ftype != 2 && self.index_names {
                 self.name_only(rel, 0, 0, 0);
             }
             return;

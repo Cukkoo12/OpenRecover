@@ -242,3 +242,20 @@ fn garbage_is_not_taken_for_records() {
     assert_eq!(found.count(), 0);
     assert!(!is_leaf_node(&n));
 }
+
+#[test]
+fn without_the_allocation_map_nothing_is_called_overwritten() {
+    let live = [folder(1, "Mac", 2)];
+    let freed = [file(2, "a.bin", 41, 4096, &[(24, 1)])];
+    let mut img = volume(&live, &freed, false);
+    // The allocation file is said to lie past the end of the volume.
+    img[1024 + 128..1024 + 132].copy_from_slice(&5000u32.to_be_bytes());
+    let dev: Arc<dyn BlockDevice> = Arc::new(MemDev(img));
+    let (entries, warnings) = scan_hfs(&dev, false, &AtomicBool::new(false), &mut |_| {}).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].health, FileHealth::Intact);
+    assert!(
+        warnings.iter().any(|w| w.contains("allocation map")),
+        "{warnings:?}"
+    );
+}

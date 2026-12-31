@@ -756,11 +756,14 @@ pub fn scan_hfs(
     }
 
     let alloc = vol.allocation();
+    if alloc.is_none() {
+        warnings.push("HFS+: the allocation map could not be read; deleted files are not checked for being overwritten".to_string());
+    }
     let in_use = |b: u64| {
-        alloc
-            .as_ref()
-            .and_then(|a| a.get((b / 8) as usize))
-            .is_none_or(|v| v & (0x80 >> (b % 8)) != 0)
+        alloc.as_ref().is_some_and(|a| {
+            a.get((b / 8) as usize)
+                .is_none_or(|v| v & (0x80 >> (b % 8)) != 0)
+        })
     };
     let journal_names = [".journal", ".journal_info_block"];
     let mut entries = Vec::new();

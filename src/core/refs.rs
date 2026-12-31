@@ -127,7 +127,7 @@ impl Volume<'_> {
     fn physical(&self, block: u64) -> Option<u64> {
         let shift = self.per_container.trailing_zeros() + 1;
         let start = self.containers.get(&(block >> shift))?;
-        let at = start + (block & (self.per_container - 1));
+        let at = start.checked_add(block & (self.per_container - 1))?;
         (at < self.clusters).then_some(at)
     }
 
@@ -158,7 +158,7 @@ impl Volume<'_> {
 
     /// A page at consecutive clusters from `first`.
     fn page_from(&self, first: u64, signature: &[u8]) -> Option<Vec<u8>> {
-        let blocks = [first, first + 1, first + 2, first + 3];
+        let blocks = [0, 1, 2, 3].map(|i| first.saturating_add(i));
         let (buf, _) = self.page(blocks, false)?;
         buf.starts_with(signature).then_some(buf)
     }
@@ -305,7 +305,7 @@ fn run_list(
     vol: &Volume,
     a: &[u8],
     base: usize,
-    depth: usize,
+    seen: &mut Vec<u64>,
     out: &mut Vec<(u64, u64, u64)>,
 ) -> bool {
     let Some(n) = node(a, base) else { return false };
@@ -316,7 +316,11 @@ fn run_list(
                 .and_then(|(_, v)| block_ref(v, 0))
                 .and_then(|b| vol.page(b, true));
             whole &= match page {
-                Some((p, _)) if depth < 8 => run_list(vol, &p, PAGE_HEADER, depth + 1, out),
+                // A page seen twice is a loop, and would multiply with each level.
+                Some((p, at)) if !seen.contains(&at[0]) && seen.len() < 4096 => {
+                    seen.push(at[0]);
+                    run_list(vol, &p, PAGE_HEADER, seen, out)
+                }
                 _ => false,
             };
         } else {
@@ -334,15 +338,19 @@ fn run_list(
     whole && n.header < a.len()
 }
 
-/// Runs of clusters on the disk covering `size` bytes, gaps as sparse.
+/// Runs of clusters on the disk covering `size` bytes, gaps as sparse: also one
+/// at the end, as `list` is all there is.
 fn disk_runs(vol: &Volume, mut list: Vec<(u64, u64, u64)>, size: u64) -> Option<Data> {
     list.sort_unstable();
     let needed = size.div_ceil(vol.cluster);
     let mut runs: Vec<(Option<u64>, u64)> = Vec::new();
     let mut next = 0u64;
     for (vcn, block, count) in list {
-        if vcn < next || next >= needed {
+        if next >= needed || vcn.saturating_add(count) <= next {
             continue;
+        }
+        if vcn < next {
+            return None; // two answers for the same part of the file
         }
         if vcn > next {
             runs.push((None, vcn.min(needed) - next));
@@ -354,6 +362,9 @@ fn disk_runs(vol: &Volume, mut list: Vec<(u64, u64, u64)>, size: u64) -> Option<
         }
         let first = vol.physical(block)?;
         let count = count.min(needed - next);
+        if first + count > vol.clusters {
+            return None;
+        }
         match runs.last_mut() {
             Some((Some(start), len)) if *start + *len == first => *len += count,
             _ if count > 0 => runs.push((Some(first), count)),
@@ -361,7 +372,10 @@ fn disk_runs(vol: &Volume, mut list: Vec<(u64, u64, u64)>, size: u64) -> Option<
         }
         next += count;
     }
-    (next >= needed).then_some(Data::Runs(runs))
+    if next < needed {
+        runs.push((None, needed - next));
+    }
+    Some(Data::Runs(runs))
 }
 
 /// The file described by a folder entry's value.
@@ -395,7 +409,7 @@ fn file_record(vol: &Volume, value: &[u8]) -> Option<FileRec> {
                 let mut list = Vec::new();
                 // The entry also holds small records of this type that are
                 // no run list.
-                if !run_list(vol, a, 0, 0, &mut list) || list.is_empty() {
+                if !run_list(vol, a, 0, &mut Vec::new(), &mut list) || list.is_empty() {
                     continue;
                 }
                 file.size = u64_at(a, 56)?;
@@ -464,6 +478,24 @@ struct Live {
 }
 
 impl Live {
+    /// Files can share clusters: joins the runs in `data`, so that a short one
+    /// doesn't hide a long one that starts before it.
+    fn join_runs(&mut self) {
+        let mut joined: BTreeMap<u64, u64> = BTreeMap::new();
+        for (&start, &n) in &self.data {
+            match joined.last_entry() {
+                Some(mut e) if *e.key() + *e.get() >= start => {
+                    let len = (start + n - *e.key()).max(*e.get());
+                    e.insert(len);
+                }
+                _ => {
+                    joined.insert(start, n);
+                }
+            }
+        }
+        self.data = joined;
+    }
+
     fn uses(&self, first: u64, count: u64) -> bool {
         let data = self
             .data
@@ -506,7 +538,8 @@ fn read_live(vol: &Volume, objects: &HashMap<u64, [u64; 4]>, cancel: &AtomicBool
                     if let Data::Runs(runs) = &file.data {
                         for &(start, n) in runs {
                             if let Some(start) = start {
-                                live.data.insert(start, n);
+                                let len = live.data.entry(start).or_default();
+                                *len = n.max(*len);
                             }
                         }
                     }
@@ -515,13 +548,15 @@ fn read_live(vol: &Volume, objects: &HashMap<u64, [u64; 4]>, cancel: &AtomicBool
             }
         }
     }
+    live.join_runs();
     (live, unread)
 }
 
 /// What the old folder pages say.
 #[derive(Default)]
 struct Old {
-    folders: HashMap<u64, (u64, String)>,
+    /// Folder id → its parent and name on the newest page, and that page's clock.
+    folders: HashMap<u64, (u64, (u64, String))>,
     /// (folder, name, creation time) → the newest copy and its page's clock.
     files: BTreeMap<(u64, String, u64), (u64, FileRec)>,
 }
@@ -542,7 +577,9 @@ impl Old {
         for (key, value) in records_of(page, &n) {
             match folder_entry(vol, key, value) {
                 Some((name, Entry::Folder(id))) => {
-                    self.folders.entry(id).or_insert((folder, name));
+                    if self.folders.get(&id).is_none_or(|(c, _)| *c < clock) {
+                        self.folders.insert(id, (clock, (folder, name)));
+                    }
                 }
                 Some((name, Entry::File(file))) => {
                     // The same file as now, only saved again.
@@ -635,8 +672,12 @@ fn metadata_areas<'a>(
 
 fn folder_path(mut id: u64, live: &Live, old: &Old) -> String {
     let mut parts: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
     while id != ROOT && parts.len() < MAX_DEPTH {
-        match live.folders.get(&id).or_else(|| old.folders.get(&id)) {
+        let old = || old.folders.get(&id).map(|(_, f)| f);
+        match live.folders.get(&id).or_else(old) {
+            // Folders inside each other, from pages of different times.
+            _ if !seen.insert(id) => break,
             Some((parent, name)) => {
                 parts.push(name.clone());
                 id = *parent;

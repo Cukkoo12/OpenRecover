@@ -215,7 +215,7 @@ impl<'a> Container<'a> {
         // A descriptor area kept as a tree (top bit) is rare: use block 0 then.
         if desc_blocks & 0x8000_0000 == 0 {
             for i in 0..u64::from(desc_blocks.min(65536)) {
-                let Some(b) = c.block(desc_base + i) else {
+                let Some(b) = c.block(desc_base.saturating_add(i)) else {
                     continue;
                 };
                 if !checksum_ok(&b) {
@@ -317,9 +317,13 @@ impl<'a> Container<'a> {
         let cp = &self.checkpoints[0];
         let sm_oid = le64(&cp.nx, 152);
         let &(at, size) = cp.map.get(&sm_oid)?;
+        // Tens of blocks on the biggest disks.
+        if size > 64 << 20 {
+            return None;
+        }
         let mut sm = Vec::new();
         for i in 0..u64::from(size).div_ceil(self.bs).max(1) {
-            sm.extend(self.block(at + i)?);
+            sm.extend(self.block(at.saturating_add(i))?);
         }
         if !checksum_ok(&sm[..self.bs as usize]) && !checksum_ok(&sm) {
             return None;
@@ -340,7 +344,7 @@ impl<'a> Container<'a> {
             let mut v = Vec::new();
             for cab in addrs(cab_count)? {
                 let b = self.object(cab)?;
-                let n = le32(&b, 36) as usize;
+                let n = (le32(&b, 36) as usize).min((b.len() - 40) / 8);
                 v.extend((0..n).map(|i| le64(&b, 40 + 8 * i)));
             }
             v
@@ -370,7 +374,7 @@ impl<'a> Container<'a> {
                 let bits = self.block(bitmap)?;
                 for i in 0..count {
                     if bits[(i / 8) as usize] & (1 << (i % 8)) != 0 {
-                        set_range(&mut map, first + i, 1);
+                        set_range(&mut map, first.saturating_add(i), 1);
                     }
                 }
             }
@@ -380,7 +384,7 @@ impl<'a> Container<'a> {
 }
 
 fn set_range(map: &mut [u8], first: u64, n: u64) {
-    for b in first..first + n {
+    for b in first..first.saturating_add(n) {
         if let Some(v) = map.get_mut((b / 8) as usize) {
             *v |= 1 << (b % 8);
         }
@@ -733,8 +737,10 @@ pub struct OldNodes {
 impl OldNodes {
     pub fn new(dev: &dyn BlockDevice) -> Option<OldNodes> {
         let b0 = dev.read_at(0, 4096).ok()?;
-        is_apfs_container(&b0).then(|| OldNodes {
-            bs: u64::from(le32(&b0, 36)),
+        let bs = u64::from(le32(&b0, 36));
+        let ok = (4096..=65536).contains(&bs) && bs.is_power_of_two();
+        (is_apfs_container(&b0) && ok).then(|| OldNodes {
+            bs,
             records: Records::default(),
             nodes: 0,
             full: false,
@@ -954,10 +960,11 @@ pub fn scan_apfs(
                     if e.phys == 0 {
                         runs.push((None, n));
                     } else {
-                        overwritten |= deleted && (e.phys..e.phys + n).any(in_use);
+                        overwritten |=
+                            deleted && (e.phys..e.phys.saturating_add(n).min(c.blocks)).any(in_use);
                         runs.push((Some(e.phys), n));
                     }
-                    pos = logical + e.len;
+                    pos = logical.saturating_add(e.len);
                 }
             }
             let complete = pos >= size;

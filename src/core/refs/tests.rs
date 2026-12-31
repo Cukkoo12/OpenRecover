@@ -407,3 +407,78 @@ fn a_damaged_volume_is_an_error_not_a_crash() {
         let _ = scan(img);
     }
 }
+
+#[test]
+fn runs_that_make_no_sense_are_not_read() {
+    let dev = Mem(volume());
+    let (mut vol, _) = open(&dev).unwrap();
+    let c = CLUSTER as u64;
+    let runs = |list: &[(u64, u64, u64)], clusters: u64| match disk_runs(
+        &vol,
+        list.to_vec(),
+        clusters * c,
+    ) {
+        Some(Data::Runs(r)) => Some(r),
+        _ => None,
+    };
+    // A hole in the middle and one at the end.
+    let two = [(0, virt(70), 1), (2, virt(200), 1)];
+    let hole = |n| (None, n);
+    assert_eq!(
+        runs(&two, 5),
+        Some(vec![(Some(70), 1), hole(1), (Some(200), 1), hole(2)])
+    );
+    // More is reserved than the file takes.
+    assert_eq!(runs(&[(0, virt(70), 8)], 2), Some(vec![(Some(70), 2)]));
+    // The same cluster of the file twice, in two places.
+    assert_eq!(runs(&[(0, virt(70), 3), (1, virt(200), 4)], 5), None);
+
+    // Out of the volume, by its size or by the container table.
+    vol.clusters = 71;
+    assert!(disk_runs(&vol, vec![(0, virt(70), 2)], 2 * c).is_none());
+    vol.containers.insert(4, u64::MAX - 1);
+    assert!(disk_runs(&vol, vec![(0, virt(70), 1)], c).is_none());
+}
+
+#[test]
+fn a_run_list_that_holds_itself_ends() {
+    let mut img = volume();
+    // A branch page whose 40 records all point back at it.
+    let branch = node_bytes(&[0; 4], 3, &vec![record(&[0; 16], &blocks(104, true)); 40]);
+    let at = 104 * CLUSTER;
+    put(&mut img, at, b"MSB+");
+    put(&mut img, at + PAGE_HEADER, &branch);
+    let dev = Mem(img);
+    let (vol, _) = open(&dev).unwrap();
+    let mut out = Vec::new();
+    assert!(!run_list(&vol, &branch, 0, &mut Vec::new(), &mut out));
+    assert!(out.is_empty());
+}
+
+#[test]
+fn shared_clusters_and_folders_inside_each_other_are_handled() {
+    let mut live = Live::default();
+    // A long run and, inside it, a short one of another file.
+    for (start, n) in [(100, 50), (110, 2), (300, 1), (301, 1)] {
+        live.data.insert(start, n);
+    }
+    live.join_runs();
+    assert!(live.uses(140, 1));
+    assert!(live.uses(90, 11));
+    assert!(!live.uses(150, 100));
+    assert_eq!(live.data.len(), 2);
+
+    let dev = Mem(volume());
+    let (vol, _) = open(&dev).unwrap();
+    let mut old = Old::default();
+    // The newest page says how a folder is called, whichever is read first.
+    let page_of = |parent: u64, clock: u64, rec: Vec<u8>| {
+        let mut img = vec![0; 4 * CLUSTER];
+        page(&mut img, 0, parent, clock, &[rec]);
+        img
+    };
+    old.feed(&vol, &live, &page_of(0x801, 7, folder("new", 0x800)));
+    old.feed(&vol, &live, &page_of(0x801, 3, folder("older", 0x800)));
+    old.feed(&vol, &live, &page_of(0x800, 5, folder("b", 0x801)));
+    assert_eq!(folder_path(0x800, &live, &old), "b/new");
+}

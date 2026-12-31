@@ -94,13 +94,15 @@ impl AllocMap {
         let Some(m) = fat_map else {
             return false;
         };
-        let data_start = base + m.data_offset;
-        self.regions.push(Region {
-            start: base,
-            end: data_start,
-            used: None,
-            cluster_size: 1,
-        });
+        let data_start = base + m.data_offset.min(vol.total_size());
+        if data_start > base {
+            self.regions.push(Region {
+                start: base,
+                end: data_start,
+                used: None,
+                cluster_size: 1,
+            });
+        }
         let data_len = (m.used.len() as u64 * 8 * m.cluster_size)
             .min(vol.total_size().saturating_sub(m.data_offset));
         self.regions.push(Region {
@@ -138,6 +140,9 @@ impl AllocMap {
 
     /// Whether any byte of `off..off + len` belongs to a live file or to metadata.
     pub fn any_used(&self, off: u64, len: u64) -> bool {
+        if len == 0 {
+            return false;
+        }
         let end = off.saturating_add(len);
         let i = self.regions.partition_point(|r| r.end <= off);
         self.regions[i..]
@@ -177,7 +182,7 @@ impl AllocMap {
                         return false;
                     }
                     let c = (o - r.start) / r.cluster_size;
-                    o = r.start + (c + 1) * r.cluster_size;
+                    o = (r.start + (c + 1) * r.cluster_size).min(r.end);
                 }
             }
         }
@@ -252,6 +257,18 @@ mod tests {
     }
 
     #[test]
+    fn a_cluster_cut_off_at_the_end_does_not_hide_what_follows() {
+        let m = map(vec![Region {
+            start: 0,
+            end: 150,
+            used: Some(vec![0b11]),
+            cluster_size: 100,
+        }]);
+        assert!(m.all_used(0, 150));
+        assert!(!m.all_used(100, 60));
+    }
+
+    #[test]
     fn lookups_follow_cluster_bits_and_metadata() {
         let m = map(vec![
             Region {
@@ -279,5 +296,6 @@ mod tests {
         assert!(m.any_used(999, 2) && m.any_used(1100, 101));
         assert!(!m.any_used(1100, 100)); // only cluster 1
         assert!(!m.any_used(1300, 9000)); // to the end and past it
+        assert!(!m.any_used(500, 0) && !m.any_used(1050, 0)); // nothing at all
     }
 }

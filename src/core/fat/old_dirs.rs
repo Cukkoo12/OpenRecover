@@ -65,8 +65,8 @@ struct ExSet {
     contiguous: bool,
     /// Not deleted before the format.
     in_use: bool,
-    /// When it was created, for comparing: the time stamp, then its 10 ms part.
-    created: (u32, u8),
+    /// When it was created, for comparing: UTC seconds, then its 10 ms part.
+    created: (i64, u8),
     modified: i64,
 }
 
@@ -156,7 +156,7 @@ impl Collector {
         let ex_sets: Vec<ExSet> = self
             .ex_sets
             .into_iter()
-            .filter(|s| old(s.offset) || before_root(s.offset))
+            .filter(|s| !in_current(s.offset) && (!live(s.offset) || before_root(s.offset)))
             .collect();
 
         let mut out = Out {
@@ -310,6 +310,7 @@ fn exfat_set(slot: &[u8], offset: u64, machine_offset: i64) -> Option<ExSet> {
     if name.chars().any(|c| c < ' ' || "/\\:*?\"<>|".contains(c)) || name == "." || name == ".." {
         return None;
     }
+    let made = u32::from_le_bytes(set[8..12].try_into().unwrap());
     let ts = u32::from_le_bytes(set[12..16].try_into().unwrap());
     Some(ExSet {
         offset,
@@ -320,7 +321,14 @@ fn exfat_set(slot: &[u8], offset: u64, machine_offset: i64) -> Option<ExSet> {
         written: u64::from_le_bytes(stream[8..16].try_into().unwrap()),
         contiguous: stream[1] & 0x02 != 0,
         in_use: in_use != 0,
-        created: (u32::from_le_bytes(set[8..12].try_into().unwrap()), set[20]),
+        created: (
+            local_to_utc(
+                dos_time_to_unix((made >> 16) as u16, made as u16),
+                Some(set[22]),
+                machine_offset,
+            ),
+            set[20],
+        ),
         modified: local_to_utc(
             dos_time_to_unix((ts >> 16) as u16, ts as u16),
             Some(set[23]),
@@ -491,7 +499,10 @@ impl Out<'_> {
         } else if f.first < 2 || start >= self.total {
             (FileHealth::PartialOrCorrupted, FilePayload::Empty)
         } else {
-            let end = (start + clusters * cluster).min(self.total);
+            let end = start
+                .saturating_add(clusters.saturating_mul(cluster))
+                .min(self.total);
+            let whole_end = start.saturating_add(f.size);
             let (runs, reused, short) = match &f.chain {
                 Some(c) => (
                     clusters_to_byte_runs(&c.clusters, base, cluster),
@@ -501,9 +512,9 @@ impl Out<'_> {
                     !c.whole || (c.clusters.len() as u64) < clusters,
                 ),
                 None => (
-                    vec![(Some(start), (start + f.size).min(end) - start)],
+                    vec![(Some(start), whole_end.min(end) - start)],
                     (self.in_use)(start, end - start),
-                    end < start + f.size,
+                    end < whole_end,
                 ),
             };
             let head = self
@@ -1090,7 +1101,7 @@ fn exfat_files(
         if place_known {
             claims.push(Claim {
                 entry: out.entries.len() - 1,
-                file: (s.first, s.len),
+                file: (s.first, s.len, s.created),
                 rank: (s.in_use, s.created),
             });
         }
@@ -1101,19 +1112,20 @@ fn exfat_files(
 /// An old file whose clusters are known, for [`doubt_overwritten`].
 struct Claim {
     entry: usize,
-    /// First cluster and size. Entries that agree on both are one file: moving
-    /// or renaming it leaves its old entry behind.
-    file: (u32, u64),
+    /// First cluster, size and creation time. Entries that agree on them are one
+    /// file: moving or renaming it leaves its old entry behind.
+    file: File,
     /// Which of two files in one place was written last: one that was still
     /// there at the format, else the one created later.
-    rank: (bool, (u32, u8)),
+    rank: (bool, (i64, u8)),
 }
+
+type File = (u32, u64, (i64, u8));
 
 /// Marks files as possibly damaged when a later file was stored on part of
 /// their space before the format. The current file system knows nothing of
 /// that: only the old entries tell.
 fn doubt_overwritten(entries: &mut [RecoveredEntry], mut claims: Vec<Claim>, cluster: u64) {
-    type File = (u32, u64);
     // The last written first, each file once, under its best rank.
     claims.sort_by_key(|c| std::cmp::Reverse(c.rank));
     let mut seen = std::collections::HashSet::new();
@@ -1841,6 +1853,61 @@ mod tests {
             let e = find(&entries, &format!("_OldRecords/Folder_20/{name}"));
             assert_eq!(e.health, health, "{name}");
         }
+    }
+
+    #[test]
+    fn exfat_files_with_nonsense_sizes_are_not_called_intact() {
+        for len in [u64::MAX, u64::MAX - 700, 1 << 62] {
+            for contiguous in [3u8, 1] {
+                let mut img = formatted_exfat();
+                let odd = changed(set("odd.bin", 0x20, 40, len, false), |b| b[33] = contiguous);
+                at_cluster(&mut img, 20, 6, &odd);
+                at_cluster(&mut img, 40, 0, b"data");
+                let (_, entries) = run(img, FileSystemKind::ExFat);
+                let e = find(&entries, "_OldRecords/Folder_20/odd.bin");
+                assert_ne!(e.health, FileHealth::Intact);
+            }
+        }
+    }
+
+    #[test]
+    fn exfat_files_of_one_size_in_one_place_are_told_apart_by_when_they_were_made() {
+        let made = |name, live, ts: u32, zone: u8| {
+            changed(set(name, 0x20, 40, 1024, live), move |b: &mut [u8]| {
+                b[8..12].copy_from_slice(&ts.to_le_bytes());
+                b[22] = zone;
+            })
+        };
+        let mut img = formatted_exfat();
+        // 10:00 in UTC+3 is earlier than 08:00 in UTC.
+        at_cluster(
+            &mut img,
+            20,
+            6,
+            &made("old.bin", false, 0x5A21_5000, 0x80 | 12),
+        );
+        at_cluster(&mut img, 20, 9, &made("new.bin", false, 0x5A21_4000, 0x80));
+        at_cluster(&mut img, 40, 0, &[b'x'; 512]);
+        let (_, entries) = run(img, FileSystemKind::ExFat);
+        let health = |n: &str| find(&entries, &format!("_OldRecords/Folder_20/{n}")).health;
+        assert_eq!(health("old.bin"), FileHealth::PartialOrCorrupted);
+        assert_eq!(health("new.bin"), FileHealth::Intact);
+    }
+
+    #[test]
+    fn exfat_folders_in_front_of_the_root_are_not_old_ones() {
+        // The root at cluster 5, and a live folder of its own at cluster 4.
+        let mut img = formatted_exfat();
+        img[96..100].copy_from_slice(&5u32.to_le_bytes());
+        link(&mut img, 4 * 512, &[5]);
+        let root = img[HEAP..HEAP + 512].to_vec();
+        at_cluster(&mut img, 5, 0, &root);
+        img[HEAP..HEAP + 512].fill(0);
+        at_cluster(&mut img, 5, 1, &set("Live", 0x10, 4, 512, true));
+        at_cluster(&mut img, 4, 0, &set("mine.txt", 0x20, 50, 5, true));
+        img[HEAP + 512] = 0b1110;
+        let (_, entries) = run(img, FileSystemKind::ExFat);
+        assert!(entries.iter().all(|e| !e.rel_path.contains("mine.txt")));
     }
 
     #[test]

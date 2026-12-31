@@ -14,6 +14,8 @@ use crate::core::types::{
 struct FatLinks<'a> {
     dev: &'a dyn BlockDevice,
     fat_offset: u64,
+    /// The bits of an entry that count.
+    mask: u32,
     window: Vec<u8>,
     /// The window read last, so that an unreadable one isn't tried again.
     window_at: Option<u64>,
@@ -26,16 +28,26 @@ impl<'a> FatLinks<'a> {
         Self {
             dev,
             fat_offset,
+            mask: 0x0FFF_FFFF,
             window: Vec::new(),
             window_at: None,
         }
     }
 
-    /// The low 28 bits of `cluster`'s entry.
+    /// An exFAT volume's: all 32 bits of an entry count.
+    fn exfat(dev: &'a dyn BlockDevice, fat_offset: u64) -> Self {
+        Self {
+            mask: u32::MAX,
+            ..Self::new(dev, fat_offset)
+        }
+    }
+
+    /// `cluster`'s entry: the next cluster, or [`END_OF_CHAIN`].
     fn get(&mut self, cluster: u32) -> Option<u32> {
+        let mask = self.mask;
         let entry = |b: &[u8]| {
-            let b = b.get(..4)?;
-            Some(u32::from_le_bytes(b.try_into().unwrap()) & 0x0FFF_FFFF)
+            let next = u32::from_le_bytes(b.get(..4)?.try_into().unwrap()) & mask;
+            Some(if next >= mask - 7 { END_OF_CHAIN } else { next })
         };
         let at = u64::from(cluster) * 4;
         let start = at - at % Self::WINDOW;
@@ -54,8 +66,13 @@ impl<'a> FatLinks<'a> {
     }
 }
 
-/// The lowest end-of-chain mark, once cut to 28 bits.
-const END_OF_CHAIN: u32 = 0x0FFF_FFF8;
+/// Any end-of-chain mark, as [`FatLinks::get`] gives it.
+const END_OF_CHAIN: u32 = u32::MAX;
+
+/// The most clusters a FAT32 and an exFAT volume can have: higher numbers are
+/// marks.
+const MAX_FAT32_CLUSTERS: u64 = 0x0FFF_FFF5;
+const MAX_EXFAT_CLUSTERS: u64 = 0xFFFF_FFF5;
 
 fn follow_fat32_chain(
     dev: &dyn BlockDevice,
@@ -64,11 +81,20 @@ fn follow_fat32_chain(
     max_clusters: u64,
     limit_clusters: usize,
 ) -> Vec<u32> {
+    let links = FatLinks::new(dev, fat_offset);
+    follow_chain(links, start_cluster, max_clusters, limit_clusters)
+}
+
+fn follow_chain(
+    mut links: FatLinks,
+    start_cluster: u32,
+    max_clusters: u64,
+    limit_clusters: usize,
+) -> Vec<u32> {
     let mut chain = Vec::new();
     if start_cluster < 2 || (start_cluster as u64) >= max_clusters + 2 {
         return chain;
     }
-    let mut links = FatLinks::new(dev, fat_offset);
     let mut seen = HashSet::new();
     let mut cur = start_cluster;
     while chain.len() < limit_clusters && seen.insert(cur) {
@@ -162,6 +188,21 @@ fn fat32_any_in_use(dev: &dyn BlockDevice, fat_offset: u64, chain: &[u32]) -> bo
 /// have on this volume (one over, so that it still counts as cut short).
 fn clusters_for(size: u64, cluster_size: u64, cluster_count: u64) -> usize {
     size.div_ceil(cluster_size).clamp(1, cluster_count + 1) as usize
+}
+
+/// The clusters of a volume that fit on the device: a damaged boot sector can
+/// claim billions, and an image can be cut off.
+fn on_device(dev: &dyn BlockDevice, cluster_count: u64, cluster_size: u64) -> u64 {
+    match dev.total_size() {
+        0 => cluster_count,
+        size => cluster_count.min(size.div_ceil(cluster_size)),
+    }
+}
+
+/// `n` clusters from `first`, as far as the volume goes.
+fn run_of(first: u32, n: usize, cluster_count: u64) -> Vec<u32> {
+    let end = (u64::from(first) + n as u64).min(cluster_count + 2);
+    (first..end as u32).collect()
 }
 
 /// How much of the volume a scan that isn't asked to read all of it may read to
@@ -340,14 +381,19 @@ fn read_exfat_bitmap(
         if c < 2 || (c as u64) >= cluster_count + 2 {
             return None;
         }
-        dev.read_at(
-            heap_offset + (c as u64 - 2) * cluster_size,
-            cluster_size as usize,
+        let at = heap_offset + (c as u64 - 2) * cluster_size;
+        dev.read_at(at, cluster_size as usize).ok()
+    };
+    let follow = |first: u32, limit: usize| {
+        follow_chain(
+            FatLinks::exfat(dev, fat_offset),
+            first,
+            cluster_count,
+            limit,
         )
-        .ok()
     };
 
-    let root_chain = follow_fat32_chain(dev, fat_offset, root_cluster, cluster_count, 64);
+    let root_chain = follow(root_cluster, 64);
     let mut found = None;
     'dirs: for c in root_chain {
         let dir = cluster_bytes(c)?;
@@ -365,18 +411,24 @@ fn read_exfat_bitmap(
         }
     }
     let (first, len) = found?;
-    if len == 0 || len > cluster_count / 8 + cluster_size {
+    if len == 0 || len > (cluster_count / 8 + cluster_size).min(dev.total_size()) {
         return None;
     }
 
     let needed = len.div_ceil(cluster_size) as usize;
-    let mut chain = follow_fat32_chain(dev, fat_offset, first, cluster_count, needed);
+    let mut chain = follow(first, needed);
     if chain.len() < needed {
-        chain = (0..needed as u32).map(|i| first + i).collect();
+        chain = (0..needed as u32)
+            .map(|i| first.saturating_add(i))
+            .collect();
     }
     let mut bitmap = Vec::with_capacity(len as usize);
     for c in chain {
         bitmap.extend_from_slice(&cluster_bytes(c)?);
+    }
+    // Cut off, it would make files stored behind that point look untouched.
+    if bitmap.len() < len as usize {
+        return None;
     }
     bitmap.truncate(len as usize);
     Some(bitmap)
@@ -398,6 +450,10 @@ pub(crate) fn exfat_allocation(dev: &dyn BlockDevice) -> Option<ClusterMap> {
         b.len() >= 512 && &b[3..11] == b"EXFAT   "
     })
     .ok()?;
+    // A damaged one without a backup comes back as it is.
+    if boot.len() < 512 || &boot[3..11] != b"EXFAT   " {
+        return None;
+    }
     let (sec_shift, spc_shift) = (boot[108], boot[109]);
     if !(9..=12).contains(&sec_shift) || u32::from(sec_shift) + u32::from(spc_shift) > 25 {
         return None;
@@ -406,7 +462,8 @@ pub(crate) fn exfat_allocation(dev: &dyn BlockDevice) -> Option<ClusterMap> {
     let cluster_size = sector_size << spc_shift;
     let fat_offset = u32::from_le_bytes(boot[80..84].try_into().unwrap()) as u64 * sector_size;
     let heap = u32::from_le_bytes(boot[88..92].try_into().unwrap()) as u64 * sector_size;
-    let count = u32::from_le_bytes(boot[92..96].try_into().unwrap()) as u64;
+    let count = u64::from(u32::from_le_bytes(boot[92..96].try_into().unwrap()));
+    let count = count.min(MAX_EXFAT_CLUSTERS);
     let root = u32::from_le_bytes(boot[96..100].try_into().unwrap());
     let used = read_exfat_bitmap(dev, fat_offset, heap, cluster_size, count, root)?;
     Some(ClusterMap {
@@ -421,6 +478,9 @@ pub(crate) fn exfat_allocation(dev: &dyn BlockDevice) -> Option<ClusterMap> {
 pub(crate) fn fat32_allocation(dev: &dyn BlockDevice) -> Option<ClusterMap> {
     let (boot, _) =
         crate::core::device::read_boot_sector(dev, FileSystemKind::Fat32, &fat32_boot_ok).ok()?;
+    if !fat32_boot_ok(&boot) {
+        return None;
+    }
     let bps = u16::from_le_bytes([boot[11], boot[12]]) as u64;
     let spc = (boot[13] as u64).max(1);
     let reserved = u16::from_le_bytes([boot[14], boot[15]]) as u64;
@@ -434,7 +494,9 @@ pub(crate) fn fat32_allocation(dev: &dyn BlockDevice) -> Option<ClusterMap> {
     let data_offset = (reserved + num_fats * fat_sz32) * bps;
     let count = total_secs.saturating_sub(reserved + num_fats * fat_sz32) / spc;
     // A FAT entry is 4 bytes, so the FAT can't describe more clusters than it holds.
-    let count = count.min((fat_sz32 * bps / 4).saturating_sub(2));
+    let count = count
+        .min((fat_sz32 * bps / 4).saturating_sub(2))
+        .min(MAX_FAT32_CLUSTERS);
 
     let mut used = vec![0u8; count.div_ceil(8) as usize];
     const CHUNK: u64 = 1 << 20; // entries are read 1 MB at a time
@@ -444,7 +506,7 @@ pub(crate) fn fat32_allocation(dev: &dyn BlockDevice) -> Option<ClusterMap> {
         let buf = dev
             .read_at(fat_offset + (c + 2) * 4, (n * 4) as usize)
             .ok()?;
-        if buf.is_empty() {
+        if buf.len() < 4 {
             break;
         }
         for (i, e) in buf.as_chunks::<4>().0.iter().enumerate() {
@@ -518,7 +580,8 @@ fn scan_exfat_dirs(
     let fat_offset = u32::from_le_bytes(boot[80..84].try_into().unwrap()) as u64 * sector_size;
     let cluster_heap_off =
         u32::from_le_bytes(boot[88..92].try_into().unwrap()) as u64 * sector_size;
-    let cluster_count = u32::from_le_bytes(boot[92..96].try_into().unwrap()) as u64;
+    let cluster_count = u64::from(u32::from_le_bytes(boot[92..96].try_into().unwrap()));
+    let cluster_count = cluster_count.min(MAX_EXFAT_CLUSTERS);
     let root_cluster = u32::from_le_bytes(boot[96..100].try_into().unwrap());
 
     let mut entries = Vec::new();
@@ -528,13 +591,16 @@ fn scan_exfat_dirs(
             .push("exFAT boot sector is damaged; used its backup copy (sector 12).".to_string());
     }
 
+    let whole_count = cluster_count;
+    let cluster_count = on_device(dev.as_ref(), cluster_count, cluster_size);
+
     // exFAT tracks free/used clusters in an allocation bitmap, not in the FAT.
     let alloc_bitmap = read_exfat_bitmap(
         dev.as_ref(),
         fat_offset,
         cluster_heap_off,
         cluster_size,
-        cluster_count,
+        whole_count,
         root_cluster,
     );
     if alloc_bitmap.is_none() {
@@ -557,9 +623,13 @@ fn scan_exfat_dirs(
     // Queue: (cluster, is_parent_deleted, no_fat_chain, dir_size_opt, dir_rel_path)
     let mut queue: Vec<(u32, bool, bool, Option<u64>, String)> =
         vec![(root_cluster, false, false, None, String::new())];
+    // Deleted folders come last: the space of one can hold a live folder now.
+    let mut gone_dirs = Vec::new();
     let mut next_id = 1u64;
 
-    while let Some((dir_clus, parent_deleted, dir_nofat, dir_len_opt, prefix)) = queue.pop() {
+    while let Some((dir_clus, parent_deleted, dir_nofat, dir_len_opt, prefix)) =
+        queue.pop().or_else(|| gone_dirs.pop())
+    {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
@@ -573,9 +643,10 @@ fn scan_exfat_dirs(
                 .map(|l| l.div_ceil(cluster_size).max(1) as usize)
                 .unwrap_or(1)
                 .min(512);
-            (0..cnt).map(|i| dir_clus + i as u32).collect()
+            run_of(dir_clus, cnt, cluster_count)
         } else {
-            let c = follow_fat32_chain(dev.as_ref(), fat_offset, dir_clus, cluster_count, 512);
+            let links = FatLinks::exfat(dev.as_ref(), fat_offset);
+            let c = follow_chain(links, dir_clus, cluster_count, 512);
             if c.is_empty() {
                 vec![dir_clus]
             } else {
@@ -614,7 +685,9 @@ fn scan_exfat_dirs(
 
                 if sec_count >= 2 && idx + sec_count < num_entries {
                     let s_ext = &dir_bytes[(idx + 1) * 32..(idx + 2) * 32];
-                    if s_ext[0] == 0xC0 || s_ext[0] == 0x40 {
+                    // The parts of a set are in use or deleted together: others
+                    // belong to a file whose set was written over this one.
+                    if s_ext[0] == 0x40 | (etype & 0x80) {
                         let no_fat_chain = (s_ext[1] & 0x02) != 0;
                         let name_len = s_ext[3] as usize;
                         let first_cluster = u32::from_le_bytes(s_ext[20..24].try_into().unwrap());
@@ -624,7 +697,7 @@ fn scan_exfat_dirs(
                         let mut utf16_chars = Vec::with_capacity(name_len);
                         for k in 2..=sec_count {
                             let ne = &dir_bytes[(idx + k) * 32..(idx + k + 1) * 32];
-                            if ne[0] != 0xC1 && ne[0] != 0x41 {
+                            if ne[0] != 0x41 | (etype & 0x80) {
                                 break;
                             }
                             for pair in ne[2..32].as_chunks::<2>().0 {
@@ -643,7 +716,12 @@ fn scan_exfat_dirs(
                             };
                             if is_dir {
                                 if first_cluster >= 2 {
-                                    queue.push((
+                                    let list = if entry_deleted {
+                                        &mut gone_dirs
+                                    } else {
+                                        &mut queue
+                                    };
+                                    list.push((
                                         first_cluster,
                                         entry_deleted,
                                         no_fat_chain,
@@ -660,7 +738,7 @@ fn scan_exfat_dirs(
                                     .to_ascii_lowercase();
                                 let gone = (entry_deleted && !no_fat_chain).then(|| {
                                     gone_chain(
-                                        Some(FatLinks::new(dev.as_ref(), fat_offset)),
+                                        Some(FatLinks::exfat(dev.as_ref(), fat_offset)),
                                         first_cluster,
                                         cluster_count,
                                         clusters_for(data_len, cluster_size, cluster_count),
@@ -669,7 +747,7 @@ fn scan_exfat_dirs(
                                 });
                                 let (mut health, payload) = build_fat_payload(
                                     dev.as_ref(),
-                                    fat_offset,
+                                    FatLinks::exfat(dev.as_ref(), fat_offset),
                                     cluster_heap_off,
                                     cluster_size,
                                     cluster_count,
@@ -702,9 +780,9 @@ fn scan_exfat_dirs(
                         }
                     }
                 }
-                idx += 1 + sec_count;
-                continue;
             }
+            // Not past the whole set: a newer one can start in the middle of a
+            // deleted one.
             idx += 1;
         }
 
@@ -811,14 +889,19 @@ fn sfn_checksum(name: &[u8]) -> u8 {
 }
 
 /// Whether LFN entries with checksum `chk` belong to the 8.3 entry `sfn`. A deleted
-/// entry's first byte was replaced by 0xE5, so any original first byte is tried.
-fn lfn_belongs_to(sfn: &[u8], chk: u8) -> bool {
+/// entry's first byte was replaced by 0xE5. A long name that starts with a plain
+/// letter or digit (`start`) tells what it was; otherwise any is tried.
+fn lfn_belongs_to(sfn: &[u8], chk: u8, start: Option<u16>) -> bool {
     if sfn[0] != 0xE5 {
         return sfn_checksum(sfn) == chk;
     }
     let mut name = [0u8; 11];
     name.copy_from_slice(&sfn[..11]);
-    (0x20..=0xFFu8).any(|b| {
+    let known = start
+        .and_then(|c| u8::try_from(c).ok())
+        .filter(u8::is_ascii_alphanumeric)
+        .map(|b| b.to_ascii_uppercase());
+    known.map_or(0x20..=0xFF, |b| b..=b).any(|b| {
         name[0] = b;
         sfn_checksum(&name) == chk
     })
@@ -852,7 +935,8 @@ pub(crate) fn fat_dir_entries(dir_bytes: &[u8]) -> Vec<(&[u8; 32], String)> {
         // LFN entry (either active 0x01..0x54 or deleted 0xE5 with attr 0x0F)
         if attr == 0x0F && e[12] == 0x00 && e[26] == 0x00 && e[27] == 0x00 {
             // A new sequence (or a checksum change) drops leftovers of another file.
-            if lfn_chk != Some(e[13]) {
+            let starts = e[0] != 0xE5 && e[0] & 0x40 != 0;
+            if starts || lfn_chk != Some(e[13]) {
                 lfn_parts.clear();
                 lfn_chk = Some(e[13]);
             }
@@ -867,7 +951,8 @@ pub(crate) fn fat_dir_entries(dir_bytes: &[u8]) -> Vec<(&[u8; 32], String)> {
         }
         // Only use the long name if it was written for this 8.3 entry; otherwise
         // it is a leftover of an older file whose slot was reused.
-        if lfn_chk.is_some_and(|chk| !lfn_belongs_to(e, chk)) {
+        let start = lfn_parts.last().and_then(|p| p.first()).copied();
+        if lfn_chk.is_some_and(|chk| !lfn_belongs_to(e, chk, start)) {
             lfn_parts.clear();
         }
         lfn_chk = None;
@@ -972,7 +1057,8 @@ fn scan_fat32_dirs(
     let fat_offset = reserved * bytes_per_sec;
     let data_offset = (reserved + num_fats * fat_sz32) * bytes_per_sec;
     let data_secs = total_secs.saturating_sub(reserved + num_fats * fat_sz32);
-    let cluster_count = data_secs / spc;
+    let cluster_count = (data_secs / spc).min(MAX_FAT32_CLUSTERS);
+    let cluster_count = on_device(dev.as_ref(), cluster_count, cluster_size);
 
     let mut entries = Vec::new();
     let mut warnings = Vec::new();
@@ -982,11 +1068,13 @@ fn scan_fat32_dirs(
     let machine_offset = crate::core::types::local_utc_offset_secs();
     let mut visited_dirs: HashSet<u32> = HashSet::new();
     let mut queue: Vec<(u32, bool, String)> = vec![(root_clus, false, String::new())];
+    // Deleted folders come last: the space of one can hold a live folder now.
+    let mut gone_dirs = Vec::new();
     let mut next_id = 1u64;
     let mut starts: HashSet<u32> = HashSet::new();
     let mut unplaced = Vec::new();
 
-    while let Some((dir_clus, parent_deleted, prefix)) = queue.pop() {
+    while let Some((dir_clus, parent_deleted, prefix)) = queue.pop().or_else(|| gone_dirs.pop()) {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
@@ -1032,7 +1120,12 @@ fn scan_fat32_dirs(
 
             if is_dir {
                 if first_cluster >= 2 {
-                    queue.push((first_cluster, is_deleted, rel_path));
+                    let list = if is_deleted {
+                        &mut gone_dirs
+                    } else {
+                        &mut queue
+                    };
+                    list.push((first_cluster, is_deleted, rel_path));
                 }
             } else if is_deleted || include_existing {
                 let ext = name
@@ -1043,7 +1136,7 @@ fn scan_fat32_dirs(
                     .to_ascii_lowercase();
                 let (health, payload) = build_fat_payload(
                     dev.as_ref(),
-                    fat_offset,
+                    FatLinks::new(dev.as_ref(), fat_offset),
                     data_offset,
                     cluster_size,
                     cluster_count,
@@ -1111,7 +1204,7 @@ fn scan_fat32_dirs(
 #[allow(clippy::too_many_arguments)]
 fn build_fat_payload(
     dev: &dyn BlockDevice,
-    fat_offset: u64,
+    links: FatLinks,
     heap_offset: u64,
     cluster_size: u64,
     cluster_count: u64,
@@ -1128,32 +1221,20 @@ fn build_fat_payload(
     if first_cluster < 2 || (first_cluster as u64) >= cluster_count + 2 {
         return (FileHealth::PartialOrCorrupted, FilePayload::Empty);
     }
-    let needed_clusters = file_size.div_ceil(cluster_size).max(1) as usize;
+    let needed_clusters = clusters_for(file_size, cluster_size, cluster_count);
     let whole = gone.as_ref().is_none_or(|g| g.whole);
     let chain = if let Some(gone) = gone {
         gone.clusters
     } else if assume_contiguous {
-        (0..needed_clusters)
-            .map(|i| first_cluster + i as u32)
-            .filter(|&c| (c as u64) < cluster_count + 2)
-            .collect()
+        run_of(first_cluster, needed_clusters, cluster_count)
     } else {
-        let fat_chain = follow_fat32_chain(
-            dev,
-            fat_offset,
-            first_cluster,
-            cluster_count,
-            needed_clusters,
-        );
+        let fat_chain = follow_chain(links, first_cluster, cluster_count, needed_clusters);
         if fat_chain.len() >= needed_clusters || existing {
             // A live file's FAT chain is authoritative, even when it is short.
             fat_chain
         } else {
             // Deleted FAT32 entries normally have FAT links cleared to 0; assume contiguous from first_cluster.
-            (0..needed_clusters)
-                .map(|i| first_cluster + i as u32)
-                .filter(|&c| (c as u64) < cluster_count + 2)
-                .collect()
+            run_of(first_cluster, needed_clusters, cluster_count)
         }
     };
 
@@ -1376,6 +1457,111 @@ mod tests {
     }
 
     #[test]
+    fn exfat_links_have_32_bits_and_fat32_links_28() {
+        let links = [5u32, 0x1000_0005, 0x0FFF_FFFF, 0xFFFF_FFF8, 0xFFFF_FFF7];
+        let dev = MemDev(links.iter().flat_map(|l| l.to_le_bytes()).collect());
+        let all = |mut l: FatLinks| -> Vec<u32> { (0..5).map(|c| l.get(c).unwrap()).collect() };
+        assert_eq!(
+            all(FatLinks::exfat(&dev, 0)),
+            [5, 0x1000_0005, 0x0FFF_FFFF, END_OF_CHAIN, 0xFFFF_FFF7]
+        );
+        assert_eq!(
+            all(FatLinks::new(&dev, 0)),
+            [5, 5, END_OF_CHAIN, END_OF_CHAIN, 0x0FFF_FFF7]
+        );
+    }
+
+    #[test]
+    fn exfat_files_with_nonsense_sizes_are_cut_at_the_volume() {
+        for (size, contiguous) in [(u64::MAX, 2u8), (u64::MAX - 5000, 0), (1 << 62, 2)] {
+            let mut img = exfat_image(Some(1));
+            // The volume says it is far bigger than the device, too.
+            img[92..96].copy_from_slice(&u32::MAX.to_le_bytes());
+            let s = 16 * 512 + 32;
+            img[s + 1] = contiguous;
+            for at in [8, 24] {
+                img[s + at..s + at + 8].copy_from_slice(&size.to_le_bytes());
+            }
+            let (entries, _) = scan_exfat_image(img);
+            assert_eq!(entries[0].health, FileHealth::PartialOrCorrupted);
+        }
+    }
+
+    /// An exFAT entry set of three entries with a short name.
+    fn exfat_set(name: &str, attr: u8, first: u32, len: u64, live: bool) -> [u8; 96] {
+        let mut e = [0u8; 96];
+        let bit = if live { 0x80 } else { 0 };
+        (e[0], e[1], e[4]) = (0x05 | bit, 2, attr);
+        (e[32], e[33], e[35]) = (0x40 | bit, 2, name.len() as u8);
+        e[40..48].copy_from_slice(&len.to_le_bytes());
+        e[52..56].copy_from_slice(&first.to_le_bytes());
+        e[56..64].copy_from_slice(&len.to_le_bytes());
+        e[64] = 0x41 | bit;
+        for (i, c) in name.bytes().enumerate() {
+            e[66 + i * 2] = c;
+        }
+        e
+    }
+
+    #[test]
+    fn exfat_live_folders_are_not_taken_for_the_deleted_ones_before_them() {
+        let mut img = exfat_image(None);
+        let heap = 16 * 512;
+        // Listed last, and so looked at first: a deleted folder at the same place.
+        for (i, (name, live)) in [("live", true), ("gone", false)].into_iter().enumerate() {
+            let at = heap + i * 96;
+            img[at..at + 96].copy_from_slice(&exfat_set(name, 0x10, 6, 4096, live));
+        }
+        let sub = heap + 4 * 4096;
+        img[sub..sub + 96].copy_from_slice(&exfat_set("a.txt", 0x20, 7, 5, false));
+        img[sub + 96..sub + 192].copy_from_slice(&exfat_set("b.txt", 0x20, 8, 5, true));
+        let (entries, _) = scan_exfat_image(img);
+        let paths: Vec<_> = entries.iter().map(|e| e.rel_path.as_str()).collect();
+        assert_eq!(paths, ["live/a.txt"]);
+    }
+
+    #[test]
+    fn exfat_sets_written_into_a_deleted_longer_one_are_found() {
+        let mut img = exfat_image(None);
+        let heap = 16 * 512;
+        // Six entries long once; the last three hold another set now.
+        img[heap..heap + 96].copy_from_slice(&exfat_set("long.txt", 0x20, 9, 5, false));
+        img[heap + 1] = 5;
+        img[heap + 96..heap + 192].copy_from_slice(&exfat_set("new.txt", 0x20, 7, 5, false));
+        let (entries, _) = scan_exfat_image(img);
+        let paths: Vec<_> = entries.iter().map(|e| e.rel_path.as_str()).collect();
+        assert_eq!(paths, ["long.txt", "new.txt"]);
+    }
+
+    #[test]
+    fn an_exfat_bitmap_that_is_cut_off_is_not_used() {
+        let mut img = exfat_image(Some(1));
+        let dev = MemDev(img.clone());
+        assert!(exfat_allocation(&dev).is_some());
+        // The bitmap is in cluster 10.
+        img.truncate(16 * 512 + 8 * 4096 + 2);
+        assert!(exfat_allocation(&MemDev(img)).is_none());
+    }
+
+    #[test]
+    fn allocation_of_damaged_volumes_is_refused() {
+        // Damaged and without a backup: no sector or cluster size to go by.
+        for img in [
+            vec![0u8; 64 * 512],
+            vec![0xFF; 64 * 512],
+            vec![0; 39],
+            vec![],
+        ] {
+            assert!(fat32_allocation(&MemDev(img.clone())).is_none());
+            assert!(exfat_allocation(&MemDev(img)).is_none());
+        }
+        // An image that ends in the middle of an entry of its FAT.
+        let mut img = fat32_with_backup_boot();
+        img.truncate(8 * 512 + 42);
+        assert!(fat32_allocation(&MemDev(img)).is_some());
+    }
+
+    #[test]
     fn fat_local_times_are_converted_to_utc() {
         let local = 1_592_222_400; // 2020-06-15 12:00 as written on the disk
                                    // FAT32 / exFAT without a recorded zone: this machine's offset (here +3 h).
@@ -1499,10 +1685,21 @@ mod tests {
     #[test]
     fn lfn_checksum_matches_only_its_own_short_name() {
         let chk = sfn_checksum(b"TATILDE~TXT");
-        assert!(lfn_belongs_to(b"TATILDE~TXT", chk));
-        assert!(!lfn_belongs_to(b"OTHER   TXT", chk));
+        assert!(lfn_belongs_to(b"TATILDE~TXT", chk, None));
+        assert!(!lfn_belongs_to(b"OTHER   TXT", chk, None));
         // Deleted: first byte is 0xE5, the original 'T' is found again.
-        assert!(lfn_belongs_to(b"\xE5ATILDE~TXT", chk));
+        assert!(lfn_belongs_to(b"\xE5ATILDE~TXT", chk, None));
+        // Most other long names' checksums fit some first byte; the first
+        // letter of the long name tells them apart.
+        let t = Some(u16::from(b't'));
+        assert!(lfn_belongs_to(b"\xE5ATILDE~TXT", chk, t));
+        assert!(!lfn_belongs_to(
+            b"\xE5ATILDE~TXT",
+            chk,
+            Some(u16::from(b'k'))
+        ));
+        // Letters that 8.3 names can't hold the same way say nothing.
+        assert!(lfn_belongs_to(b"\xE5ATILDE~TXT", chk, Some(0x15E)));
     }
 
     #[test]

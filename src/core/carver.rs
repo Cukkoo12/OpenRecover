@@ -74,7 +74,8 @@ fn carve_jpeg_size(dev: &dyn BlockDevice, start: u64) -> Option<u64> {
     let mut in_entropy = false;
 
     loop {
-        while pos + 8 > buf.len() {
+        // Once: at the end of the device there is no more to read.
+        if pos + 8 > buf.len() {
             let abs = loaded_off + pos as u64;
             if abs - start > MAX_CARVE_IMAGE {
                 return None;
@@ -95,7 +96,14 @@ fn carve_jpeg_size(dev: &dyn BlockDevice, start: u64) -> Option<u64> {
             while pos < buf.len() && buf[pos] == 0xFF {
                 pos += 1;
             }
+            // Cut by the end of the buffer: read again from the last 0xFF.
+            let last_ff = pos - 1;
+            let again = |pos: &mut usize| {
+                *pos = last_ff;
+                (last_ff > 0).then_some(())
+            };
             if pos >= buf.len() {
+                again(&mut pos)?;
                 continue;
             }
             let marker = buf[pos];
@@ -107,6 +115,7 @@ fn carve_jpeg_size(dev: &dyn BlockDevice, start: u64) -> Option<u64> {
                 continue;
             }
             if pos + 2 > buf.len() {
+                again(&mut pos)?;
                 continue;
             }
             let seg_len = u16::from_be_bytes([buf[pos], buf[pos + 1]]) as usize;
@@ -659,13 +668,31 @@ fn carve_ole(dev: &dyn BlockDevice, start: u64) -> Option<(&'static str, &'stati
         return None;
     }
     let sector = 1u64 << shift;
-    let fat_sectors = u32::from_le_bytes(h[44..48].try_into().ok()?).min(109) as usize;
+    // More than MAX_CARVE_DOC needs is damage.
+    let max_fat = (MAX_CARVE_DOC / (sector / 4 * sector) + 1) as usize;
+    let fat_sectors = u32::from_le_bytes(h[44..48].try_into().ok()?).min(max_fat as u32) as usize;
     let dir_start = u32::from_le_bytes(h[48..52].try_into().ok()?);
     let sector_off = |s: u32| start + sector + u64::from(s) * sector;
 
+    // The header lists the first 109 FAT sectors (7 MB of file); the rest are
+    // in a chain of sectors, the last entry of each naming the next.
+    let words = |b: &[u8]| -> Vec<u32> {
+        let w = b.as_chunks::<4>().0.iter();
+        w.map(|e| u32::from_le_bytes(*e)).collect()
+    };
+    let mut fats = words(&h[76..512]);
+    let mut more = u32::from_le_bytes(h[68..72].try_into().ok()?);
+    while fats.len() < fat_sectors && more < 0xFFFF_FFFA {
+        let mut list = words(&dev.read_at(sector_off(more), sector as usize).ok()?);
+        if list.len() < (sector / 4) as usize {
+            return None;
+        }
+        more = list.pop()?;
+        fats.extend(list);
+    }
+
     let mut highest = u64::from(dir_start);
-    for k in 0..fat_sectors {
-        let fs = u32::from_le_bytes(h[76 + k * 4..80 + k * 4].try_into().ok()?);
+    for (k, &fs) in fats.iter().take(fat_sectors).enumerate() {
         if fs >= 0xFFFF_FFFA {
             break;
         }
@@ -999,11 +1026,13 @@ fn flac_frame_header(h: &[u8]) -> Option<(usize, u64)> {
 
 /// FLAC: metadata blocks, then frames. A frame ends where the CRC-16 over it is
 /// zero and the next valid frame header starts; the last frame is the one that
-/// reaches the stream's total sample count.
+/// reaches the stream's total sample count. The CRC of a part of a frame can be
+/// zero too, so the last one ends where nothing but the empty rest of the
+/// sector follows, if there is such a place.
 fn carve_flac(dev: &dyn BlockDevice, start: u64) -> Option<u64> {
     let mut pos = 4u64;
     let mut total_samples = 0u64;
-    let mut max_frame = 0u64;
+    let (mut min_frame, mut max_frame) = (0usize, 0u64);
     for _ in 0..128 {
         let h = dev.read_at(start + pos, 4 + 34).ok()?;
         let block_type = *h.first()? & 0x7F;
@@ -1015,8 +1044,9 @@ fn carve_flac(dev: &dyn BlockDevice, start: u64) -> Option<u64> {
             if len != 34 {
                 return None;
             }
+            min_frame = be24(&h, 4 + 4)? as usize;
             max_frame = be24(&h, 4 + 7)?;
-            total_samples = (u64::from(h[4 + 13] & 0x0F) << 32) | be32(&h, 4 + 14)?;
+            total_samples = (u64::from(h.get(4 + 13)? & 0x0F) << 32) | be32(&h, 4 + 14)?;
         }
         pos += 4 + len;
         if h[0] & 0x80 != 0 {
@@ -1034,27 +1064,32 @@ fn carve_flac(dev: &dyn BlockDevice, start: u64) -> Option<u64> {
 
     let mut samples = 0u64;
     loop {
-        let buf = dev.read_at(start + pos, window).ok()?;
+        let buf = dev.read_at(start + pos, window + 512).ok()?;
         let (hlen, block) = flac_frame_header(&buf)?;
+        let shortest = (hlen + 3).max(min_frame);
         samples += block;
         let last = samples >= total_samples;
         let mut crc = 0u16;
         let mut next = None;
-        for (i, &b) in buf.iter().enumerate() {
-            if i > hlen + 2 && crc == 0 {
+        for i in 0..=window.min(buf.len()) {
+            if i >= shortest && crc == 0 {
+                let rest = &buf[i..];
                 if last {
-                    next = Some(i);
-                    break;
-                }
-                if b == 0xFF && flac_frame_header(&buf[i..]).is_some() {
+                    let sector_end = (pos + i as u64).next_multiple_of(512) - pos;
+                    let slack = &rest[..rest.len().min(sector_end as usize - i)];
+                    if slack.iter().all(|&b| b == 0) || slack.starts_with(b"TAG") {
+                        next = Some(i);
+                        break;
+                    }
+                    next = next.or(Some(i));
+                } else if rest.first() == Some(&0xFF) && flac_frame_header(rest).is_some() {
                     next = Some(i);
                     break;
                 }
             }
-            crc = crc16_flac(crc, b);
-        }
-        if next.is_none() && last && crc == 0 && buf.len() > hlen + 2 {
-            next = Some(buf.len()); // last frame ends exactly at the device end
+            if let Some(&b) = buf.get(i) {
+                crc = crc16_flac(crc, b);
+            }
         }
         pos += next? as u64;
         if pos > MAX_CARVE_VIDEO {
@@ -2722,6 +2757,100 @@ mod tests {
         p.extend_from_slice(&segs);
         p.extend_from_slice(body);
         p
+    }
+
+    #[test]
+    fn jpeg_markers_cut_by_a_read_are_followed() {
+        // The first read is 1024 bytes: segments that end shortly before its
+        // end put the next marker, after fill bytes, across it.
+        for fill in 1..12 {
+            for len in 990..1024usize {
+                let mut f = vec![0xFF, 0xD8, 0xFF, 0xE0];
+                f.extend_from_slice(&((len - 4) as u16).to_be_bytes());
+                f.resize(len, 7);
+                f.extend(std::iter::repeat_n(0xFF, fill));
+                f.extend_from_slice(&[0xDB, 0, 4, 1, 2, 0xFF, 0xDA, 0, 4, 1, 2]);
+                f.extend_from_slice(&[5; 40]);
+                f.extend_from_slice(&[0xFF, 0xD9]);
+                let size = f.len() as u64;
+                // Also as the very last bytes of the device.
+                assert_eq!(carve_jpeg_size(&MemDev(f.clone()), 0), Some(size), "{len}");
+                f.resize(4096, 0);
+                assert_eq!(carve_jpeg_size(&MemDev(f), 0), Some(size), "{len}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_jpeg_cut_off_by_the_end_of_the_device_ends_the_search() {
+        let mut f = vec![0xFF, 0xD8, 0xFF, 0xE0, 0, 16];
+        f.resize(20, 1);
+        for tail in [
+            &[][..],
+            &[0xFF],
+            &[0xFF, 0xDB],
+            &[0xFF, 0xFF, 0xFF],
+            &[0xFF, 0xDB, 0, 9],
+        ] {
+            let cut = [&f[..], tail].concat();
+            assert_eq!(carve_jpeg_size(&MemDev(cut), 0), None, "{tail:?}");
+        }
+    }
+
+    #[test]
+    fn office_files_with_more_fat_sectors_than_the_header_lists_are_whole() {
+        // 120 FAT sectors: 109 in the header, 11 in a sector of their own.
+        let fats = 120usize;
+        let last = fats * 128 - 5; // the last sector in use
+        let mut f = vec![0u8; (last + 2) * 512];
+        f[..2048].copy_from_slice(&make_doc());
+        let mut put = |at: usize, v: u32| f[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        put(44, fats as u32);
+        put(68, 200); // first sector of the list
+        put(72, 1);
+        let fat_sector = |k: usize| if k == 0 { 0 } else { 300 + k };
+        for k in 0..fats {
+            let at = match k {
+                0..109 => 76 + k * 4,
+                _ => 201 * 512 + (k - 109) * 4,
+            };
+            put(at, fat_sector(k) as u32);
+            for i in 0..128 {
+                let used = k * 128 + i <= last;
+                let v = if used { 0xFFFF_FFFE } else { 0xFFFF_FFFF };
+                put((fat_sector(k) + 1) * 512 + i * 4, v);
+            }
+        }
+        for i in 11..128 {
+            put(201 * 512 + i * 4, u32::MAX - 1);
+        }
+        let size = f.len() as u64;
+        f.extend([9; 4096]);
+        assert_eq!(carve_ole(&MemDev(f), 0).map(|r| r.2), Some(size));
+    }
+
+    #[test]
+    fn a_zero_crc_inside_the_last_flac_frame_is_not_its_end() {
+        let flac = flac_file();
+        let start = flac.len() - 68; // the last frame
+        let mut f = flac[..start + 30].to_vec();
+        // Two bytes that make the CRC zero in the middle of the frame.
+        let crc = f[start..].iter().fold(0u16, |c, &b| crc16_flac(c, b));
+        f.extend_from_slice(&crc.to_be_bytes());
+        f.extend((1..60u8).map(|i| i.wrapping_mul(13)));
+        let crc = f[start..].iter().fold(0u16, |c, &b| crc16_flac(c, b));
+        f.extend_from_slice(&crc.to_be_bytes());
+        let size = f.len() as u64;
+        assert_eq!(carve_flac(&MemDev(f.clone()), 0), Some(size));
+        f.resize(4096, 0);
+        assert_eq!(carve_flac(&MemDev(f.clone()), 0), Some(size));
+        // Behind another file's leftovers the first place is all there is.
+        f[size as usize..].fill(3);
+        assert!(carve_flac(&MemDev(f), 0).is_some());
+        // Cut off inside the header.
+        for n in 4..flac.len().min(60) {
+            carve_flac(&MemDev(flac[..n].to_vec()), 0);
+        }
     }
 
     fn flac_file() -> Vec<u8> {

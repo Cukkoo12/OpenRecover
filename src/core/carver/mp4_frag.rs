@@ -267,7 +267,8 @@ fn sample_offsets(
             u32_at(co, 8 + 4 * i).map(u64::from)
         }
     };
-    let mut out = Vec::with_capacity(n);
+    // A damaged count is found out while reading.
+    let mut out = Vec::with_capacity(n.min(1 << 16));
     let mut si = 0usize;
     for e in 0..nruns.min(nchunks) {
         let first = u32_at(stsc, 8 + 12 * e)? as usize;

@@ -160,7 +160,11 @@ pub(super) fn pe(dev: &dyn BlockDevice, off: u64, total: u64) -> Option<Found> {
         return None;
     }
     // Data directory 4 is the signature, appended after the sections.
-    let mut end = u64::from(le32(&head, dirs + 32)?) + u64::from(le32(&head, dirs + 36)?);
+    // A program can have fewer of them: other data is there then.
+    let mut end = match le32(&head, dirs - 4)? {
+        0..=4 => 0,
+        _ => u64::from(le32(&head, dirs + 32)?) + u64::from(le32(&head, dirs + 36)?),
+    };
     for i in 0..sections {
         let at = opt + opt_size + i * 40;
         let (len, ptr) = (le32(&head, at + 16)?, le32(&head, at + 20)?);
@@ -277,6 +281,7 @@ pub(super) fn vhdx(dev: &dyn BlockDevice, off: u64, total: u64) -> Option<Found>
 #[cfg(test)]
 mod tests {
     use super::super::{scan_carve, scan_carve_with};
+    use super::pe;
     use crate::core::device::BlockDevice;
     use crate::core::types::{FileHealth, RecoveredEntry, ScanOptions};
     use std::io;
@@ -372,6 +377,22 @@ mod tests {
         let (found, _) =
             scan_carve_with(&dev, &opts, &AtomicBool::new(false), &mut |_| {}).unwrap();
         assert_eq!(listed(&found), [("txt", 260)]);
+    }
+
+    #[test]
+    fn a_program_with_few_directories_has_no_signature() {
+        let mut f = program(false);
+        let dirs = 0x98 + 112;
+        put(&mut f, dirs + 32, &0x7000_0000u32.to_le_bytes());
+        put(&mut f, dirs + 36, &64u32.to_le_bytes());
+        put(&mut f, dirs - 4, &4u32.to_le_bytes());
+        let size = |f: &[u8]| pe(&MemDev(f.to_vec()), 0, f.len() as u64).map(|r| r.2);
+        assert_eq!(size(&f), Some(3072));
+        put(&mut f, dirs - 4, &16u32.to_le_bytes());
+        assert_eq!(size(&f), None, "a signature past the end");
+        put(&mut f, dirs + 32, &3072u32.to_le_bytes());
+        f.resize(3136, 1);
+        assert_eq!(size(&f), Some(3136));
     }
 
     fn program(dll: bool) -> Vec<u8> {

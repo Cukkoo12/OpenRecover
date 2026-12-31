@@ -773,8 +773,6 @@ fn follow_to_eoi(
 
 /// How far a search looks.
 struct Deep {
-    /// Reading candidate data costs budget too.
-    charge_reads: bool,
     /// Bytes after a break where the next piece is looked for.
     window: u64,
     /// Cluster boundaries before a failure where the piece may end.
@@ -890,9 +888,6 @@ fn find_rest<'a>(
     let mut c = last + cluster;
     while c + 512 <= window_end {
         let want = chunk_len.min(window_end - c) as usize;
-        if deep.charge_reads {
-            *budget = budget.checked_sub(want as u64)?;
-        }
         let chunk = dev.read_at(c, want).ok()?;
         if chunk.is_empty() {
             return None;
@@ -1029,10 +1024,9 @@ pub(super) fn carve_jpeg(
     // time: Huffman data falls back in step after a skipped cluster, so wrong
     // middle pieces decode "validly" too, and a search that may use fewer
     // pieces finishes the right file sooner. Those searches look nearer and
-    // share a smaller budget that also pays for reading.
+    // share a smaller budget.
     let mut middles = Vec::with_capacity(MAX_MIDDLES);
     let mut deep = Deep {
-        charge_reads: false,
         window: FRAG_WINDOW,
         breaks: BREAK_CANDIDATES,
         searches: std::cell::Cell::new(1),
@@ -1054,7 +1048,6 @@ pub(super) fn carve_jpeg(
         Some(&mut middles),
     )
     .or_else(|| {
-        deep.charge_reads = false;
         deep.window = FRAG_WINDOW / 4;
         deep.breaks = BREAK_CANDIDATES;
         deep.searches.set(MAX_DEEP_SEARCHES);

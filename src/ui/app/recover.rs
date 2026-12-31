@@ -11,29 +11,27 @@ impl OpenRecoverApp {
         if dest.is_empty() {
             return WriteRisk::Safe;
         }
-        if let Some((idx, cached_dest, verdict)) = &self.same_vol_cache {
-            if *idx == self.selected_device_idx && cached_dest == dest {
+        let Some(source) = &self.scanned else {
+            return WriteRisk::Safe;
+        };
+        if let Some((id, cached_dest, verdict)) = &self.same_vol_cache {
+            if *id == source.id && cached_dest == dest {
                 return *verdict;
             }
         }
-        let verdict = self
-            .selected_device_idx
-            .and_then(|i| self.devices.get(i))
-            .map_or(WriteRisk::Safe, |d| {
-                write_risk(d, std::path::Path::new(dest))
-            });
-        self.same_vol_cache = Some((self.selected_device_idx, dest.to_string(), verdict));
+        let verdict = write_risk(source, std::path::Path::new(dest));
+        self.same_vol_cache = Some((source.id.clone(), dest.to_string(), verdict));
         verdict
     }
 
     pub(super) fn start_recovery(&mut self, ctx: &egui::Context) {
-        let Some(dev_idx) = self.selected_device_idx else {
-            return;
-        };
         if self.dest_dir.trim().is_empty() || self.dest_risk() == WriteRisk::SourceVolume {
             return;
         }
-        let device = &self.devices[dev_idx];
+        // What was scanned, whatever is chosen on the home screen by now.
+        let Some(device) = &self.scanned else {
+            return;
+        };
         let dest = PathBuf::from(self.dest_dir.trim());
         let chosen: Vec<RecoveredEntry> = self
             .entries
@@ -48,7 +46,7 @@ impl OpenRecoverApp {
         let reader = match self
             .active_reader
             .clone()
-            .or_else(|| open_device_reader(device).ok())
+            .or_else(|| scan::open_scanned(device))
         {
             Some(r) => r,
             None => {
@@ -91,7 +89,8 @@ impl OpenRecoverApp {
     pub(super) fn poll_recovery(&mut self) {
         let mut done = false;
         if let Some(ref rx) = self.recover_rx {
-            while let Ok(ev) = rx.try_recv() {
+            let (events, gone) = scan::drain(rx);
+            for ev in events {
                 match ev {
                     RecoverEvent::Progress {
                         done_files,
@@ -115,6 +114,11 @@ impl OpenRecoverApp {
                         done = true;
                     }
                 }
+            }
+            if gone && !done {
+                self.recovering = false;
+                self.recover_error = Some(self.lang.task_stopped().to_string());
+                done = true;
             }
         }
         if done {
@@ -146,7 +150,7 @@ impl OpenRecoverApp {
             }
             if let Some(fp) = folder {
                 // Case-insensitive like Windows: a picked folder may differ in case.
-                if !fp.is_empty() && !in_folder(e.folder_path(), fp) {
+                if !e.is_in_folder(fp) {
                     continue;
                 }
             }
@@ -204,7 +208,7 @@ impl OpenRecoverApp {
         for (i, &sel) in self.selected.iter().enumerate() {
             if sel {
                 cnt += 1;
-                bytes += self.entries[i].size;
+                bytes = u64::saturating_add(bytes, self.entries[i].size);
             }
         }
         self.selected_count = cnt;
@@ -245,8 +249,14 @@ impl OpenRecoverApp {
         let Some(rx) = &self.preview_rx else {
             return;
         };
-        let Ok((id, result)) = rx.try_recv() else {
-            return;
+        let (id, result) = match rx.try_recv() {
+            Ok(r) => r,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.preview_rx = None;
+                self.preview = PreviewData::Error(self.lang.task_stopped().to_string());
+                return;
+            }
         };
         self.preview_rx = None;
         if id != self.preview_entry_id {

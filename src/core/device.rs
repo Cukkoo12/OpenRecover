@@ -541,6 +541,15 @@ fn disk_copy_usable(boot: &[u8], file_system_readable: impl FnOnce() -> bool) ->
         || crate::core::refs::is_refs_boot(boot)
 }
 
+/// The source a found partition was found on, by id: `lost:<source>:<offset>`
+/// is read through whatever reads `<source>`.
+fn reader_id(mut id: &str) -> &str {
+    while let Some((parent, _)) = id.strip_prefix("lost:").and_then(|r| r.rsplit_once(':')) {
+        id = parent;
+    }
+    id
+}
+
 /// Unlocked BitLocker volumes of this run: the volume as listed, and its keys.
 /// Kept in memory only, so a saved scan never holds a key.
 static UNLOCKED: Mutex<Vec<(DeviceInfo, Arc<crate::core::bitlocker::Keys>)>> =
@@ -569,24 +578,35 @@ pub fn bitlocker_device(base: &DeviceInfo, secret: &str) -> io::Result<DeviceInf
     let plain = BitLockerDevice::new(raw, keys.clone());
     let mut list = UNLOCKED.lock().unwrap_or_else(|e| e.into_inner());
     let mut info = base.clone();
-    info.id = format!("bitlocker:{}", list.len());
+    // Named after the volume, so that a saved scan finds it again (once it is
+    // unlocked again) and never another one.
+    info.id = format!("bitlocker:{}", base.id);
     info.fs_kind = detect_filesystem(&plain);
     info.display_name = format!("BitLocker: {}", base.display_name);
     info.base_offset = 0;
     info.part_length = 0;
     info.total_bytes = plain.total_size();
+    list.retain(|(b, _)| b.id != base.id);
     list.push((base.clone(), keys));
     Ok(info)
 }
 
 /// The volume behind an unlocked BitLocker entry, read decrypted.
 fn open_unlocked(id: &str) -> Option<io::Result<Arc<dyn BlockDevice>>> {
-    let n: usize = id.strip_prefix("bitlocker:")?.parse().ok()?;
-    let (base, keys) = UNLOCKED
+    let base_id = id.strip_prefix("bitlocker:")?;
+    let unlocked = UNLOCKED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .get(n)
-        .cloned()?;
+        .iter()
+        .find(|(b, _)| b.id == base_id)
+        .cloned();
+    // Never the encrypted bytes in its place.
+    let Some((base, keys)) = unlocked else {
+        return Some(Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "This BitLocker volume is locked. Unlock it first.",
+        )));
+    };
     Some(open_raw_device(&base).map(|raw| {
         let raw = limit_to_range(raw, &base);
         Arc::new(crate::core::bitlocker::BitLockerDevice::new(raw, keys)) as Arc<dyn BlockDevice>
@@ -602,7 +622,8 @@ pub fn volume_read_blocked(info: &DeviceInfo) -> bool {
         let p = info.raw_device_path.as_str();
         let is_volume = p.len() == 6 && p.starts_with(r"\\.\") && p.ends_with(':');
         // An unlocked BitLocker entry is read decrypted, not from its path.
-        if !is_volume || info.bus_kind == BusKind::ImageFile || info.id.starts_with("bitlocker:") {
+        let decrypted = reader_id(&info.id).starts_with("bitlocker:");
+        if !is_volume || info.bus_kind == BusKind::ImageFile || decrypted {
             return false;
         }
         match WindowsRawDevice::open(p, info.sector_size) {
@@ -617,6 +638,16 @@ pub fn volume_read_blocked(info: &DeviceInfo) -> bool {
         let _ = info;
         false
     }
+}
+
+/// Whether the volume has the boot sector of FAT12 or FAT16.
+pub fn is_old_fat(dev: &dyn BlockDevice) -> bool {
+    dev.read_at(0, 512).is_ok_and(|b| {
+        b.len() == 512
+            && b[510..] == [0x55, 0xAA]
+            && matches!(b[0], 0xEB | 0xE9)
+            && matches!(&b[54..59], b"FAT12" | b"FAT16")
+    })
 }
 
 /// Discovered MBR/GPT partition entry.
@@ -643,7 +674,8 @@ pub fn parse_partitions(dev: &dyn BlockDevice) -> Vec<PartitionEntry> {
         let entry_size = u32::from_le_bytes(hdr[84..88].try_into().unwrap()) as usize;
         // The spec requires 128 * 2^n; anything huge is a corrupt header.
         if (128..=4096).contains(&entry_size) && num_entries > 0 {
-            if let Ok(table) = dev.read_at(part_lba * sector, num_entries * entry_size) {
+            let table_at = part_lba.saturating_mul(sector);
+            if let Ok(table) = dev.read_at(table_at, num_entries * entry_size) {
                 for i in 0..num_entries {
                     let base = i * entry_size;
                     if base + 128 > table.len() {
@@ -655,7 +687,8 @@ pub fn parse_partitions(dev: &dyn BlockDevice) -> Vec<PartitionEntry> {
                     }
                     let first_lba = u64::from_le_bytes(e[32..40].try_into().unwrap());
                     let last_lba = u64::from_le_bytes(e[40..48].try_into().unwrap());
-                    if last_lba < first_lba {
+                    // Past any disk there is: a damaged entry.
+                    if last_lba < first_lba || last_lba >= u64::MAX / sector {
                         continue;
                     }
                     let name_u16: Vec<u16> = e[56..128]
@@ -684,6 +717,12 @@ pub fn parse_partitions(dev: &dyn BlockDevice) -> Vec<PartitionEntry> {
                 }
             }
         }
+        return parts;
+    }
+
+    // The boot sector of a volume ends like an MBR, with code where the
+    // partitions would be.
+    if is_old_fat(dev) {
         return parts;
     }
 
@@ -833,10 +872,11 @@ pub fn raid_device(spec: &crate::core::raid::RaidSpec) -> io::Result<DeviceInfo>
 
 /// Opens the raw device behind `info` with no bad-sector handling and no cache.
 fn open_raw_device(info: &DeviceInfo) -> io::Result<Arc<dyn BlockDevice>> {
-    if let Some(dev) = open_unlocked(&info.id) {
+    let id = reader_id(&info.id);
+    if let Some(dev) = open_unlocked(id) {
         return dev;
     }
-    if crate::core::raid::is_raid_id(&info.id) {
+    if crate::core::raid::is_raid_id(id) {
         return crate::core::raid::open(&info.raw_device_path, &open_path);
     }
     if info.bus_kind == BusKind::ImageFile {
@@ -972,40 +1012,50 @@ pub fn inspect_image_file(path: &Path) -> io::Result<Vec<DeviceInfo>> {
 /// Deleted files are only listed in the volume-wide MFT / FAT, not inside their
 /// old folder, so "scan this folder" means: scan its volume, show that subtree.
 pub fn locate_folder(devices: &[DeviceInfo], folder: &Path) -> Option<(usize, String)> {
-    let raw = folder.to_string_lossy().replace('/', "\\");
-    let path = raw.strip_prefix("\\\\?\\").unwrap_or(&raw);
-    let path_lower = path.to_lowercase();
-    let (idx, mount_len) = devices
+    let raw = folder.to_string_lossy();
+    let raw = raw.strip_prefix("\\\\?\\").unwrap_or(&raw);
+    // A Linux path keeps its backslashes: there they belong to a name.
+    let windows = !raw.starts_with('/');
+    let slashes = |s: &str| match windows {
+        true => s.replace('\\', "/"),
+        false => s.to_string(),
+    };
+    let path = slashes(raw);
+    let (idx, rel) = devices
         .iter()
         .enumerate()
         .filter(|(_, d)| d.bus_kind != BusKind::ImageFile && !d.is_physical_partition)
         .filter_map(|(i, d)| {
-            let m = d
-                .mount_point
-                .as_deref()?
-                .trim_end_matches('\\')
-                .to_lowercase();
-            let rest = path_lower.strip_prefix(&m)?;
-            (rest.is_empty() || rest.starts_with('\\')).then_some((i, m.chars().count()))
+            let mount = slashes(d.mount_point.as_deref()?);
+            Some((i, below(&path, mount.trim_end_matches('/'), windows)?))
         })
-        .max_by_key(|&(_, len)| len)?;
-    let inside: String = path.chars().skip(mount_len).collect();
-    let rel = inside.trim_matches('\\').replace('\\', "/");
-    Some((idx, rel))
+        .min_by_key(|(_, rest)| rest.len())?;
+    Some((idx, rel.trim_matches('/').to_string()))
+}
+
+/// What follows the folder `mount` in `path`, if it lies there.
+fn below<'a>(path: &'a str, mount: &str, ignore_case: bool) -> Option<&'a str> {
+    let mut rest = path.chars();
+    for m in mount.chars() {
+        let c = rest.next()?;
+        // Letter by letter: lower case can be longer than upper case.
+        if c != m && !(ignore_case && c.to_lowercase().eq(m.to_lowercase())) {
+            return None;
+        }
+    }
+    let rest = rest.as_str();
+    (rest.is_empty() || rest.starts_with(['/', '\\'])).then_some(rest)
 }
 
 /// Drive-letter prefix comparison, used when the volume APIs are unavailable.
 fn mount_prefix_matches(mount: &str, dest_dir: &Path) -> bool {
-    let src_prefix = mount.trim_end_matches(['\\', '/']).to_ascii_uppercase();
-    if src_prefix.len() < 2 {
+    let mount = mount.trim_end_matches(['\\', '/']);
+    if mount.len() < 2 {
         return false;
     }
     let abs = std::fs::canonicalize(dest_dir).unwrap_or_else(|_| dest_dir.to_path_buf());
-    let mut dst_str = abs.to_string_lossy().to_ascii_uppercase();
-    if let Some(stripped) = dst_str.strip_prefix("\\\\?\\") {
-        dst_str = stripped.to_string();
-    }
-    dst_str.starts_with(&src_prefix)
+    let abs = abs.to_string_lossy();
+    below(abs.strip_prefix("\\\\?\\").unwrap_or(&abs), mount, true).is_some()
 }
 
 /// What writing into a folder could do to the data being recovered.
@@ -1045,10 +1095,17 @@ fn disk_risk(source: Option<u32>, dest: &[u32]) -> WriteRisk {
 ///   destination lives anywhere on that physical disk. These have no drive letter,
 ///   so the old letter check let `C:\Restored` through while scanning the disk
 ///   that holds C:.
-/// - Disk image files are plain files and can be recovered next to themselves.
+/// - Disk image files are plain files and can be recovered next to themselves,
+///   only not onto themselves.
 pub fn write_risk(source: &DeviceInfo, dest_dir: &Path) -> WriteRisk {
     if source.bus_kind == BusKind::ImageFile {
-        return WriteRisk::Safe;
+        let real = |p: &Path| std::fs::canonicalize(p).ok();
+        let image = real(Path::new(&source.raw_device_path));
+        return if image.is_some() && image == real(dest_dir) {
+            WriteRisk::SourceVolume
+        } else {
+            WriteRisk::Safe
+        };
     }
     if let Some(root) = crate::core::shadow::origin_root(source) {
         // Writing onto the snapshotted volume can make Windows delete old
@@ -1702,7 +1759,7 @@ mod win {
                 let fs_kind = match fs_str.to_ascii_uppercase().as_str() {
                     "NTFS" => FileSystemKind::Ntfs,
                     "EXFAT" => FileSystemKind::ExFat,
-                    "FAT32" | "FAT" => FileSystemKind::Fat32,
+                    "FAT32" => FileSystemKind::Fat32,
                     "REFS" => FileSystemKind::ReFs,
                     _ => FileSystemKind::Unknown,
                 };
@@ -2318,5 +2375,139 @@ mod locate_folder_tests {
         // "C:\Mount\DataOld" is not inside the "C:\Mount\Data" mount point.
         assert_eq!(at(r"C:\Mount\DataOld"), Some((0, "Mount/DataOld".into())));
         assert_eq!(at(r"E:\Nothing"), None);
+        // Letters whose lower case is longer, before and inside the match.
+        assert_eq!(
+            at(r"C:\İİİ\Yeni"),
+            Some((0, "İİİ/Yeni".into())),
+            "nothing is cut off"
+        );
+        let devices = vec![vol(r"C:\"), vol(r"C:\İş\Veri\")];
+        let found = locate_folder(&devices, Path::new(r"c:\İş\veri\Fotoğraf"));
+        assert_eq!(found, Some((1, "Fotoğraf".into())));
+    }
+
+    #[test]
+    fn linux_folders_map_to_their_volume() {
+        let devices = vec![vol("/"), vol("/media/musa/USB"), vol("/home")];
+        let at = |p: &str| locate_folder(&devices, Path::new(p));
+        assert_eq!(at("/media/musa/USB/Film"), Some((1, "Film".into())));
+        assert_eq!(at("/media/musa/USB"), Some((1, String::new())));
+        assert_eq!(
+            at("/media/musa/usb/x"),
+            Some((0, "media/musa/usb/x".into()))
+        );
+        assert_eq!(at("/home/a\\b"), Some((2, "a\\b".into())));
+        assert_eq!(at("/homes"), Some((0, "homes".into())));
+    }
+
+    #[test]
+    fn a_mount_prefix_ends_at_a_separator() {
+        assert!(mount_prefix_matches("/mnt/usb", Path::new("/mnt/usb/out")));
+        assert!(!mount_prefix_matches(
+            "/mnt/usb",
+            Path::new("/mnt/usb2/out")
+        ));
+        assert!(mount_prefix_matches(r"Q:\", Path::new(r"q:\out")));
+    }
+
+    #[test]
+    fn sources_on_other_sources_open_through_them() {
+        assert_eq!(reader_id(r"lost:img:C:\a.img:0:1048576"), r"img:C:\a.img:0");
+        assert_eq!(
+            reader_id("lost:lost:bitlocker:vol:E::5:9"),
+            "bitlocker:vol:E:"
+        );
+        assert_eq!(reader_id("vol:E:"), "vol:E:");
+
+        // A locked volume is refused, not read encrypted; so is one named by
+        // its number, as scans saved by older versions have it.
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("openrecover_ids_{}.img", std::process::id()));
+        let path2 = path.with_extension("b.img");
+        std::fs::write(&path, vec![1u8; 128 * 1024]).unwrap();
+        std::fs::write(&path2, vec![2u8; 128 * 1024]).unwrap();
+        let mut dev = vol("X");
+        dev.bus_kind = BusKind::ImageFile;
+        dev.raw_device_path = path.display().to_string();
+        for id in [
+            "bitlocker:0",
+            "bitlocker:vol:E:",
+            "lost:bitlocker:vol:E::512",
+        ] {
+            dev.id = id.into();
+            assert!(open_device_reader(&dev).is_err(), "{id}");
+        }
+        // A partition found on an array reads the array.
+        let spec = format!("raid0:64k:{},{}", path.display(), path2.display());
+        dev.bus_kind = BusKind::Virtual;
+        dev.id = format!("lost:{spec}:65536");
+        dev.raw_device_path = spec;
+        dev.base_offset = 65536;
+        let got = open_device_reader(&dev).unwrap().read_at(0, 4).unwrap();
+        assert_eq!(got, [2; 4]);
+
+        // An image can take recovered files next to it, but not itself.
+        dev.bus_kind = BusKind::ImageFile;
+        dev.raw_device_path = path.display().to_string();
+        assert_eq!(write_risk(&dev, &path), WriteRisk::SourceVolume);
+        assert_eq!(write_risk(&dev, &path2), WriteRisk::Safe);
+        assert_eq!(write_risk(&dev, &dir), WriteRisk::Safe);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&path2);
+    }
+
+    #[test]
+    fn a_fat16_volume_is_neither_fat32_nor_a_disk_with_partitions() {
+        let mut boot = vec![0x41u8; 4096];
+        boot[0] = 0xEB;
+        boot[54..62].copy_from_slice(b"FAT16   ");
+        boot[82..90].fill(0);
+        boot[510..512].copy_from_slice(&[0x55, 0xAA]);
+        let path = std::env::temp_dir().join(format!("openrecover_f16_{}.img", std::process::id()));
+        std::fs::write(&path, &boot).unwrap();
+        let dev = ImageFileDevice::open(&path).unwrap();
+        assert!(is_old_fat(&dev));
+        assert!(parse_partitions(&dev).is_empty());
+        drop(dev);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_damaged_partition_table_does_not_overflow() {
+        let mut disk = vec![0u8; 64 * 512];
+        disk[512..520].copy_from_slice(b"EFI PART");
+        disk[512 + 72..512 + 80].copy_from_slice(&2u64.to_le_bytes());
+        disk[512 + 80..512 + 84].copy_from_slice(&4u32.to_le_bytes());
+        disk[512 + 84..512 + 88].copy_from_slice(&128u32.to_le_bytes());
+        for (i, (first, last)) in [(1 << 60, u64::MAX), (0, u64::MAX), (40, 49)]
+            .iter()
+            .enumerate()
+        {
+            let e = 1024 + i * 128;
+            disk[e] = 1;
+            disk[e + 32..e + 40].copy_from_slice(&u64::to_le_bytes(*first));
+            disk[e + 40..e + 48].copy_from_slice(&u64::to_le_bytes(*last));
+        }
+        struct Mem(Vec<u8>);
+        impl BlockDevice for Mem {
+            fn read_at(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+                let o = offset.min(self.0.len() as u64) as usize;
+                Ok(self.0[o..(o + len).min(self.0.len())].to_vec())
+            }
+            fn total_size(&self) -> u64 {
+                self.0.len() as u64
+            }
+            fn sector_size(&self) -> u32 {
+                512
+            }
+        }
+        let parts = parse_partitions(&Mem(disk.clone()));
+        assert_eq!(parts.len(), 1);
+        assert_eq!(
+            (parts[0].offset_bytes, parts[0].size_bytes),
+            (40 * 512, 5120)
+        );
+        disk[512 + 72..512 + 80].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(parse_partitions(&Mem(disk)).is_empty());
     }
 }

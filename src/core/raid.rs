@@ -97,11 +97,24 @@ fn size_text(n: u64) -> String {
     }
 }
 
+/// A member's path without the comma that separates members.
+fn escape(path: &str) -> String {
+    if path.contains(',') || path.contains("%2C") || path.contains("%25") {
+        path.replace('%', "%25").replace(',', "%2C")
+    } else {
+        path.to_string()
+    }
+}
+
+fn unescape(path: &str) -> String {
+    path.replace("%2C", ",").replace("%25", "%")
+}
+
 impl RaidSpec {
     /// Reads a spec: `<level>:<chunk>[:<layout>][@<data offset>[+<member size>]]:<members>`,
     /// e.g. `raid5:64k:ls:a.img,b.img,missing`, `raid0:128k:a.img,b.img`,
     /// `raid1:a.img,b.img`, `span:a.img,b.img`, `raid5:512k:ls@1m:...`.
-    /// Member paths may not hold commas.
+    /// A comma in a member's path is written `%2C`.
     pub fn parse(spec: &str) -> Result<Self, String> {
         let mut tokens = spec.split(':');
         let mut offsets = None;
@@ -142,7 +155,7 @@ impl RaidSpec {
             .split(',')
             .map(str::trim)
             .filter(|m| !m.is_empty())
-            .map(|m| (!m.eq_ignore_ascii_case("missing")).then(|| m.to_string()))
+            .map(|m| (!m.eq_ignore_ascii_case("missing")).then(|| unescape(m)))
             .collect();
         let (data_offset, member_size) = offsets.unwrap_or((0, 0));
         let spec = Self {
@@ -171,6 +184,10 @@ impl RaidSpec {
         if self.members.len() < min {
             return Err(format!("at least {min} members are needed"));
         }
+        let striped = matches!(self.level, Level::Stripe | Level::Parity(_));
+        if striped && self.chunk < 512 {
+            return Err(format!("bad chunk size: {}", self.chunk));
+        }
         if present < needed {
             return Err("too many members are missing to read the array".to_string());
         }
@@ -182,7 +199,7 @@ impl RaidSpec {
         let members = self
             .members
             .iter()
-            .map(|m| m.as_deref().unwrap_or("missing"))
+            .map(|m| m.as_deref().map_or("missing".to_string(), escape))
             .collect::<Vec<_>>()
             .join(",");
         let offsets = if self.data_offset > 0 || self.member_size > 0 {
@@ -512,8 +529,8 @@ fn parse_md(b: &[u8]) -> Option<MdMember> {
         chunk: u64::from(u32_at(88)) * 512,
         raid_disks: u32_at(92),
         role,
-        data_offset: u64_at(128) * 512,
-        size: u64_at(80) * 512,
+        data_offset: u64_at(128).saturating_mul(512),
+        size: u64_at(80).saturating_mul(512),
         events: u64_at(200),
     })
 }
@@ -547,6 +564,13 @@ pub fn detect_md(
     };
     if first.level == 4 {
         return Err("RAID level 4 is not supported".to_string());
+    }
+    // md itself allows 384 members at most.
+    if first.raid_disks > 384 {
+        return Err(format!(
+            "{} members: a damaged superblock",
+            first.raid_disks
+        ));
     }
     let mut members = vec![None; first.raid_disks as usize];
     for (p, m) in &found {
@@ -719,12 +743,16 @@ mod tests {
             "span:a,b,c",
             "raid5:512k:rs@1m+100m:a,b,c",
             r"raid0:64k:C:\disks\a.img,D:\b.img",
+            r"raid0:64k:C:\a%2C b\100%25.img,D:\b.img",
         ] {
             let spec = RaidSpec::parse(s).unwrap();
             assert_eq!(spec.to_spec(), s);
             assert!(is_raid_id(s));
         }
         assert!(RaidSpec::parse("raid5:64k:ls:a,missing,missing").is_err());
+        let mut spec = RaidSpec::parse("span:a,b").unwrap();
+        spec.members[0] = Some("x, y %2C 5%25.img".to_string());
+        assert_eq!(RaidSpec::parse(&spec.to_spec()).unwrap(), spec);
         assert!(RaidSpec::parse("raid6:64k:a,b,c,d").is_err());
         assert!(RaidSpec::parse("raid0:3k:a,b").is_err());
         assert_eq!(

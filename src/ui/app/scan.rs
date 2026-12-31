@@ -2,6 +2,53 @@
 
 use super::*;
 
+/// The drives found now, with what the user added to the old list: images,
+/// arrays, unlocked volumes and found partitions whose drive is still there,
+/// and the shadow copies until they are listed anew.
+pub(super) fn with_added_sources(
+    mut fresh: Vec<DeviceInfo>,
+    old: Vec<DeviceInfo>,
+) -> Vec<DeviceInfo> {
+    for d in old {
+        let here = |f: &DeviceInfo| f.raw_device_path == d.raw_device_path;
+        let keep = d.bus_kind == BusKind::ImageFile
+            || crate::core::raid::is_raid_id(&d.raw_device_path)
+            || shadow::origin_root(&d).is_some()
+            || ((d.id.starts_with("bitlocker:") || d.id.starts_with("lost:"))
+                && fresh.iter().any(here));
+        if keep && fresh.iter().all(|f| f.id != d.id) {
+            fresh.push(d);
+        }
+    }
+    fresh
+}
+
+/// Opens the source of a saved scan, unless another drive has its place now.
+pub(super) fn open_scanned(dev: &DeviceInfo) -> Option<Arc<dyn BlockDevice>> {
+    if dev.bus_kind != BusKind::ImageFile && took_its_place(dev, &enumerate_devices()) {
+        return None;
+    }
+    open_device_reader(dev).ok()
+}
+
+/// Whether what is listed under the id of `dev` now has another size.
+pub(super) fn took_its_place(dev: &DeviceInfo, now: &[DeviceInfo]) -> bool {
+    now.iter()
+        .any(|d| d.id == dev.id && d.total_bytes != dev.total_bytes)
+}
+
+/// What a worker has sent so far, and whether it is gone (also when it ended
+/// in a panic, without a last word).
+pub(super) fn drain<T>(rx: &mpsc::Receiver<T>) -> (Vec<T>, bool) {
+    let mut out = Vec::new();
+    loop {
+        match rx.try_recv() {
+            Ok(ev) => out.push(ev),
+            Err(e) => return (out, e == mpsc::TryRecvError::Disconnected),
+        }
+    }
+}
+
 impl OpenRecoverApp {
     /// Adds the shadow copies once the background listing is done, keeping the
     /// selected source selected.
@@ -9,8 +56,10 @@ impl OpenRecoverApp {
         let Some(rx) = &self.shadow_rx else {
             return;
         };
-        let Ok(found) = rx.try_recv() else {
-            return;
+        let found = match rx.try_recv() {
+            Ok(f) => f,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => Vec::new(),
         };
         self.shadow_rx = None;
         let selected_id = self
@@ -30,14 +79,17 @@ impl OpenRecoverApp {
     }
 
     pub(super) fn refresh_devices(&mut self, ctx: &egui::Context) {
-        let images: Vec<DeviceInfo> = self
+        let old = std::mem::take(&mut self.devices);
+        let selected = self.selected_device_idx.and_then(|i| old.get(i));
+        let selected = selected.map(|d| d.id.clone());
+        self.devices = with_added_sources(enumerate_devices(), old);
+        self.selected_device_idx = self
             .devices
             .iter()
-            .filter(|d| d.bus_kind == BusKind::ImageFile)
-            .cloned()
-            .collect();
-        self.devices = enumerate_devices();
-        self.devices.extend(images);
+            .position(|d| Some(&d.id) == selected.as_ref());
+        // A drive letter can be another drive by now.
+        self.same_vol_cache = None;
+        self.trim_cache.clear();
         if self.shadow_rx.is_none() {
             self.shadow_rx = list_shadows_in_background(ctx);
         }
@@ -67,14 +119,28 @@ impl OpenRecoverApp {
                 if first_new < self.devices.len() {
                     self.selected_device_idx = Some(first_new);
                     self.show_home = true;
+                    self.hex = None;
                 }
             }
         }
     }
 
-    /// Whether the selected source wipes the data of deleted files.
+    /// Whether the source chosen on the home screen wipes the data of deleted
+    /// files.
     pub(super) fn selected_source_trims(&mut self) -> bool {
-        let Some(device) = self.selected_device_idx.and_then(|i| self.devices.get(i)) else {
+        let device = self.selected_device_idx.and_then(|i| self.devices.get(i));
+        let device = device.cloned();
+        self.source_trims(device.as_ref())
+    }
+
+    /// The same for the one the results came from.
+    pub(super) fn scanned_source_trims(&mut self) -> bool {
+        let device = self.scanned.clone();
+        self.source_trims(device.as_ref())
+    }
+
+    fn source_trims(&mut self, device: Option<&DeviceInfo>) -> bool {
+        let Some(device) = device else {
             return false;
         };
         if let Some(&trims) = self.trim_cache.get(&device.id) {
@@ -85,7 +151,15 @@ impl OpenRecoverApp {
         trims
     }
 
+    /// Scans the chosen source and lists all of it.
     pub(super) fn start_scan(&mut self, ctx: &egui::Context) {
+        self.pending_folder = None;
+        self.scan_selected(ctx);
+    }
+
+    /// Scans the chosen source, now or once the questions it takes are
+    /// answered, and lists what `pending_folder` says.
+    fn scan_selected(&mut self, ctx: &egui::Context) {
         let Some(dev_idx) = self.selected_device_idx else {
             return;
         };
@@ -301,8 +375,14 @@ impl OpenRecoverApp {
         let Some(rx) = &self.snapshot_rx else {
             return;
         };
-        let Ok(result) = rx.try_recv() else {
-            return;
+        let result = match rx.try_recv() {
+            Ok(r) => r,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.snapshot_rx = None;
+                self.scan_error = Some(self.lang.task_stopped().to_string());
+                return;
+            }
         };
         self.snapshot_rx = None;
         match result {
@@ -407,8 +487,7 @@ impl OpenRecoverApp {
         self.show_home = false;
         self.scanning = true;
         self.busy_task = BusyTask::Scan;
-        // A folder filter only applies to the scan "Scan a Folder" starts right after.
-        self.pending_folder = None;
+        self.hex = None;
         self.scan_error = None;
         self.home_notice = None;
         self.scan_warnings.clear();
@@ -432,6 +511,7 @@ impl OpenRecoverApp {
         self.active_folder_filter = None;
 
         self.active_reader = open_device_reader(&device).ok();
+        self.scanned = Some(device.clone());
 
         let cancel = Arc::new(AtomicBool::new(false));
         self.scan_cancel = Arc::clone(&cancel);
@@ -480,6 +560,8 @@ impl OpenRecoverApp {
 
         let cancel = Arc::new(AtomicBool::new(false));
         self.scan_cancel = Arc::clone(&cancel);
+        let done = Arc::new(AtomicBool::new(false));
+        self.scan_done = Arc::clone(&done);
         let (tx, rx) = mpsc::channel();
         self.part_rx = Some(rx);
         let ctx = ctx.clone();
@@ -497,6 +579,7 @@ impl OpenRecoverApp {
                 Err(e) => PartEvent::Failed(e.to_string()),
             };
             let _ = tx.send(ev);
+            done.store(true, Ordering::Release);
             ctx.request_repaint();
         });
     }
@@ -506,7 +589,8 @@ impl OpenRecoverApp {
             return;
         };
         let mut finished = false;
-        while let Ok(ev) = rx.try_recv() {
+        let (events, gone) = drain(&rx);
+        for ev in events {
             match ev {
                 PartEvent::Progress(frac, n) => {
                     self.scan_fraction = frac;
@@ -534,6 +618,10 @@ impl OpenRecoverApp {
                     finished = true;
                 }
             }
+        }
+        if gone && !finished {
+            self.scan_error = Some(self.lang.task_stopped().to_string());
+            finished = true;
         }
         if finished {
             self.scanning = false;
@@ -635,6 +723,8 @@ impl OpenRecoverApp {
 
         let cancel = Arc::new(AtomicBool::new(false));
         self.scan_cancel = Arc::clone(&cancel);
+        let done = Arc::new(AtomicBool::new(false));
+        self.scan_done = Arc::clone(&done);
         let (tx, rx) = mpsc::channel();
         self.img_rx = Some(rx);
         let ctx = ctx.clone();
@@ -658,6 +748,7 @@ impl OpenRecoverApp {
                 Err(e) => ImgEvent::Failed(e.to_string()),
             };
             let _ = tx.send(ev);
+            done.store(true, Ordering::Release);
             ctx.request_repaint();
         });
     }
@@ -667,7 +758,8 @@ impl OpenRecoverApp {
             return;
         };
         let mut finished = false;
-        while let Ok(ev) = rx.try_recv() {
+        let (events, gone) = drain(&rx);
+        for ev in events {
             match ev {
                 ImgEvent::Progress(p) => {
                     let handled = p.good_bytes + p.bad_bytes;
@@ -701,7 +793,10 @@ impl OpenRecoverApp {
                 ImgEvent::Done(sum) => {
                     let out = self.img_out.clone().unwrap_or_default();
                     let first_new = self.devices.len();
-                    if let Ok(imgs) = inspect_image_file(&out) {
+                    // Part of an image isn't a source yet: what is missing
+                    // from it reads as zeros.
+                    let opened = sum.complete().then(|| inspect_image_file(&out));
+                    if let Some(Ok(imgs)) = opened {
                         self.devices.extend(imgs);
                         if self.devices.len() > first_new {
                             self.selected_device_idx = Some(first_new);
@@ -713,6 +808,10 @@ impl OpenRecoverApp {
                 }
             }
         }
+        if gone && !finished {
+            self.scan_error = Some(self.lang.task_stopped().to_string());
+            finished = true;
+        }
         if finished {
             self.scanning = false;
             self.show_home = true;
@@ -723,11 +822,7 @@ impl OpenRecoverApp {
 
     /// Saves the current results to a `.orscan` file the user picks.
     pub(super) fn save_scan_dialog(&mut self) {
-        let Some(device) = self
-            .selected_device_idx
-            .and_then(|i| self.devices.get(i))
-            .cloned()
-        else {
+        let Some(device) = self.scanned.clone() else {
             return;
         };
         let default_name = format!("{}_scan.orscan", file_stem(&device));
@@ -788,7 +883,8 @@ impl OpenRecoverApp {
             });
         self.selected_device_idx = Some(idx);
 
-        self.active_reader = open_device_reader(&dev).ok();
+        self.active_reader = open_scanned(&dev);
+        self.scanned = Some(dev.clone());
         self.scan_warnings = session.warnings;
         if self.active_reader.is_none() {
             self.scan_warnings
@@ -806,6 +902,9 @@ impl OpenRecoverApp {
         self.drawer_last_idx = None;
         self.preview = PreviewData::None;
         self.preview_rx = None;
+        // Until they are filtered again: the old list may be longer.
+        self.filtered_indices.clear();
+        self.hex = None;
         self.recover_summary = None;
         self.recover_error = None;
         self.active_folder_filter = None;
@@ -827,14 +926,15 @@ impl OpenRecoverApp {
         };
         self.selected_device_idx = Some(idx);
         self.scan_mode = ScanMode::QuickTree;
-        self.start_scan(ctx);
         self.pending_folder = Some(rel);
+        self.scan_selected(ctx);
     }
 
     pub(super) fn poll_scan(&mut self) {
         let mut done = false;
         if let Some(ref rx) = self.scan_rx {
-            while let Ok(ev) = rx.try_recv() {
+            let (events, gone) = drain(rx);
+            for ev in events {
                 match ev {
                     ScanEvent::Progress {
                         stage,
@@ -874,6 +974,12 @@ impl OpenRecoverApp {
                         done = true;
                     }
                 }
+            }
+            if gone && !done {
+                self.scanning = false;
+                self.scan_error = Some(self.lang.task_stopped().to_string());
+                self.pending_folder = None;
+                done = true;
             }
         }
         if done {

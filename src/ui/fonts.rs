@@ -82,11 +82,9 @@ fn add_font(
             name.to_owned(),
             std::sync::Arc::new(egui::FontData::from_owned(bytes)),
         );
-        fonts
-            .families
-            .entry(family)
-            .or_default()
-            .insert(position, name.to_owned());
+        let list = fonts.families.entry(family).or_default();
+        // The font meant to be before it can be missing.
+        list.insert(position.min(list.len()), name.to_owned());
     }
 }
 

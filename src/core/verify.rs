@@ -536,14 +536,20 @@ fn check_isobmff(path: &Path) -> Result<bool, String> {
         if size < 8 {
             return bad(format!("damaged box at offset {}", pos));
         }
-        if kind == b"moov" {
-            moov = Some((pos + 8, size - 8));
-        }
-        if pos + size > len {
+        // Subtracted, not added: a damaged 64-bit size can be anything.
+        if size > len - pos {
             return bad(format!(
                 "'{}' box is cut off",
                 String::from_utf8_lossy(kind)
             ));
+        }
+        if kind == b"moov" {
+            // Behind the header, which a 64-bit size makes longer.
+            let header = if h[..4] == [0, 0, 0, 1] { 16 } else { 8 };
+            if size < header {
+                return bad(format!("damaged box at offset {}", pos));
+            }
+            moov = Some((pos + header, size - header));
         }
         pos += size;
     }
@@ -691,6 +697,26 @@ mod tests {
 
         let t = tmp("cut.zip", &good[..good.len() - 30]);
         assert!(matches!(verify_file(&t.0, "zip"), Verdict::Bad(_)));
+    }
+
+    #[test]
+    fn mp4_boxes_with_64_bit_sizes_end() {
+        let big = |kind: &[u8; 4], size: u64| {
+            let mut b = 1u32.to_be_bytes().to_vec();
+            b.extend_from_slice(kind);
+            b.extend_from_slice(&size.to_be_bytes());
+            b
+        };
+        let ftyp = [&[0, 0, 0, 16][..], b"ftypisom", &[0; 4]].concat();
+        // Added to the offset, this size would lead back to the start.
+        for size in [0u64.wrapping_sub(16), u64::MAX, 1 << 63, 7, 0] {
+            let f = tmp("wrap.mp4", &[&ftyp[..], &big(b"mdat", size)].concat());
+            assert!(check_isobmff(&f.0).is_err(), "{size:#x}");
+        }
+        let f = tmp("short.mp4", &[&ftyp[..], &big(b"moov", 12)].concat());
+        assert!(check_isobmff(&f.0).is_err());
+        let f = tmp("fine.mp4", &[&ftyp[..], &big(b"moov", 16)].concat());
+        assert_eq!(check_isobmff(&f.0), Ok(true));
     }
 
     #[test]

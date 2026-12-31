@@ -228,6 +228,9 @@ pub struct OpenRecoverApp {
     pending_preview_first: bool,
 
     devices: Vec<DeviceInfo>,
+    /// The source the results came from; the one chosen on the home screen
+    /// can be another.
+    scanned: Option<DeviceInfo>,
     selected_device_idx: Option<usize>,
     show_physical_disks: bool,
     scan_mode: ScanMode,
@@ -309,8 +312,8 @@ pub struct OpenRecoverApp {
     filters_changed_at: f64,
     drawer_last_idx: Option<usize>,
 
-    // (source index, destination) -> "would overwrite the source" verdict
-    same_vol_cache: Option<(Option<usize>, String, WriteRisk)>,
+    // (source id, destination) -> "would overwrite the source" verdict
+    same_vol_cache: Option<(String, String, WriteRisk)>,
 
     /// Per source id: whether it wipes deleted data (asking opens the drive).
     trim_cache: HashMap<String, bool>,
@@ -427,6 +430,7 @@ impl OpenRecoverApp {
             pending_preview_first,
 
             devices,
+            scanned: None,
             selected_device_idx: selected_idx,
             show_physical_disks: false,
             scan_mode: initial_mode,
@@ -545,6 +549,20 @@ impl eframe::App for OpenRecoverApp {
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
         }
+        // Closing during a recovery: the file being written is marked as cut off.
+        if let Some(rx) = self.recover_rx.take().filter(|_| self.recovering) {
+            self.recover_cancel.store(true, Ordering::Relaxed);
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(4);
+            while let Some(left) = until.checked_duration_since(std::time::Instant::now()) {
+                if !matches!(rx.recv_timeout(left), Ok(RecoverEvent::Progress { .. })) {
+                    break;
+                }
+            }
+        }
+        // One being made is only known when it is done.
+        if let Some(rx) = self.snapshot_rx.take() {
+            let _ = rx.recv_timeout(std::time::Duration::from_secs(20));
+        }
         // Temporary shadow copies taken for BitLocker volumes are ours to remove.
         shadow::delete_temp_snapshots();
         // Held back while the app folder shared a volume with a scanned source.
@@ -574,7 +592,7 @@ impl eframe::App for OpenRecoverApp {
         self.render_resume_dir_offer(ctx);
         self.render_raid_dialog(ctx);
         self.render_bitlocker_dialog(ctx);
-        if self.scanning || self.recovering {
+        if self.scanning || self.recovering || self.snapshot_rx.is_some() {
             // Single, capped heartbeat that drives progress polling and all busy animations.
             ctx.request_repaint_after(BUSY_FRAME);
         }
@@ -709,13 +727,15 @@ fn short_device_title(dev: &DeviceInfo) -> String {
     format!("{unlocked}{drive}")
 }
 
-/// `folder_path` equals `folder` or lies below it, ignoring ASCII case.
-fn in_folder(folder_path: &str, folder: &str) -> bool {
-    let n = folder.len();
-    folder_path.len() >= n
-        && folder_path.is_char_boundary(n)
-        && folder_path[..n].eq_ignore_ascii_case(folder)
-        && (folder_path.len() == n || folder_path.as_bytes()[n] == b'/')
+/// Opens a file or folder in the program the system has for it.
+fn open_with_system(path: &std::path::Path) {
+    let opener = if cfg!(windows) {
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+        PathBuf::from(root).join("explorer.exe")
+    } else {
+        PathBuf::from("xdg-open")
+    };
+    let _ = std::process::Command::new(opener).arg(path).spawn();
 }
 
 /// `short_device_title` cut to `max` characters with an ellipsis, for pills
@@ -838,6 +858,78 @@ fn format_hex_dump(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn source(id: &str, path: &str, bus_kind: BusKind, total_bytes: u64) -> DeviceInfo {
+        DeviceInfo {
+            id: id.into(),
+            display_name: id.into(),
+            mount_point: None,
+            volume_label: String::new(),
+            fs_kind: crate::core::types::FileSystemKind::Ntfs,
+            bus_kind,
+            is_removable: false,
+            is_physical_partition: false,
+            total_bytes,
+            free_bytes: 0,
+            sector_size: 512,
+            base_offset: 0,
+            part_length: 0,
+            raw_device_path: path.into(),
+            physical_disk_number: None,
+        }
+    }
+
+    #[test]
+    fn refreshing_keeps_what_the_user_added() {
+        let usb = |id: &str, path: &str| source(id, path, BusKind::Usb, 1);
+        let old = vec![
+            usb("vol:C:", "c"),
+            usb("vol:E:", "e"),
+            source("img:a.img:0", "a.img", BusKind::ImageFile, 1),
+            source("raid1:x,y", "raid1:x,y", BusKind::Virtual, 1),
+            usb("lost:raid1:x,y:512", "raid1:x,y"),
+            usb("bitlocker:vol:C:", "c"),
+            usb("lost:vol:C::512", "c"),
+            usb("bitlocker:vol:E:", "e"),
+            usb(r"vss:C:\|copy1", "copy1"),
+        ];
+        // The stick at E: is gone.
+        let now = scan::with_added_sources(vec![usb("vol:C:", "c"), usb("vol:F:", "f")], old);
+        let ids: Vec<&str> = now.iter().map(|d| d.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "vol:C:",
+                "vol:F:",
+                "img:a.img:0",
+                "raid1:x,y",
+                "lost:raid1:x,y:512",
+                "bitlocker:vol:C:",
+                "lost:vol:C::512",
+                r"vss:C:\|copy1"
+            ]
+        );
+    }
+
+    #[test]
+    fn another_drive_under_the_same_letter_is_noticed() {
+        let now = [source("vol:E:", "e", BusKind::Usb, 8 << 30)];
+        let took =
+            |id: &str, size| scan::took_its_place(&source(id, "e", BusKind::Usb, size), &now);
+        assert!(took("vol:E:", 16 << 30));
+        assert!(!took("vol:E:", 8 << 30));
+        assert!(!took("vol:F:", 16 << 30));
+    }
+
+    #[test]
+    fn a_worker_that_dies_is_noticed() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(1).unwrap();
+        assert_eq!(scan::drain(&rx), (vec![1], false));
+        tx.send(2).unwrap();
+        drop(tx);
+        assert_eq!(scan::drain(&rx), (vec![2], true));
+    }
 
     /// Drives the crash notice without a window, so no real clipboard or
     /// browser is touched: egui only reports what it would have done.

@@ -467,6 +467,15 @@ impl RecoveredEntry {
         self.rel_path.rsplit_once('/').map_or("", |(f, _)| f)
     }
 
+    /// Whether the file lies in `folder` or below it, ignoring ASCII case.
+    pub fn is_in_folder(&self, folder: &str) -> bool {
+        let (path, n) = (self.folder_path().as_bytes(), folder.len());
+        folder.is_empty()
+            || path.len() >= n
+                && path[..n].eq_ignore_ascii_case(folder.as_bytes())
+                && (path.len() == n || path[n] == b'/')
+    }
+
     /// Case-insensitive (ASCII) substring test on the path, without allocating:
     /// the search box runs it over millions of entries per keystroke.
     /// `needle_lower` must already be ASCII lower-case.
@@ -561,6 +570,18 @@ pub fn civil_from_unix(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
     )
 }
 
+/// Seconds for an offset written `+0330` or `-0800`.
+#[cfg_attr(windows, allow(dead_code))]
+fn parse_utc_offset(s: &str) -> Option<i64> {
+    let sign = match s.as_bytes().first()? {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return None,
+    };
+    let n: i64 = s.get(1..5).filter(|_| s.len() == 5)?.parse().ok()?;
+    Some(sign * (n / 100 * 3600 + n % 100 * 60))
+}
+
 /// Seconds to add to UTC to get the machine's local time (current offset).
 pub fn local_utc_offset_secs() -> i64 {
     #[cfg(windows)]
@@ -588,7 +609,10 @@ pub fn local_utc_offset_secs() -> i64 {
     }
     #[cfg(not(windows))]
     {
-        0
+        let out = std::process::Command::new("date").arg("+%z").output();
+        out.ok()
+            .and_then(|o| parse_utc_offset(String::from_utf8_lossy(&o.stdout).trim()))
+            .unwrap_or(0)
     }
 }
 
@@ -677,5 +701,48 @@ mod date_tests {
     fn format_date_applies_offset_and_hides_unknown() {
         assert_eq!(format_date(1_700_000_000, 3 * 3600), "2023-11-15 01:13");
         assert_eq!(format_date(0, 0), "");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utc_offsets_are_read() {
+        assert_eq!(parse_utc_offset("+0300"), Some(10_800));
+        assert_eq!(parse_utc_offset("-0330"), Some(-12_600));
+        assert_eq!(parse_utc_offset("+0000"), Some(0));
+        for s in ["", "+3", "0300", "+03000", "+0a00", "+03€"] {
+            assert_eq!(parse_utc_offset(s), None, "{s}");
+        }
+    }
+
+    #[test]
+    fn a_folder_holds_its_own_files_only() {
+        let mut e = RecoveredEntry {
+            id: 1,
+            rel_path: "Users/Me/Docs/a.txt".to_string(),
+            ext: String::new(),
+            size: 1,
+            modified_unix: 0,
+            fs_kind: FileSystemKind::Ntfs,
+            health: FileHealth::Intact,
+            category: FileCategory::Other,
+            source: Default::default(),
+            payload: FilePayload::Empty,
+        };
+        for (folder, inside) in [
+            ("", true),
+            ("users/me", true),
+            ("Users/Me/Docs", true),
+            ("Users/M", false),
+            ("Me", false),
+            ("Users/Me/Docs/a.txt", false),
+        ] {
+            assert_eq!(e.is_in_folder(folder), inside, "{folder}");
+        }
+        e.rel_path = "a.txt".to_string();
+        assert!(e.is_in_folder("") && !e.is_in_folder("a.txt"));
     }
 }

@@ -19,8 +19,8 @@ pub(super) struct RaidDialog {
     /// Member paths in order; `None` for a missing disk.
     members: Vec<Option<String>>,
     level: usize,
-    /// Index into [`CHUNKS`] (KB).
-    chunk: usize,
+    /// Bytes; from superblocks it needn't be one of [`CHUNKS`].
+    chunk: u64,
     layout: usize,
     offset: String,
     member_size: u64,
@@ -32,7 +32,7 @@ impl Default for RaidDialog {
         Self {
             members: Vec::new(),
             level: 3,
-            chunk: 4,
+            chunk: 64 * 1024,
             layout: 0,
             offset: "0".to_string(),
             member_size: 0,
@@ -53,7 +53,7 @@ impl RaidDialog {
             .ok_or_else(|| format!("{}?", self.offset))?;
         let spec = RaidSpec {
             level,
-            chunk: CHUNKS[self.chunk] * 1024,
+            chunk: self.chunk,
             data_offset,
             member_size: self.member_size,
             members: self.members.clone(),
@@ -76,8 +76,8 @@ impl RaidDialog {
                         3
                     }
                 };
-                if let Some(i) = CHUNKS.iter().position(|&c| c * 1024 == spec.chunk) {
-                    self.chunk = i;
+                if spec.chunk > 0 {
+                    self.chunk = spec.chunk;
                 }
                 self.offset = spec.data_offset.to_string();
                 self.member_size = spec.member_size;
@@ -115,6 +115,7 @@ impl OpenRecoverApp {
                 ui.add_space(10.0);
                 section_header(ui, lang.raid_members());
                 let mut action = None;
+                let before = d.members.clone();
                 for (i, m) in d.members.iter().enumerate() {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(format!("{}.", i + 1)).color(TEXT_MUTED));
@@ -165,6 +166,10 @@ impl OpenRecoverApp {
                         d.members.push(None);
                     }
                 });
+                if d.members != before {
+                    // The size came from the superblocks of the disks before.
+                    d.member_size = 0;
+                }
                 ui.add_space(10.0);
                 let detect = ui.add_enabled_ui(!d.members.is_empty(), |ui| {
                     subtle_button(ui, lang.raid_detect())
@@ -193,10 +198,11 @@ impl OpenRecoverApp {
                         if d.level == 1 || d.level == 3 {
                             ui.label(lang.raid_chunk());
                             egui::ComboBox::from_id_salt("raid_chunk")
-                                .selected_text(format!("{} KB", CHUNKS[d.chunk]))
+                                .selected_text(format!("{} KB", d.chunk / 1024))
                                 .show_ui(ui, |ui| {
-                                    for (i, c) in CHUNKS.iter().enumerate() {
-                                        ui.selectable_value(&mut d.chunk, i, format!("{c} KB"));
+                                    for c in CHUNKS {
+                                        let text = format!("{c} KB");
+                                        ui.selectable_value(&mut d.chunk, c * 1024, text);
                                     }
                                 });
                             ui.end_row();
@@ -250,6 +256,7 @@ impl OpenRecoverApp {
                 });
             });
         if let Some(info) = done {
+            self.devices.retain(|x| x.id != info.id);
             self.devices.push(info);
             self.selected_device_idx = Some(self.devices.len() - 1);
             self.show_home = true;

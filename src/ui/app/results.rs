@@ -87,8 +87,8 @@ impl OpenRecoverApp {
             // A shadow copy lists what changed since it was taken; a deep scan
             // of the snapshot would find nothing a scan of the drive doesn't.
             let from_shadow = self
-                .selected_device_idx
-                .and_then(|i| self.devices.get(i))
+                .scanned
+                .as_ref()
                 .is_some_and(|d| shadow::origin_root(d).is_some());
             let (title, hint) = if from_shadow {
                 (
@@ -98,7 +98,7 @@ impl OpenRecoverApp {
             } else {
                 (self.lang.empty_title(), self.lang.empty_hint())
             };
-            let trims = !from_shadow && self.selected_source_trims();
+            let trims = !from_shadow && self.scanned_source_trims();
             let avail = ui.available_size();
             ui.add_space((avail.y * 0.08).max(20.0));
             ui.vertical_centered(|ui| {
@@ -925,10 +925,7 @@ impl OpenRecoverApp {
                         let color = if problems > 0 { AMBER } else { EMERALD };
                         ui.colored_label(color, RichText::new(msg).size(12.5).strong());
                         if subtle_button(ui, self.lang.btn_open_dest()).clicked() {
-                            #[cfg(windows)]
-                            let _ = std::process::Command::new("explorer")
-                                .arg(&sum.dest_dir)
-                                .spawn();
+                            open_with_system(sum.dest_dir.as_ref());
                         }
                         if let Some(report) = &sum.report_path {
                             if subtle_button(ui, self.lang.btn_open_report())
@@ -936,8 +933,7 @@ impl OpenRecoverApp {
                                 .clicked()
                             {
                                 // Opens the CSV in the default app (usually Excel).
-                                #[cfg(windows)]
-                                let _ = std::process::Command::new("explorer").arg(report).spawn();
+                                open_with_system(report.as_ref());
                             }
                         }
                     });

@@ -29,10 +29,15 @@ impl BitLockerDialog {
         let (tx, rx) = channel();
         let base = self.base.clone();
         // Recovery keys are often pasted with spaces or line breaks.
-        let secret = self.secret.trim().to_string();
+        let secret = self.secret.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let r = bitlocker_device(&base, &secret).map_err(|e| e.to_string());
+            // As typed first: a password can end in a space.
+            let r = match bitlocker_device(&base, &secret) {
+                Err(_) if secret.trim() != secret => bitlocker_device(&base, secret.trim()),
+                r => r,
+            };
+            let r = r.map_err(|e| e.to_string());
             let _ = tx.send(r);
             ctx.request_repaint();
         });
@@ -56,10 +61,14 @@ impl OpenRecoverApp {
                     d.pending = None;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
-                Err(_) => d.pending = None,
+                Err(_) => {
+                    d.error = Some(lang.task_stopped().to_string());
+                    d.pending = None;
+                }
             }
         }
         if let Some(info) = done {
+            self.devices.retain(|x| x.id != info.id);
             self.devices.push(info);
             self.selected_device_idx = Some(self.devices.len() - 1);
             self.show_home = true;

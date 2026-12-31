@@ -851,6 +851,16 @@ plain_strings! {
         ru: "Не удалось открыть чтение с исходного устройства",
     }
 
+    task_stopped {
+        en: "This stopped because of an error in the program. Please try again.",
+        tr: "Programdaki bir hata yüzünden bu işlem durdu. Lütfen yeniden deneyin.",
+        de: "Der Vorgang wurde durch einen Programmfehler beendet. Bitte versuchen Sie es erneut.",
+        es: "La operación se detuvo por un error del programa. Inténtalo de nuevo.",
+        pt: "A operação parou por causa de um erro no programa. Tente novamente.",
+        fr: "L'opération s'est arrêtée à cause d'une erreur du programme. Veuillez réessayer.",
+        ru: "Операция прервана из-за ошибки в программе. Попробуйте ещё раз.",
+    }
+
     err_no_reader {
         en: "No active device reader",
         tr: "Aktif disk okuyucu bulunamadı",

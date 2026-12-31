@@ -120,7 +120,8 @@ impl OpenRecoverApp {
                                 }
                             }
 
-                            if !self.scanning {
+                            // A recovery reads from the results these would replace.
+                            if !self.scanning && !self.recovering {
                                 if subtle_button(ui, self.lang.btn_open_scan()).clicked() {
                                     self.open_scan_dialog();
                                 }
@@ -485,7 +486,11 @@ impl OpenRecoverApp {
                                         ui.spacing_mut().item_spacing.x = 6.0;
                                         let can_start =
                                             self.selected_device_idx.is_some() && !self.recovering;
-                                        if subtle_button(ui, self.lang.btn_scan_folder())
+                                        let folder = ui.add_enabled_ui(!self.recovering, |ui| {
+                                            subtle_button(ui, self.lang.btn_scan_folder())
+                                        });
+                                        if folder
+                                            .inner
                                             .on_hover_text(self.lang.scan_folder_hint())
                                             .clicked()
                                         {

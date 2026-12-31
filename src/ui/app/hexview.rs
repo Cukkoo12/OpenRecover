@@ -48,7 +48,15 @@ pub(super) struct HexViewer {
 
 impl HexViewer {
     pub(super) fn open(title: String, reader: Arc<dyn BlockDevice>, at: u64) -> Self {
-        let parts = crate::core::device::parse_partitions(reader.as_ref())
+        // In a volume's boot sector, the bytes of a partition table are code.
+        let is_volume = crate::core::device::detect_filesystem(reader.as_ref())
+            != crate::core::types::FileSystemKind::Unknown;
+        let found = if is_volume {
+            Vec::new()
+        } else {
+            crate::core::device::parse_partitions(reader.as_ref())
+        };
+        let parts = found
             .into_iter()
             .map(|p| {
                 let name = if p.label.is_empty() {
@@ -164,12 +172,16 @@ impl HexViewer {
             return;
         };
         let mut done = None;
-        while let Ok(ev) = job.rx.try_recv() {
+        let (events, gone) = scan::drain(&job.rx);
+        for ev in events {
             match ev {
                 JobEvent::Reached(at) => job.reached = at,
                 JobEvent::Done(found) => done = Some(Ok(found)),
                 JobEvent::Failed(e) => done = Some(Err(e)),
             }
+        }
+        if gone && done.is_none() {
+            done = Some(Err(lang.task_stopped().to_string()));
         }
         match done {
             None => {}
@@ -425,7 +437,10 @@ impl OpenRecoverApp {
         let at = match &entry.payload {
             crate::core::types::FilePayload::Extents {
                 runs, unit_bytes, ..
-            } => runs.iter().find_map(|r| r.0).map(|u| u * unit_bytes),
+            } => runs
+                .iter()
+                .find_map(|r| r.0)
+                .map(|u| u.saturating_mul(*unit_bytes)),
             _ => None,
         };
         if let Some(at) = at {

@@ -26,6 +26,7 @@ fn print_usage() {
     println!("Usage:");
     println!("  openrecover-cli list");
     println!("  openrecover-cli scan <source> [--mode quick|carve|combined] [--at <offset>] [--filter <substr>] [--out <dest_dir>] [--save <scan.orscan>]");
+    println!("        [--partition <number>]  of a disk image with several partitions (the first otherwise)");
     println!("        [--include-existing]  also list files that are not deleted (lost / RAW partitions)");
     println!("        [--types photos,docs,media,archives,code,other]  deep scan only these kinds");
     println!("        [--free-space]  deep scan skips space used by existing files");
@@ -108,7 +109,8 @@ fn whole_image(path: &Path) -> DeviceInfo {
 /// Resolves `src` to a device: an image file, or an id / mount point / raw path
 /// from `list`. With `whole`, an image file is opened as one raw device instead
 /// of its first partition.
-fn resolve_source(src: &str, whole: bool) -> DeviceInfo {
+/// `partition` picks one of an image's partitions (from 1).
+fn resolve_source(src: &str, whole: bool, partition: Option<usize>) -> DeviceInfo {
     if let Some(members) = src.strip_prefix("md:") {
         let paths: Vec<String> = members.split(',').map(str::to_string).collect();
         let spec = raid::detect_md(&paths, &open_path).unwrap_or_else(|e| fail(&e, 1));
@@ -126,12 +128,26 @@ fn resolve_source(src: &str, whole: bool) -> DeviceInfo {
         }
         let imgs = inspect_image_file(&p)
             .unwrap_or_else(|e| fail(&format!("Failed to open disk image: {}", e), 1));
-        return imgs
-            .into_iter()
-            .next()
-            .unwrap_or_else(|| fail("No partitions or volume in image", 1));
+        if imgs.len() > 1 && partition.is_none() {
+            eprintln!("This image has {} partitions:", imgs.len());
+            for (i, p) in imgs.iter().enumerate() {
+                eprintln!("  {}: {}", i + 1, p.display_name);
+            }
+            eprintln!("Taking the first; choose another with --partition <number>.");
+        }
+        let n = partition.unwrap_or(1);
+        return n
+            .checked_sub(1)
+            .and_then(|i| imgs.into_iter().nth(i))
+            .unwrap_or_else(|| fail(&format!("The image has no partition {n}"), 1));
+    }
+    if partition.is_some() {
+        fail("--partition only applies to disk images; use the id of the partition from `list`, or --at", 1);
     }
     let norm = src.trim_end_matches(['\\', '/']).to_ascii_lowercase();
+    if norm.is_empty() && src != "/" {
+        fail(&format!("Not a drive or image: \"{src}\""), 1);
+    }
     let wants_shadow = norm.starts_with("vss:") || norm.contains("shadowcopy");
     all_devices(wants_shadow)
         .into_iter()
@@ -140,16 +156,13 @@ fn resolve_source(src: &str, whole: bool) -> DeviceInfo {
                 || d.raw_device_path.to_ascii_lowercase() == norm
                 || d.mount_point
                     .as_deref()
-                    .unwrap_or("")
-                    .trim_end_matches(['\\', '/'])
-                    .to_ascii_lowercase()
-                    == norm
+                    .is_some_and(|m| m.trim_end_matches(['\\', '/']).to_ascii_lowercase() == norm)
         })
         .unwrap_or_else(|| fail(&format!("Device not found: {}", src), 1))
 }
 
 fn find_partitions_cmd(src: &str) {
-    let parent = resolve_source(src, true);
+    let parent = resolve_source(src, true, None);
     let dev = open_device_reader(&parent).unwrap_or_else(|e| fail(&e.to_string(), 2));
     println!("Searching {} for lost partitions...", parent.display_name);
     let cancel = AtomicBool::new(false);
@@ -178,8 +191,6 @@ fn find_partitions_cmd(src: &str) {
     println!("Scan one with: openrecover-cli scan {} --at <offset>", src);
 }
 
-/// Saves the disk's partition layout; with `--search` also runs a lost
-/// partition search and lists what it finds in the report.
 /// Refuses to write onto the source; warns when that cannot be told.
 fn guard_write(source: &DeviceInfo, path: &Path, action: &str) {
     match write_risk(source, path) {
@@ -225,8 +236,10 @@ fn checkpoint_config(
     None
 }
 
+/// Saves the disk's partition layout; with `--search` also runs a lost
+/// partition search and lists what it finds in the report.
 fn backup_table_cmd(src: &str, out: &str, search: bool) {
-    let parent = resolve_source(src, true);
+    let parent = resolve_source(src, true, None);
     guard_write(&parent, Path::new(out), "save the partition table");
     let dev = open_device_reader(&parent).unwrap_or_else(|e| fail(&e.to_string(), 2));
     let lost = if search {
@@ -275,6 +288,7 @@ fn image_cmd(args: &[String]) {
                 bitlocker = Some(args[i + 1].clone());
                 i += 1;
             }
+            opt @ ("--retries" | "--bitlocker") => fail(&format!("{opt} needs a value"), 1),
             other => fail(&format!("Unknown image option: {}", other), 1),
         }
         i += 1;
@@ -282,7 +296,7 @@ fn image_cmd(args: &[String]) {
     if opts.resume && opts.force {
         fail("--resume and --force cannot be used together", 1);
     }
-    let mut source = resolve_source(src, true);
+    let mut source = resolve_source(src, true, None);
     // A decrypted copy of a BitLocker volume.
     if let Some(secret) = &bitlocker {
         source = bitlocker_device(&source, secret).unwrap_or_else(|e| fail(&e.to_string(), 2));
@@ -369,14 +383,42 @@ fn scan_cmd(args: &[String]) {
     let mut resume_flag = false;
     let mut resume_dir: Option<PathBuf> = None;
 
+    let mut partition: Option<usize> = None;
+
+    const WITH_VALUE: [&str; 9] = [
+        "--mode",
+        "--bitlocker",
+        "--types",
+        "--filter",
+        "--out",
+        "--resume-dir",
+        "--save",
+        "--at",
+        "--partition",
+    ];
     let mut i = 3;
     while i < args.len() {
         match args[i].as_str() {
-            "--mode" if i + 1 < args.len() => {
+            opt if WITH_VALUE.contains(&opt) && i + 1 >= args.len() => {
+                fail(&format!("{opt} needs a value"), 1)
+            }
+            "--partition" => {
+                partition = Some(
+                    args[i + 1]
+                        .parse()
+                        .unwrap_or_else(|_| fail("--partition expects a number", 1)),
+                );
+                i += 2;
+            }
+            "--mode" => {
                 mode = match args[i + 1].as_str() {
                     "carve" => ScanMode::DeepCarve,
                     "combined" => ScanMode::Combined,
-                    _ => ScanMode::QuickTree,
+                    "quick" => ScanMode::QuickTree,
+                    other => fail(
+                        &format!("Unknown --mode: {other} (quick, carve or combined)"),
+                        1,
+                    ),
                 };
                 i += 2;
             }
@@ -400,7 +442,7 @@ fn scan_cmd(args: &[String]) {
                 snapshot = true;
                 i += 1;
             }
-            "--bitlocker" if i + 1 < args.len() => {
+            "--bitlocker" => {
                 bitlocker = Some(args[i + 1].clone());
                 i += 2;
             }
@@ -416,7 +458,7 @@ fn scan_cmd(args: &[String]) {
                 resume_flag = true;
                 i += 1;
             }
-            "--types" if i + 1 < args.len() => {
+            "--types" => {
                 let cats = args[i + 1]
                     .split(',')
                     .map(|t| match t.trim().to_ascii_lowercase().as_str() {
@@ -432,23 +474,23 @@ fn scan_cmd(args: &[String]) {
                 opts.carve_categories = Some(cats);
                 i += 2;
             }
-            "--filter" if i + 1 < args.len() => {
+            "--filter" => {
                 filter = Some(args[i + 1].to_ascii_lowercase().replace('\\', "/"));
                 i += 2;
             }
-            "--out" if i + 1 < args.len() => {
+            "--out" => {
                 out_dir = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
-            "--resume-dir" if i + 1 < args.len() => {
+            "--resume-dir" => {
                 resume_dir = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
-            "--save" if i + 1 < args.len() => {
+            "--save" => {
                 save_to = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
-            "--at" if i + 1 < args.len() => {
+            "--at" => {
                 at = Some(
                     args[i + 1]
                         .parse()
@@ -456,29 +498,32 @@ fn scan_cmd(args: &[String]) {
                 );
                 i += 2;
             }
-            _ => i += 1,
+            other => fail(&format!("Unknown scan option: {other}"), 1),
         }
     }
 
     // A folder (not a drive root) as source: scan its drive, keep that subtree.
-    let src_path = Path::new(src.as_str());
-    let folder_source = if at.is_none() && src_path.is_dir() {
-        locate_folder(&enumerate_devices(), src_path).filter(|(_, rel)| !rel.is_empty())
+    let folder_source = if at.is_none() && Path::new(src).is_dir() {
+        // `C:` alone means the drive, not the folder last used on it.
+        let path = match Path::new(src).components().next() {
+            Some(std::path::Component::Prefix(_)) => PathBuf::from(src),
+            _ => std::path::absolute(src).unwrap_or_else(|_| PathBuf::from(src)),
+        };
+        let mut drives = enumerate_devices();
+        locate_folder(&drives, &path)
+            .filter(|(_, rel)| !rel.is_empty())
+            .map(|(idx, rel)| (drives.swap_remove(idx), rel))
     } else {
         None
     };
-    if let Some((_, rel)) = &folder_source {
-        if filter.is_none() {
-            filter = Some(format!("{}/", rel.to_ascii_lowercase()));
-        }
-    }
+    let folder = folder_source.as_ref().map(|(_, rel)| rel.clone());
 
-    let device = match (at, &folder_source) {
-        (None, Some((idx, _))) => enumerate_devices().remove(*idx),
-        (None, None) => resolve_source(src, false),
+    let device = match (at, folder_source) {
+        (None, Some((drive, _))) => drive,
+        (None, None) => resolve_source(src, false, partition),
         (Some(offset), _) => {
             // A partition found by `find-partitions`: read the parent at that offset.
-            let parent = resolve_source(src, true);
+            let parent = resolve_source(src, true, None);
             let dev = open_device_reader(&parent).unwrap_or_else(|e| fail(&e.to_string(), 2));
             let part = probe_at(dev.as_ref(), offset)
                 .unwrap_or_else(|| fail(&format!("No boot sector at offset {}", offset), 2));
@@ -614,17 +659,18 @@ fn scan_cmd(args: &[String]) {
                 "Scan saved: {} (open it in the GUI with \"Open Scan\")",
                 path.display()
             ),
+            // Without --out, saving was all there was to do.
+            Err(e) if out_dir.is_none() => fail(&format!("Could not save the scan: {e}"), 2),
             Err(e) => eprintln!("Could not save the scan: {}", e),
         }
     }
     let matched: Vec<_> = entries
         .into_iter()
-        .filter(|e| match &filter {
-            None => true,
-            Some(f) => e.path_contains(f),
-        })
+        .filter(|e| folder.as_ref().is_none_or(|f| e.is_in_folder(f)))
+        .filter(|e| filter.as_ref().is_none_or(|f| e.path_contains(f)))
         .collect();
-    let total_bytes: u64 = matched.iter().map(|e| e.size).sum();
+    let sizes = matched.iter().map(|e| e.size);
+    let total_bytes = sizes.fold(0, u64::saturating_add);
     println!(
         "Done in {:.2}s: {} matched files ({})",
         elapsed_secs,
@@ -732,6 +778,16 @@ fn main() {
             backup_table_cmd(&args[2], &args[3], args.iter().any(|a| a == "--search"))
         }
         Some("image") if args.len() >= 4 => image_cmd(&args),
-        _ => print_usage(),
+        Some("help" | "--help" | "-h" | "/?") => print_usage(),
+        other => {
+            print_usage();
+            match other {
+                Some("scan" | "find-partitions" | "backup-table" | "image") => {
+                    fail("something is missing after the command", 1)
+                }
+                Some(c) => fail(&format!("Unknown command: {c}"), 1),
+                None => fail("no command given", 1),
+            }
+        }
     }
 }

@@ -401,3 +401,81 @@ fn free_space_map_of_fat32_marks_live_clusters_and_metadata() {
         "free clusters"
     );
 }
+
+/// Runs the command line tool; gives its exit code and all it printed.
+fn cli(args: &[&str]) -> (i32, String) {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_openrecover-cli"))
+        .args(args)
+        .output()
+        .unwrap();
+    let text = [out.stdout, out.stderr].concat();
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&text).into_owned(),
+    )
+}
+
+#[test]
+fn command_line_mistakes_are_said_and_not_guessed() {
+    let tmp = TempDir::new("cli_args");
+    let img = tmp.0.join("disk.img");
+    fs::write(&img, fat32_volume().0).unwrap();
+    let img = img.to_str().unwrap();
+
+    assert_eq!(cli(&["--help"]).0, 0);
+    for args in [
+        &[][..],
+        &["scna", img],
+        &["scan"],
+        &["scan", img, "--mode"],
+        &["scan", img, "--mode", "deep"],
+        &["scan", img, "--ot", "x"],
+        &["scan", img, "--partition", "2"],
+        &["scan", img, "--partition", "0"],
+        &["scan", "", "--mode", "quick"],
+        &["scan", r"\\"],
+        &["image", img, "x.img", "--retries"],
+    ] {
+        let (code, text) = cli(args);
+        assert_eq!(code, 1, "{args:?}: {text}");
+        assert!(text.contains("Error: "), "{args:?}: {text}");
+    }
+    // An image is not written over itself.
+    let before = fs::read(img).unwrap();
+    assert_eq!(cli(&["image", img, img, "--force"]).0, 3);
+    assert_eq!(fs::read(img).unwrap(), before);
+}
+
+#[test]
+fn each_partition_of_an_image_can_be_scanned() {
+    let tmp = TempDir::new("cli_parts");
+    let (vol, _) = fat32_volume();
+    let mut disk = vec![0u8; 4 * MIB];
+    for (i, start) in [1usize, 2].into_iter().enumerate() {
+        let e = 446 + i * 16;
+        disk[e + 4] = 0x0C;
+        disk[e + 8..e + 12].copy_from_slice(&((start * MIB / SECTOR) as u32).to_le_bytes());
+        disk[e + 12..e + 16].copy_from_slice(&((vol.len() / SECTOR) as u32).to_le_bytes());
+        disk[start * MIB..start * MIB + vol.len()].copy_from_slice(&vol);
+    }
+    disk[510..512].copy_from_slice(&[0x55, 0xAA]);
+    // The files of the second one are called otherwise.
+    let name = 2 * MIB + 4 * SECTOR + 1;
+    assert_eq!(&disk[name..name + 5], b"EPORT");
+    disk[name..name + 5].copy_from_slice(b"ESULT");
+    let img = tmp.0.join("two.img");
+    fs::write(&img, &disk).unwrap();
+    let img = img.to_str().unwrap();
+
+    let (code, text) = cli(&["scan", img]);
+    assert_eq!(code, 0, "{text}");
+    assert!(
+        text.contains("2 partitions") && text.contains("EPORT.DOC"),
+        "{text}"
+    );
+    let (_, text) = cli(&["scan", img, "--partition", "2"]);
+    assert!(
+        text.contains("ESULT.DOC") && !text.contains("EPORT.DOC"),
+        "{text}"
+    );
+}

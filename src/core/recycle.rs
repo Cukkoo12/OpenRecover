@@ -45,20 +45,21 @@ fn restored_path(original: &str) -> String {
     format!("{}/{}", RESTORED_ROOT, cleaned.trim_start_matches('/'))
 }
 
-/// Splits `…/$Recycle.Bin/<SID>/$RXXXXXX.ext[/rest]` into
-/// (`…/$Recycle.Bin/<SID>`, `XXXXXX.ext`, `rest`). Case-insensitive on the bin name.
-fn split_recycle_path(rel_path: &str) -> Option<(String, String, String)> {
+/// Splits `…/$Recycle.Bin/<SID>/$RXXXXXX.ext[/rest]` into the item's letter
+/// (`r` for data, `i` for the note about it), `…/$recycle.bin/<sid>`,
+/// `xxxxxx.ext` and `rest`. Ignores the case of all but `rest`.
+fn split_recycle_path(rel_path: &str) -> Option<(char, (String, String), String)> {
     let parts: Vec<&str> = rel_path.split('/').collect();
     let bin = parts
         .iter()
         .position(|p| p.eq_ignore_ascii_case("$recycle.bin"))?;
     let item = parts.get(bin + 2)?; // parts[bin + 1] is the user's SID folder
-    let key = item
-        .strip_prefix("$R")
-        .or_else(|| item.strip_prefix("$r"))?;
-    let folder = parts[..=bin + 1].join("/");
+    let item = item.to_ascii_lowercase();
+    let mut key = item.strip_prefix('$')?.chars();
+    let kind = key.next().filter(|c| matches!(c, 'r' | 'i'))?;
+    let folder = parts[..=bin + 1].join("/").to_ascii_lowercase();
     let rest = parts[bin + 3..].join("/");
-    Some((folder, key.to_ascii_lowercase(), rest))
+    Some((kind, (folder, key.as_str().to_string()), rest))
 }
 
 /// Renames `$R` items (and everything inside `$R` folders) to their original
@@ -70,11 +71,10 @@ pub fn restore_recycle_bin_names(
     // (bin folder, lowercase "XXXXXX.ext") -> original path, from every $I file.
     let mut originals: HashMap<(String, String), String> = HashMap::new();
     for e in entries.iter() {
-        if !e.path_contains("$recycle.bin/") || !e.name().starts_with("$I") {
+        if !e.path_contains("$recycle.bin/") {
             continue;
         }
-        let Some((folder, _, rest)) = split_recycle_path(&e.rel_path.replacen("/$I", "/$R", 1))
-        else {
+        let Some(('i', key, rest)) = split_recycle_path(&e.rel_path) else {
             continue;
         };
         if !rest.is_empty() {
@@ -84,8 +84,7 @@ pub fn restore_recycle_bin_names(
             continue;
         };
         if let Some(original) = parse_index_file(&data) {
-            let key = e.name()[2..].to_ascii_lowercase();
-            originals.insert((folder.to_ascii_lowercase(), key), original);
+            originals.insert(key, original);
         }
     }
     if originals.is_empty() {
@@ -97,19 +96,16 @@ pub fn restore_recycle_bin_names(
         if !e.path_contains("$recycle.bin/") {
             return true;
         }
-        if e.name().starts_with("$I")
-            && originals
-                .keys()
-                .any(|(_, k)| *k == e.name()[2..].to_ascii_lowercase())
-        {
-            return false; // metadata only
+        let Some((kind, key, rest)) = split_recycle_path(&e.rel_path) else {
+            return true;
+        };
+        let Some(original) = originals.get(&key) else {
+            return true;
+        };
+        if kind == 'i' {
+            // The note itself; anything else of that name is the user's.
+            return !rest.is_empty();
         }
-        let Some((folder, key, rest)) = split_recycle_path(&e.rel_path) else {
-            return true;
-        };
-        let Some(original) = originals.get(&(folder.to_ascii_lowercase(), key)) else {
-            return true;
-        };
         let mut new_path = restored_path(original);
         if !rest.is_empty() {
             new_path = format!("{}/{}", new_path, rest);
@@ -226,5 +222,31 @@ mod tests {
         assert_eq!(entries[0].name(), "holiday.jpg");
         assert_eq!(entries[0].ext, "jpg");
         assert_eq!(entries[0].category, FileCategory::Images);
+    }
+
+    #[test]
+    fn files_that_only_look_like_notes_stay() {
+        let bin = "$Recycle.Bin/S-1-5-21-1";
+        let note = || FilePayload::Inline(index_v2(r"C:\Work\Folder"));
+        let mut entries = vec![
+            entry(&format!("{bin}/$iABC123"), note()),
+            entry(&format!("{bin}/$rabc123/$IABC123"), FilePayload::Empty),
+            entry(
+                &format!("{bin}/$rabc123/x/$Income.xlsx"),
+                FilePayload::Empty,
+            ),
+            // Another user's file of the same number has no note.
+            entry("$Recycle.Bin/S-1-5-21-2/$IABC123", FilePayload::Empty),
+        ];
+        assert_eq!(restore_recycle_bin_names(&NoDev, &mut entries), 2);
+        let paths: Vec<_> = entries.iter().map(|e| e.rel_path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "_RecycleBin/C/Work/Folder/$IABC123",
+                "_RecycleBin/C/Work/Folder/x/$Income.xlsx",
+                "$Recycle.Bin/S-1-5-21-2/$IABC123",
+            ]
+        );
     }
 }

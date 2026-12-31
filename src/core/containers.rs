@@ -120,7 +120,7 @@ impl Mapped {
                 }
                 let table = exact(&file, be64(&header, 16), entries * 4)?;
                 // Each block is preceded by one bit per sector, in whole sectors.
-                let bitmap = (block / 512 / 8).div_ceil(512) * 512;
+                let bitmap = (block / 512).div_ceil(8 * 512) * 512;
                 let blocks = table
                     .as_chunks::<4>()
                     .0
@@ -515,27 +515,29 @@ mod tests {
         assert_eq!(read_all(&path), data);
         let _ = std::fs::remove_file(path);
 
-        // Two 64 KB blocks of which the first was never written.
-        let block = 64 * 1024;
-        let mut f = footer(2 * block as u64, 3, 512);
-        let mut header = vec![0u8; 1024];
-        put(&mut header, 0, b"cxsparse");
-        put(&mut header, 16, &1536u64.to_be_bytes());
-        put(&mut header, 28, &2u32.to_be_bytes());
-        put(&mut header, 32, &(block as u32).to_be_bytes());
-        f.extend(header);
-        let mut bat = vec![0xFFu8; 512];
-        put(&mut bat, 4, &4u32.to_be_bytes()); // block 1 at sector 4
-        f.extend(bat);
-        assert_eq!(f.len(), 2048);
-        f.extend(vec![0xFF; 512]); // sector bitmap
-        f.extend(&data[..block]);
-        f.extend(footer(2 * block as u64, 3, 512));
-        let path = temp("dynamic.vhd", &f);
-        let mut expected = vec![0u8; block];
-        expected.extend(&data[..block]);
-        assert_eq!(read_all(&path), expected);
-        let _ = std::fs::remove_file(path);
+        // Two blocks of which the first was never written. In the smallest
+        // ones, the bitmap before the data is less than a byte.
+        for block in [512, 2048, 64 * 1024] {
+            let mut f = footer(2 * block as u64, 3, 512);
+            let mut header = vec![0u8; 1024];
+            put(&mut header, 0, b"cxsparse");
+            put(&mut header, 16, &1536u64.to_be_bytes());
+            put(&mut header, 28, &2u32.to_be_bytes());
+            put(&mut header, 32, &(block as u32).to_be_bytes());
+            f.extend(header);
+            let mut bat = vec![0xFFu8; 512];
+            put(&mut bat, 4, &4u32.to_be_bytes()); // block 1 at sector 4
+            f.extend(bat);
+            assert_eq!(f.len(), 2048);
+            f.extend(vec![0xFF; 512]); // sector bitmap
+            f.extend(&data[..block]);
+            f.extend(footer(2 * block as u64, 3, 512));
+            let path = temp("dynamic.vhd", &f);
+            let mut expected = vec![0u8; block];
+            expected.extend(&data[..block]);
+            assert_eq!(read_all(&path), expected);
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     #[test]

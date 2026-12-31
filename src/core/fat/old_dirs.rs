@@ -853,7 +853,7 @@ fn linked_folder(links: &mut FatLinks, first: u32, count: u64) -> Option<Vec<u64
     let mut cur = first;
     loop {
         let next = links.get(cur)?;
-        if next >= END_OF_CHAIN {
+        if next == END_OF_CHAIN {
             return Some(clusters);
         }
         let valid = next >= 2 && u64::from(next) < count + 2;

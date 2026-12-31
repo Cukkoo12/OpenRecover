@@ -310,7 +310,7 @@ fn read_entry<R: Read>(d: &mut Dec<R>) -> io::Result<RecoveredEntry> {
             if n > 50_000_000 {
                 return Err(bad("too many runs"));
             }
-            let mut runs = Vec::with_capacity(n as usize);
+            let mut runs = Vec::with_capacity(n.min(1 << 16) as usize);
             for _ in 0..n {
                 runs.push((d.opt_u64()?, d.u64()?));
             }

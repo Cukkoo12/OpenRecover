@@ -87,12 +87,12 @@ impl FolderNode {
             if e.folder_path().is_empty() {
                 root.file_indices.push(idx);
                 root.total_files += 1;
-                root.total_bytes += e.size;
+                root.total_bytes = root.total_bytes.saturating_add(e.size);
                 continue;
             }
             let mut cur = &mut root;
             cur.total_files += 1;
-            cur.total_bytes += e.size;
+            cur.total_bytes = cur.total_bytes.saturating_add(e.size);
 
             let mut acc = String::new();
             for part in e.folder_path().split('/').filter(|p| !p.is_empty()) {
@@ -106,7 +106,7 @@ impl FolderNode {
                     .entry(part.to_string())
                     .or_insert_with(|| FolderNode::new(part.to_string(), next_path));
                 cur.total_files += 1;
-                cur.total_bytes += e.size;
+                cur.total_bytes = cur.total_bytes.saturating_add(e.size);
             }
             cur.file_indices.push(idx);
         }
@@ -329,7 +329,10 @@ pub fn run_scan_resumable(
     let prior_fs = loaded.as_mut().and_then(|l| l.fs.take());
     let prior_elapsed = loaded.as_ref().map_or(0.0, |l| l.prior_elapsed);
 
-    let fs_kind = if device.fs_kind != FileSystemKind::Unknown {
+    // Old FAT kinds are mounted as "FAT" / "vfat" like FAT32, but aren't read.
+    let fs_kind = if device::is_old_fat(dev.as_ref()) {
+        FileSystemKind::Unknown
+    } else if device.fs_kind != FileSystemKind::Unknown {
         device.fs_kind
     } else {
         detect_filesystem(dev.as_ref())

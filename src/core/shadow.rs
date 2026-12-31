@@ -45,20 +45,30 @@ pub fn parse_listing(text: &str) -> Vec<ShadowCopy> {
     out
 }
 
+/// PowerShell by its full path: a file of that name next to the program would
+/// be found first, and run with its administrator rights.
+#[cfg(windows)]
+fn powershell() -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let root = std::env::var_os("SystemRoot").filter(|v| Path::new(v).is_absolute());
+    let exe = std::path::PathBuf::from(root.unwrap_or_else(|| r"C:\Windows".into()))
+        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let mut c = std::process::Command::new(exe);
+    c.args(["-NoProfile", "-NonInteractive", "-Command"])
+        .creation_flags(CREATE_NO_WINDOW);
+    c
+}
+
 /// Lists the shadow copies on this PC (needs administrator rights). WMI's
 /// property names are not translated, unlike `vssadmin`'s output.
 #[cfg(windows)]
 pub fn list_shadow_copies() -> Vec<ShadowCopy> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let script = "$ErrorActionPreference='SilentlyContinue'; $v=@{}; \
         Get-CimInstance Win32_Volume | % { $v[$_.DeviceID]=$_.DriveLetter }; \
         Get-CimInstance Win32_ShadowCopy | % { '{0}|{1}|{2}' -f $_.DeviceObject, \
         $v[$_.VolumeName], $_.InstallDate.ToString('yyyy-MM-dd HH:mm') }";
-    let out = std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
+    let out = powershell().arg(script).output();
     match out {
         Ok(o) => parse_listing(&String::from_utf8_lossy(&o.stdout)),
         Err(_) => Vec::new(),
@@ -78,12 +88,7 @@ static TEMP_SNAPSHOTS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec
 
 #[cfg(windows)]
 fn run_powershell(script: &str) -> std::io::Result<String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let out = std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()?;
+    let out = powershell().arg(script).output()?;
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
@@ -112,7 +117,8 @@ pub fn snapshot_for_scan(volume: &DeviceInfo) -> std::io::Result<DeviceInfo> {
         .mount_point
         .clone()
         .ok_or_else(|| std::io::Error::other("not a mounted volume"))?;
-    if !(root.len() == 3 && root.ends_with(":\\")) {
+    let letter = root.as_bytes().first().is_some_and(u8::is_ascii_alphabetic);
+    if !(root.len() == 3 && letter && root.ends_with(":\\")) {
         return Err(std::io::Error::other("not a drive letter"));
     }
     let script = format!(
@@ -127,12 +133,18 @@ pub fn snapshot_for_scan(volume: &DeviceInfo) -> std::io::Result<DeviceInfo> {
         .lines()
         .find(|l| l.starts_with("OK|") || l.starts_with("ERR|"));
     match line.map(|l| l.splitn(3, '|').collect::<Vec<_>>()) {
-        Some(p) if p[0] == "OK" && p.len() == 3 && p[2].contains("ShadowCopy") => {
+        Some(p) if p[0] == "OK" && p.len() == 3 => {
             let (id, path) = (p[1].trim().to_string(), p[2].trim().to_string());
+            // Remembered first: it is there even if it can't be used.
             TEMP_SNAPSHOTS
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .push(id);
+            if !path.contains("ShadowCopy") {
+                delete_temp_snapshots();
+                return Err(std::io::Error::other("the new shadow copy was not found"));
+            }
+            delete_on_ctrl_c();
             let mut dev = volume.clone();
             dev.id = format!("snapshot:{}", root);
             dev.raw_device_path = path;
@@ -145,6 +157,21 @@ pub fn snapshot_for_scan(volume: &DeviceInfo) -> std::io::Result<DeviceInfo> {
             "the Volume Shadow Copy service didn't answer (is it turned off?)",
         )),
     }
+}
+
+/// Ctrl+C or closing the console ends the program without the usual way out;
+/// the snapshots go first then too.
+#[cfg(windows)]
+fn delete_on_ctrl_c() {
+    use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+    unsafe extern "system" fn handler(_: u32) -> windows_sys::core::BOOL {
+        delete_temp_snapshots();
+        0 // and then what usually happens
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| unsafe {
+        SetConsoleCtrlHandler(Some(handler), 1);
+    });
 }
 
 #[cfg(not(windows))]
@@ -320,7 +347,7 @@ pub fn keep_changed_since(entries: &mut Vec<RecoveredEntry>, live_root: &Path) -
                 s.spawn(move || {
                     crate::core::background_priority();
                     part.iter()
-                        .map(|(key, folder)| (key.clone(), list_dir(&live_root.join(folder))))
+                        .map(|(key, folder)| (key.clone(), list_live(live_root, folder)))
                         .collect::<Vec<_>>()
                 })
             })
@@ -349,6 +376,19 @@ pub fn keep_changed_since(entries: &mut Vec<RecoveredEntry>, live_root: &Path) -
 
 /// A live folder's files by lower-case name: (size, modified Unix time).
 type DirFiles = HashMap<String, (u64, i64)>;
+
+/// [`list_dir`] of `folder` below `root`; never of a place outside it, which a
+/// name in a damaged file system could lead to.
+fn list_live(root: &Path, folder: &str) -> Option<DirFiles> {
+    use std::path::Component::Normal;
+    let inside = Path::new(folder)
+        .components()
+        .all(|c| matches!(c, Normal(_)));
+    let dir = root.join(folder);
+    inside
+        .then(|| list_dir(&crate::core::recover::to_long_path(&dir)))
+        .flatten()
+}
 
 /// Files of a live folder by lower-case name: (size, modified Unix time).
 fn list_dir(dir: &Path) -> Option<DirFiles> {
@@ -440,6 +480,17 @@ mod tests {
             category: FileCategory::Other,
             source: Default::default(),
             payload: FilePayload::Empty,
+        }
+    }
+
+    #[test]
+    fn places_outside_the_live_drive_are_not_looked_at() {
+        let root = std::env::temp_dir();
+        assert!(list_live(&root, "").is_some());
+        for folder in ["..", "a/../..", "/", "C:/", r"\\?\C:"] {
+            if cfg!(windows) || !folder.contains(':') {
+                assert!(list_live(&root, folder).is_none(), "{folder}");
+            }
         }
     }
 

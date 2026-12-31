@@ -139,7 +139,7 @@ fn gone_chain(
             _ => None,
         };
         if clusters.len() == needed {
-            whole |= link.is_some_and(|n| n >= END_OF_CHAIN);
+            whole |= link.is_some_and(|n| n == END_OF_CHAIN);
             break;
         }
         cur = match link {

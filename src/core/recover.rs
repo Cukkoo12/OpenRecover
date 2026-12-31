@@ -55,7 +55,7 @@ pub fn sanitize_component(name: &str) -> String {
 }
 
 #[cfg(windows)]
-fn to_long_path(path: &Path) -> PathBuf {
+pub(crate) fn to_long_path(path: &Path) -> PathBuf {
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -88,7 +88,7 @@ fn to_long_path(path: &Path) -> PathBuf {
 }
 
 #[cfg(not(windows))]
-fn to_long_path(path: &Path) -> PathBuf {
+pub(crate) fn to_long_path(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
@@ -453,7 +453,12 @@ pub fn recover_entries_with(
             row.status = "name_only";
             row.error = "only the name is left; the data belongs to other files now".to_string();
             rows.push(row);
-        } else if entry.size == 0 || matches!(entry.payload, FilePayload::Empty) {
+        } else if entry.size > 0 && matches!(entry.payload, FilePayload::Empty) {
+            // An empty file with its name would look like a recovered one.
+            summary.skipped_errors += 1;
+            row.error = "where its data is could not be read".to_string();
+            rows.push(row);
+        } else if entry.size == 0 {
             let lp = to_long_path(&dest);
             if let Some(parent) = lp.parent() {
                 let _ = fs::create_dir_all(parent);
@@ -688,6 +693,28 @@ mod tests {
                 compression_unit_bytes: 0,
             },
         }
+    }
+
+    #[test]
+    fn a_file_whose_data_was_not_found_is_an_error_not_an_empty_file() {
+        let dir = temp_dir("nodata");
+        let mut lost = entry(1, "lost.docx", 0, 5000);
+        lost.payload = FilePayload::Empty;
+        let mut empty = entry(2, "empty.txt", 0, 0);
+        empty.payload = FilePayload::Empty;
+        let dev = MemDev {
+            data: vec![0; 512],
+            readable: 512,
+        };
+        let sum = run(dev, &[lost, empty], &dir);
+        assert_eq!((sum.skipped_errors, sum.recovered_zero_size), (1, 1));
+        assert!(!dir.join("lost.docx").exists());
+        assert!(dir.join("empty.txt").exists());
+        let lines = report_lines(&sum);
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("lost.docx") && l.contains("error")));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

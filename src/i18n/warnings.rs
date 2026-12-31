@@ -66,7 +66,7 @@ fn parse_warning(warning: &str) -> Option<Warning<'_>> {
         "No deleted ext2/3/4 entries found; try Deep Carving." => {
             return Some(NoDeletedEntries("ext2/3/4"))
         }
-        "Unknown/RAW filesystem: run Deep Carving to recover by file signatures." => {
+        "Unknown/RAW filesystem: try Find Lost Partitions, or Deep Carving to recover by file signatures." => {
             return Some(UnknownFileSystem)
         }
         _ => {}
@@ -410,15 +410,15 @@ impl Lang {
                 )
             }
             Warning::UnknownFileSystem => {
-                let mode = self.mode_carve();
-                tf!(self, (mode);
-                    en: "Unknown/RAW filesystem: run {0} to recover by file signatures.",
-                    tr: "Bilinmeyen / RAW dosya sistemi: dosya imzalarıyla kurtarmak için {0} çalıştırın.",
-                    de: "Unbekanntes / RAW-Dateisystem: Starten Sie den Modus „{0}“, um Dateien anhand ihrer Signaturen wiederherzustellen.",
-                    es: "Sistema de archivos desconocido / RAW: ejecuta el modo «{0}» para recuperar por firmas de archivo.",
-                    pt: "Sistema de arquivos desconhecido / RAW: execute o modo “{0}” para recuperar por assinaturas de arquivo.",
-                    fr: "Système de fichiers inconnu / RAW\u{a0}: lancez le mode «\u{a0}{0}\u{a0}» pour récupérer les fichiers d'après leurs signatures.",
-                    ru: "Неизвестная / RAW файловая система: запустите режим «{0}», чтобы восстановить файлы по сигнатурам.",
+                let (find, mode) = (self.btn_find_partitions(), self.mode_carve());
+                tf!(self, (find, mode);
+                    en: "Unknown/RAW filesystem: try {0}, or {1} to recover by file signatures.",
+                    tr: "Bilinmeyen / RAW dosya sistemi: {0} seçeneğini deneyin ya da dosya imzalarıyla kurtarmak için {1} çalıştırın.",
+                    de: "Unbekanntes / RAW-Dateisystem: Versuchen Sie „{0}“ oder den Modus „{1}“, um Dateien anhand ihrer Signaturen wiederherzustellen.",
+                    es: "Sistema de archivos desconocido / RAW: prueba «{0}» o ejecuta el modo «{1}» para recuperar por firmas de archivo.",
+                    pt: "Sistema de arquivos desconhecido / RAW: tente “{0}” ou execute o modo “{1}” para recuperar por assinaturas de arquivo.",
+                    fr: "Système de fichiers inconnu / RAW\u{a0}: essayez «\u{a0}{0}\u{a0}» ou lancez le mode «\u{a0}{1}\u{a0}» pour récupérer les fichiers d'après leurs signatures.",
+                    ru: "Неизвестная / RAW файловая система: попробуйте «{0}» или запустите режим «{1}», чтобы восстановить файлы по сигнатурам.",
                 )
             }
             Warning::ScanNote(fs, note) => tf!(self, (fs, note);

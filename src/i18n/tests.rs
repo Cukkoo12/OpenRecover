@@ -45,7 +45,7 @@ const WARNINGS: &[(&str, &[&str])] = &[
     ),
     ("ReFS: 3 folders could not be read completely", &["ReFS", "3"]),
     (
-        "Unknown/RAW filesystem: run Deep Carving to recover by file signatures.",
+        "Unknown/RAW filesystem: try Find Lost Partitions, or Deep Carving to recover by file signatures.",
         &["RAW"],
     ),
     ("NTFS scan note: $Bitmap unreadable, NOTE_A", &["NTFS", "NOTE_A"]),
@@ -626,10 +626,11 @@ fn deep_scan_name_matches_the_hints_that_quote_it() {
         assert_eq!(lang.localize_stage("Deep Carving"), lang.mode_carve());
         // The warnings point at the mode and at the option by their labels.
         let w = lang.localize_warning(
-            "Unknown/RAW filesystem: run Deep Carving to recover by file signatures.",
+            "Unknown/RAW filesystem: try Find Lost Partitions, or Deep Carving to recover by file signatures.",
         );
         assert!(
-            lang == Lang::En || w.contains(lang.mode_carve()),
+            lang == Lang::En
+                || (w.contains(lang.mode_carve()) && w.contains(lang.btn_find_partitions())),
             "{lang:?}: {w}"
         );
         let w = lang.localize_warning("Shadow copy: 5 files hidden (x)");

@@ -110,15 +110,16 @@ pub fn backup_partition_table(
         data: dev.read_at(0, head as usize)?,
         what: "start of disk: MBR, GPT header and partition entries".into(),
     });
-    if total > 2 * EDGE {
+    let tail = head.max(total.saturating_sub(EDGE));
+    if total > tail {
         chunks.push(Chunk {
-            disk_offset: total - EDGE,
-            data: dev.read_at(total - EDGE, EDGE as usize)?,
+            disk_offset: tail,
+            data: dev.read_at(tail, (total - tail) as usize)?,
             what: "end of disk: backup GPT entries and header".into(),
         });
     }
     for off in ebr_offsets(dev, sector) {
-        if off < head || (total > 2 * EDGE && off >= total - EDGE) {
+        if off < head || off >= tail {
             continue; // already inside the start / end copy
         }
         chunks.push(Chunk {
@@ -128,7 +129,12 @@ pub fn backup_partition_table(
         });
     }
 
-    let sectors_path = report_path.with_extension("bin");
+    let mut sectors_path = report_path.with_extension("bin");
+    // Not over the report itself, nor over a file that isn't from an earlier
+    // backup of the same name.
+    if sectors_path == report_path || (sectors_path.exists() && !report_path.exists()) {
+        sectors_path = report_path.with_extension("sectors.bin");
+    }
     let mut bin = fs::File::create(&sectors_path)?;
     let mut layout = Vec::new();
     let mut file_off = 0u64;
@@ -308,6 +314,36 @@ mod tests {
         assert_eq!((out.table, out.partitions), ("none", 0));
         assert_eq!(fs::read(&out.sectors).unwrap().len(), 64 * 1024);
         assert!(fs::read_to_string(&out.report).unwrap().contains("(none)"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn small_disks_and_odd_names_are_saved_whole() {
+        let dir = std::env::temp_dir().join(format!("openrecover_pt1_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // 1.5 MB: the start and the end meet, and the backup GPT is in the end.
+        let disk: Vec<u8> = (0..3 * 512 * 1024).map(|i| (i / 512) as u8).collect();
+        let save = |name: &str| {
+            let report = dir.join(name);
+            backup_partition_table(&Mem(disk.clone()), "Small", &[], &report).unwrap()
+        };
+        let out = save("small.txt");
+        assert!(fs::read(&out.sectors).unwrap() == disk);
+
+        // A report called .bin keeps its text, and the sectors theirs.
+        let out = save("table.bin");
+        assert_ne!(out.report, out.sectors);
+        assert!(fs::read_to_string(&out.report).unwrap().contains("Small"));
+        assert!(fs::read(&out.sectors).unwrap() == disk);
+
+        // Somebody's own .bin of that name is not written over.
+        fs::write(dir.join("mine.bin"), b"precious").unwrap();
+        let out = save("mine.txt");
+        assert_eq!(fs::read(dir.join("mine.bin")).unwrap(), b"precious");
+        assert!(fs::read(&out.sectors).unwrap() == disk);
+        // The same backup again replaces both of its files.
+        assert_eq!(save("small.txt").sectors, dir.join("small.bin"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

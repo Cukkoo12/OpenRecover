@@ -31,6 +31,9 @@ struct Boot {
     kind: FileSystemKind,
     size: u64,
     mft_rel: Option<u64>,
+    /// Bytes per sector: on disks with 4096-byte sectors, copies of the boot
+    /// sector are that much further away.
+    sector: u64,
 }
 
 fn parse_boot(sec: &[u8]) -> Option<Boot> {
@@ -59,6 +62,7 @@ fn parse_boot(sec: &[u8]) -> Option<Boot> {
             kind: FileSystemKind::Ntfs,
             size: total.checked_add(1)?.checked_mul(bps)?,
             mft_rel: Some(mft_sector.checked_mul(bps)?),
+            sector: bps,
         });
     }
     if &sec[3..11] == b"EXFAT   " {
@@ -69,8 +73,9 @@ fn parse_boot(sec: &[u8]) -> Option<Boot> {
         }
         return Some(Boot {
             kind: FileSystemKind::ExFat,
-            size: len << shift,
+            size: len.checked_mul(1 << shift)?,
             mft_rel: None,
+            sector: 1 << shift,
         });
     }
     if &sec[82..90] == b"FAT32   " {
@@ -84,6 +89,7 @@ fn parse_boot(sec: &[u8]) -> Option<Boot> {
             kind: FileSystemKind::Fat32,
             size: total * bps,
             mft_rel: None,
+            sector: bps,
         });
     }
     None
@@ -211,7 +217,7 @@ fn resolve(
     match boot.kind {
         FileSystemKind::Ntfs => {
             let mft_rel = boot.mft_rel?;
-            let backup_start = (at + SECTOR).checked_sub(boot.size);
+            let backup_start = (at + boot.sector).checked_sub(boot.size);
             if let Some(start) = backup_start {
                 if seen(start) {
                     return None; // backup of a partition we already have
@@ -219,7 +225,7 @@ fn resolve(
             }
             // Primary if the MFT is where this boot sector says; otherwise try
             // reading it as the backup at the partition's end.
-            if has_mft_at(dev, at + mft_rel) {
+            if has_mft_at(dev, at.saturating_add(mft_rel)) {
                 return Some(FoundPartition {
                     offset: at,
                     size: boot.size,
@@ -228,7 +234,7 @@ fn resolve(
                 });
             }
             let start = backup_start?;
-            has_mft_at(dev, start + mft_rel).then_some(FoundPartition {
+            has_mft_at(dev, start.saturating_add(mft_rel)).then_some(FoundPartition {
                 offset: start,
                 size: boot.size,
                 fs_kind: boot.kind,
@@ -236,8 +242,8 @@ fn resolve(
             })
         }
         // FAT32 keeps a backup boot sector at sector 6, exFAT at sector 12.
-        FileSystemKind::Fat32 if at >= 6 * SECTOR && seen(at - 6 * SECTOR) => None,
-        FileSystemKind::ExFat if at >= 12 * SECTOR && seen(at - 12 * SECTOR) => None,
+        FileSystemKind::Fat32 if at >= 6 * boot.sector && seen(at - 6 * boot.sector) => None,
+        FileSystemKind::ExFat if at >= 12 * boot.sector && seen(at - 12 * boot.sector) => None,
         _ => Some(FoundPartition {
             offset: at,
             size: boot.size,
@@ -365,6 +371,61 @@ mod tests {
         let mut bad = ntfs_boot(1000);
         bad[11..13].copy_from_slice(&700u16.to_le_bytes()); // impossible sector size
         img[MIB..MIB + 512].copy_from_slice(&bad);
+        assert!(search(img).is_empty());
+    }
+
+    #[test]
+    fn copies_of_boot_sectors_on_4kn_disks_are_known_as_copies() {
+        let sector = |img: &mut Vec<u8>, at: usize, b: &[u8; 512]| {
+            img[at..at + 512].copy_from_slice(b);
+        };
+        let mut img = vec![0u8; 16 * MIB];
+        // NTFS: 512 sectors of 4096 bytes and the backup behind them.
+        let mut ntfs = ntfs_boot(512);
+        ntfs[11..13].copy_from_slice(&4096u16.to_le_bytes());
+        ntfs[13] = 1;
+        sector(&mut img, MIB, &ntfs);
+        img[MIB + 4 * 4096..MIB + 4 * 4096 + 4].copy_from_slice(b"FILE");
+        sector(&mut img, MIB + 512 * 4096, &ntfs);
+        // The same one at 5 MB, known only from its backup.
+        img[5 * MIB + 4 * 4096..5 * MIB + 4 * 4096 + 4].copy_from_slice(b"FILE");
+        sector(&mut img, 5 * MIB + 512 * 4096, &ntfs);
+        // FAT32 and exFAT with their copies 6 and 12 sectors on.
+        put_fat32(&mut img, 9 * MIB, 256);
+        let mut fat: [u8; 512] = img[9 * MIB..9 * MIB + 512].try_into().unwrap();
+        img[9 * MIB..9 * MIB + 8192].fill(0);
+        fat[11..13].copy_from_slice(&4096u16.to_le_bytes());
+        sector(&mut img, 9 * MIB, &fat);
+        sector(&mut img, 9 * MIB + 6 * 4096, &fat);
+        put_exfat(&mut img, 12 * MIB, 256);
+        let mut ex: [u8; 512] = img[12 * MIB..12 * MIB + 512].try_into().unwrap();
+        img[12 * MIB..12 * MIB + 8192].fill(0);
+        ex[108] = 12;
+        sector(&mut img, 12 * MIB, &ex);
+        sector(&mut img, 12 * MIB + 12 * 4096, &ex);
+
+        let found: Vec<_> = search(img)
+            .iter()
+            .map(|p| (p.offset / MIB as u64, p.fs_kind, p.from_backup))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                (1, FileSystemKind::Ntfs, false),
+                (5, FileSystemKind::Ntfs, true),
+                (9, FileSystemKind::Fat32, false),
+                (12, FileSystemKind::ExFat, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn boot_sectors_with_impossible_numbers_are_passed_over() {
+        let mut img = vec![0u8; MIB];
+        put_exfat(&mut img, 0, u64::MAX);
+        let mut b = ntfs_boot((1 << 54) - 1);
+        b[48..56].copy_from_slice(&((1u64 << 51) - 2).to_le_bytes());
+        img[4096..4608].copy_from_slice(&b);
         assert!(search(img).is_empty());
     }
 }

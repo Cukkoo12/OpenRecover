@@ -54,6 +54,19 @@ struct DataStreamSpec {
     runs: Vec<(Option<u64>, u64)>,
     compressed: bool,
     compression_unit_clusters: u64,
+    /// Where in the stream `runs` start: not 0 for a piece in an extension record.
+    lowest_vcn: u64,
+    /// Some of the pieces weren't found.
+    missing: bool,
+}
+
+impl DataStreamSpec {
+    /// Whether the clusters found can't hold all of the stream.
+    fn is_cut(&self, cluster_size: u64) -> bool {
+        let clusters = self.runs.iter().map(|r| r.1).fold(0, u64::saturating_add);
+        self.resident.is_none()
+            && (self.missing || clusters.saturating_mul(cluster_size) < self.size)
+    }
 }
 
 /// Convert Windows 100-ns FILETIME since 1601-01-01 to Unix seconds.
@@ -65,15 +78,19 @@ pub fn filetime_to_unix(ft: u64) -> i64 {
     ((ft / 10_000_000) as i64).saturating_sub(EPOCH_DIFF_SECS)
 }
 
+/// How far apart the two-byte marks of an update sequence are: 512 bytes on
+/// every volume, those on disks with 4096-byte sectors included.
+const USA_STRIDE: usize = 512;
+
 /// Apply NTFS Multi-Sector Update Sequence Array (USA) fixup in place.
-pub fn apply_usa_fixup(buf: &mut [u8], sector_size: usize) -> bool {
-    fixup_with_signature(buf, sector_size, b"FILE")
+pub fn apply_usa_fixup(buf: &mut [u8]) -> bool {
+    fixup_with_signature(buf, b"FILE")
 }
 
 /// Update-sequence fixup for any multi-sector NTFS structure (`FILE`
 /// records, `INDX` index blocks).
-fn fixup_with_signature(buf: &mut [u8], sector_size: usize, sig: &[u8; 4]) -> bool {
-    if buf.len() < 48 || &buf[0..4] != sig || sector_size < 512 {
+fn fixup_with_signature(buf: &mut [u8], sig: &[u8; 4]) -> bool {
+    if buf.len() < USA_STRIDE || &buf[0..4] != sig {
         return false;
     }
     let usa_off = u16::from_le_bytes([buf[4], buf[5]]) as usize;
@@ -81,13 +98,13 @@ fn fixup_with_signature(buf: &mut [u8], sector_size: usize, sig: &[u8; 4]) -> bo
     if usa_cnt < 2 || (usa_off & 1) != 0 {
         return false;
     }
-    let sectors = buf.len() / sector_size;
-    if usa_cnt - 1 < sectors || usa_off + usa_cnt * 2 > sector_size {
+    let sectors = buf.len() / USA_STRIDE;
+    if usa_cnt - 1 < sectors || usa_off + usa_cnt * 2 > USA_STRIDE {
         return false;
     }
     let sample = [buf[usa_off], buf[usa_off + 1]];
     for i in 0..sectors {
-        let end_off = (i + 1) * sector_size - 2;
+        let end_off = (i + 1) * USA_STRIDE - 2;
         if buf[end_off] != sample[0] || buf[end_off + 1] != sample[1] {
             return false;
         }
@@ -402,6 +419,8 @@ fn parse_unnamed_data_spec(
                         runs: Vec::new(),
                         compressed: false,
                         compression_unit_clusters: 0,
+                        lowest_vcn: 0,
+                        missing: false,
                     });
                 }
             } else if non_res == 1 && off + 56 <= buf.len() {
@@ -415,8 +434,8 @@ fn parse_unnamed_data_spec(
                         cnt > 0
                             && lcn_opt.is_none_or(|lcn| lcn.saturating_add(cnt) <= total_clusters)
                     });
-                    if valid {
-                        let compressed = (attr_flags & ATTR_FLAG_COMPRESSED) != 0 && comp_unit > 0;
+                    let compressed = (attr_flags & ATTR_FLAG_COMPRESSED) != 0 && comp_unit > 0;
+                    if valid && (!compressed || comp_unit <= MAX_COMPRESSION_UNIT) {
                         let cu_clusters = if compressed { 1u64 << comp_unit } else { 0 };
                         non_res_segments.push((
                             lowest_vcn,
@@ -458,9 +477,18 @@ fn parse_unnamed_data_spec(
         off += rec_len;
     }
 
+    let mut missing = false;
     if let Some(reader) = ext_reader {
         for ext_seg in attr_list_entries {
-            if let Some(ext_buf) = reader(ext_seg) {
+            // A freed extension record can be another file's by now.
+            let ours = |b: &Vec<u8>| {
+                let base = b
+                    .get(32..40)
+                    .map(|b| u64::from_le_bytes(b.try_into().unwrap()));
+                base.is_some_and(|b| b & 0x0000_FFFF_FFFF_FFFF == self_seg)
+            };
+            let mut found = false;
+            if let Some(ext_buf) = reader(ext_seg).filter(ours) {
                 if let Some(ext_spec) =
                     parse_unnamed_data_spec(&ext_buf, ext_seg, total_clusters, None)
                 {
@@ -468,8 +496,9 @@ fn parse_unnamed_data_spec(
                         return Some(ext_spec);
                     }
                     if !ext_spec.runs.is_empty() {
+                        found = true;
                         non_res_segments.push((
-                            0,
+                            ext_spec.lowest_vcn,
                             ext_spec.runs,
                             ext_spec.size,
                             ext_spec.compressed,
@@ -478,6 +507,7 @@ fn parse_unnamed_data_spec(
                     }
                 }
             }
+            missing |= !found;
         }
     }
 
@@ -489,9 +519,21 @@ fn parse_unnamed_data_spec(
     let size = non_res_segments[0].2;
     let compressed = non_res_segments[0].3;
     let cu_clusters = non_res_segments[0].4;
+    let lowest_vcn = non_res_segments[0].0;
     let mut combined_runs = Vec::new();
-    for seg in non_res_segments {
-        combined_runs.extend(seg.1);
+    let mut vcn = if ext_reader.is_some() { 0 } else { lowest_vcn };
+    for (start, runs, ..) in non_res_segments {
+        if start < vcn {
+            missing = true;
+            continue;
+        }
+        if start > vcn {
+            // What follows keeps its place in the file.
+            combined_runs.push((None, start - vcn));
+            missing = true;
+        }
+        vcn = runs.iter().fold(start, |v, r| v.saturating_add(r.1));
+        combined_runs.extend(runs);
     }
 
     Some(DataStreamSpec {
@@ -500,12 +542,20 @@ fn parse_unnamed_data_spec(
         runs: combined_runs,
         compressed,
         compression_unit_clusters: cu_clusters,
+        lowest_vcn,
+        missing,
     })
 }
 
+/// The biggest compression unit taken for real, as a power of two in clusters.
+/// NTFS uses 4.
+const MAX_COMPRESSION_UNIT: u8 = 8;
+/// What a chunk of LZNT1 data unpacks to; only the last one can be shorter.
+const LZNT1_CHUNK: usize = 4096;
+
 /// Decompress a single NTFS LZNT1 compression unit.
 pub fn lznt1_decompress(input: &[u8], expected_len: usize) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(expected_len);
+    let mut out = Vec::with_capacity(expected_len.min(1 << 20));
     let mut pos = 0usize;
 
     while pos + 2 <= input.len() && out.len() < expected_len {
@@ -521,6 +571,8 @@ pub fn lznt1_decompress(input: &[u8], expected_len: usize) -> Option<Vec<u8>> {
         }
         let chunk = &input[pos..pos + chunk_len];
         pos += chunk_len;
+        // A short chunk stands for a full one that ends in zeros.
+        out.resize(out.len().next_multiple_of(LZNT1_CHUNK), 0);
 
         if !is_compressed {
             out.extend_from_slice(chunk);
@@ -528,12 +580,13 @@ pub fn lznt1_decompress(input: &[u8], expected_len: usize) -> Option<Vec<u8>> {
         }
 
         let chunk_start = out.len();
+        let chunk_end = expected_len.min(chunk_start + LZNT1_CHUNK);
         let mut cpos = 0usize;
-        while cpos < chunk.len() && out.len() < expected_len {
+        while cpos < chunk.len() && out.len() < chunk_end {
             let flags = chunk[cpos];
             cpos += 1;
             for bit in 0..8 {
-                if cpos >= chunk.len() || out.len() >= expected_len {
+                if cpos >= chunk.len() || out.len() >= chunk_end {
                     break;
                 }
                 if (flags & (1 << bit)) == 0 {
@@ -556,13 +609,14 @@ pub fn lznt1_decompress(input: &[u8], expected_len: usize) -> Option<Vec<u8>> {
                     let len_mask = (1u16 << offset_shift) - 1;
                     let match_len = ((token & len_mask) as usize) + 3;
                     let match_off = ((token >> offset_shift) as usize) + 1;
-                    if match_off > out.len() {
+                    // Chunks are packed on their own.
+                    if match_off > rel_pos {
                         return None;
                     }
                     for _ in 0..match_len {
                         let b = out[out.len() - match_off];
                         out.push(b);
-                        if out.len() >= expected_len {
+                        if out.len() >= chunk_end {
                             break;
                         }
                     }
@@ -724,14 +778,17 @@ fn read_volume_bitmap(
         info.record_size,
     )
     .ok()?;
-    if !apply_usa_fixup(&mut rec, info.sector_size as usize) {
+    if !apply_usa_fixup(&mut rec) {
         return None;
     }
     let spec = parse_unnamed_data_spec(&rec, 6, info.total_clusters, None)?;
     if let Some(inline) = spec.resident {
         return Some(inline);
     }
-    let bytes = read_runs_bytes(dev, &spec.runs, info.cluster_size, 0, spec.size as usize).ok()?;
+    // One bit per cluster, and no more clusters than sectors on the device.
+    let clusters = info.total_clusters.min(dev.total_size() / 512 + 1);
+    let len = spec.size.min(clusters / 8 + 8) as usize;
+    let bytes = read_runs_bytes(dev, &spec.runs, info.cluster_size, 0, len).ok()?;
     (!bytes.is_empty()).then_some(bytes)
 }
 
@@ -767,7 +824,7 @@ fn read_mft_record0(
     let mut rec = dev
         .read_at(lcn.saturating_mul(info.cluster_size), info.record_size)
         .ok()?;
-    if !apply_usa_fixup(&mut rec, info.sector_size as usize) {
+    if !apply_usa_fixup(&mut rec) {
         return None;
     }
     let spec = parse_unnamed_data_spec(&rec, 0, info.total_clusters, None)?;
@@ -794,7 +851,7 @@ fn extend_mft_runs(
         if rec_len < 16 || off + rec_len > mft0.len() {
             break;
         }
-        if attr_type == ATTR_ATTRIBUTE_LIST && mft0[off + 8] == 0 {
+        if attr_type == ATTR_ATTRIBUTE_LIST && mft0[off + 8] == 0 && rec_len >= 24 {
             let vlen = u32::from_le_bytes(mft0[off + 16..off + 20].try_into().unwrap()) as usize;
             let voff = u16::from_le_bytes(mft0[off + 20..off + 22].try_into().unwrap()) as usize;
             let mut p = off + voff;
@@ -822,7 +879,7 @@ fn extend_mft_runs(
         if let Ok(mut ext_buf) =
             read_runs_bytes(dev, mft_runs, info.cluster_size, byte_off, info.record_size)
         {
-            if apply_usa_fixup(&mut ext_buf, info.sector_size as usize) {
+            if apply_usa_fixup(&mut ext_buf) {
                 if let Some(ext_spec) =
                     parse_unnamed_data_spec(&ext_buf, s, info.total_clusters, None)
                 {
@@ -886,7 +943,8 @@ pub fn scan_ntfs_full(
         }
     };
     let mut mft_runs = mft_spec.runs;
-    let mft_size = mft_spec.size;
+    // A damaged size, or runs that are mostly hole, would have it read on forever.
+    let mft_size = mft_spec.size.min(dev.total_size());
 
     extend_mft_runs(dev.as_ref(), &info, &mft0, &mut mft_runs);
 
@@ -1032,7 +1090,7 @@ pub fn scan_ntfs_full(
             info.record_size,
         )
         .ok()?;
-        if apply_usa_fixup(&mut buf, info.sector_size as usize) {
+        if apply_usa_fixup(&mut buf) {
             Some(buf)
         } else {
             None
@@ -1041,7 +1099,7 @@ pub fn scan_ntfs_full(
 
     let max_sane_size = dev
         .total_size()
-        .max(info.total_clusters * info.cluster_size);
+        .max(info.total_clusters.saturating_mul(info.cluster_size));
     let total_cands = candidates.len();
 
     // Each candidate needs its path rebuilt and (when deleted) its first 4 KB
@@ -1160,7 +1218,7 @@ fn parse_mft_batch(chunk: &[u8], first_seg: u64, info: &NtfsVolumeInfo) -> Vec<P
         .enumerate()
         .filter_map(|(i, raw)| {
             let mut rec = raw.to_vec();
-            if !apply_usa_fixup(&mut rec, info.sector_size as usize) {
+            if !apply_usa_fixup(&mut rec) {
                 return None;
             }
             let (base_ref, compact) = parse_compact_record(&rec)?;
@@ -1202,11 +1260,12 @@ fn build_entry(
         return None; // change journal, quotas, ... (metadata, not user files)
     }
     let ext = rel_path
-        .rsplit('.')
-        .next()
+        .rsplit_once('.')
+        .map(|(_, e)| e)
         .filter(|e| !e.contains('/'))
         .unwrap_or("")
         .to_ascii_lowercase();
+    let cut = spec.is_cut(info.cluster_size);
     let (health, payload) = if spec.size == 0 {
         (FileHealth::ZeroByte, FilePayload::Empty)
     } else if meta.in_use {
@@ -1221,7 +1280,12 @@ fn build_entry(
                 compression_unit_bytes: spec.compression_unit_clusters * info.cluster_size,
             },
         };
-        (FileHealth::Existing, payload)
+        let health = if cut {
+            FileHealth::PartialOrCorrupted
+        } else {
+            FileHealth::Existing
+        };
+        (health, payload)
     } else if let Some(inline) = spec.resident {
         let h = if inline.iter().all(|&b| b == 0) {
             FileHealth::LikelyTrimmedZero
@@ -1248,6 +1312,8 @@ fn build_entry(
                 && first_bytes.iter().all(|&b| b == 0)
             {
                 FileHealth::LikelyTrimmedZero
+            } else if cut {
+                FileHealth::PartialOrCorrupted
             } else {
                 FileHealth::Intact
             }
@@ -1442,15 +1508,16 @@ fn index_remnants(
                         let Some(runs) = index_allocation_runs(&rec, info.total_clusters) else {
                             continue;
                         };
-                        let clusters: u64 = runs.iter().map(|r| r.1).sum();
-                        let len = (clusters * info.cluster_size).min(MAX_INDEX_BYTES) as usize;
+                        let clusters = runs.iter().map(|r| r.1).fold(0, u64::saturating_add);
+                        let len = clusters.saturating_mul(info.cluster_size);
+                        let len = len.min(MAX_INDEX_BYTES) as usize;
                         let Ok(mut alloc) = read_runs_bytes(dev, &runs, info.cluster_size, 0, len)
                         else {
                             continue;
                         };
                         // Index blocks are 4 KB on every NTFS version in use.
                         for block in alloc.as_chunks_mut::<4096>().0 {
-                            if fixup_with_signature(block, info.sector_size as usize, b"INDX") {
+                            if fixup_with_signature(block, b"INDX") {
                                 out.extend(slack_names(block, dir).into_iter().map(|n| (dir, n)));
                             }
                         }
@@ -1876,7 +1943,7 @@ mod tests {
             index_entry(42, 1, 99, "other folder.txt", 1), // wrong parent: noise
         ];
         let mut block = indx_block(&live, &slack);
-        assert!(fixup_with_signature(&mut block, 512, b"INDX"));
+        assert!(fixup_with_signature(&mut block, b"INDX"));
         let found = slack_names(&block, 5);
         assert_eq!(found.len(), 1, "{:?}", found);
         assert_eq!(found[0].name, "old report.docx");
@@ -1892,7 +1959,7 @@ mod tests {
             with_attrs(index_entry(51, 1, 5, "kept.txt", 10), 0x20),
         ];
         let mut block = indx_block(&[], &slack);
-        assert!(fixup_with_signature(&mut block, 512, b"INDX"));
+        assert!(fixup_with_signature(&mut block, b"INDX"));
         let found = slack_names(&block, 5);
         assert_eq!(found.len(), 1, "{:?}", found);
         assert_eq!(found[0].name, "kept.txt");
@@ -1902,7 +1969,7 @@ mod tests {
     fn slack_names_keep_a_zeroed_file_reference_as_zero() {
         let slack = [index_entry(0, 0, 5, "lost.docx", 99)];
         let mut block = indx_block(&[], &slack);
-        assert!(fixup_with_signature(&mut block, 512, b"INDX"));
+        assert!(fixup_with_signature(&mut block, b"INDX"));
         let found = slack_names(&block, 5);
         assert_eq!(found.len(), 1, "{:?}", found);
         assert_eq!(found[0].file_seg, 0);
@@ -2128,8 +2195,10 @@ mod tests {
         assert_eq!(entries[0].rel_path, "holiday photo.jpg");
     }
 
-    #[test]
-    fn test_attribute_list_does_not_duplicate_base_record_runs() {
+    /// A deleted "big.bin" whose record 8 holds its first cluster ('A's), and
+    /// record 9 the second (100 'B's), as an extension of record `base`.
+    /// `swapped`: the pieces are listed, and held, the other way round.
+    fn ntfs_with_extension(base: u64, swapped: bool) -> Vec<u8> {
         // Regression: the $ATTRIBUTE_LIST also names the base record itself; following
         // that entry added the first fragment twice and replaced the file's second half
         // with a copy of its first.
@@ -2173,28 +2242,141 @@ mod tests {
             e[16..24].copy_from_slice(&seg.to_le_bytes());
             e
         };
-        let mut list = list_entry(8, 0); // the base record itself
-        list.extend(list_entry(9, 1));
+        let mut one = make_nonres_data(&[0x11, 1, 10], file_size);
+        let mut two = make_nonres_data(&[0x11, 1, 20], 0);
+        two[16..24].copy_from_slice(&1u64.to_le_bytes()); // lowest VCN
+        let mut list = list_entry(8, u64::from(swapped)); // the base record itself
+        list.extend(list_entry(9, u64::from(!swapped)));
+        if swapped {
+            std::mem::swap(&mut one, &mut two);
+        }
         let mut attrs8 = make_fn_attr("big.bin", 5, 5);
         attrs8.extend(make_res_attr(ATTR_ATTRIBUTE_LIST, &list));
-        attrs8.extend(make_nonres_data(&[0x11, 1, 10], file_size));
+        attrs8.extend(one);
         put(&mut img, 8, make_mft_record(2, 0, &attrs8));
-
-        let mut ext_data = make_nonres_data(&[0x11, 1, 20], 0);
-        ext_data[16..24].copy_from_slice(&1u64.to_le_bytes()); // lowest VCN
-        let mut rec9 = make_mft_record(2, 0, &ext_data);
-        rec9[32..40].copy_from_slice(&8u64.to_le_bytes()); // base record = 8
+        let mut rec9 = make_mft_record(2, 0, &two);
+        rec9[32..40].copy_from_slice(&base.to_le_bytes());
         put(&mut img, 9, rec9);
+        img
+    }
 
+    fn scan_image(img: Vec<u8>) -> (Arc<dyn BlockDevice>, Vec<RecoveredEntry>) {
         let dev: Arc<dyn BlockDevice> = Arc::new(MemDevice(img));
         let (entries, _) = scan_ntfs(&dev, &AtomicBool::new(false), &mut |_| {}).unwrap();
-        assert_eq!(entries.len(), 1);
+        (dev, entries)
+    }
+
+    #[test]
+    fn test_attribute_list_does_not_duplicate_base_record_runs() {
+        for swapped in [false, true] {
+            let (dev, entries) = scan_image(ntfs_with_extension(8, swapped));
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].rel_path, "big.bin");
+            assert_eq!(entries[0].health, FileHealth::Intact);
+            let got = crate::core::recover::read_entry_bytes(dev.as_ref(), &entries[0], 1 << 20);
+            let mut expected = vec![b'A'; 4096];
+            expected.extend([b'B'; 100]);
+            assert_eq!(got.unwrap(), expected, "swapped: {swapped}");
+        }
+    }
+
+    #[test]
+    fn an_extension_record_that_went_to_another_file_is_not_used() {
+        let (_, entries) = scan_image(ntfs_with_extension(7, false));
         assert_eq!(entries[0].rel_path, "big.bin");
-        let got =
-            crate::core::recover::read_entry_bytes(dev.as_ref(), &entries[0], 1 << 20).unwrap();
-        let mut expected = first;
-        expected.extend_from_slice(&second);
-        assert_eq!(got, expected);
+        assert_eq!(entries[0].size, 4196);
+        assert_eq!(entries[0].health, FileHealth::PartialOrCorrupted);
+    }
+
+    #[test]
+    fn update_sequences_are_512_bytes_apart_whatever_the_sector_size() {
+        let mut rec = vec![0u8; 1024];
+        rec[..4].copy_from_slice(b"FILE");
+        rec[510..512].copy_from_slice(b"xy");
+        rec[1022..1024].copy_from_slice(b"zw");
+        set_usa(&mut rec, 7);
+        assert!(apply_usa_fixup(&mut rec));
+        assert_eq!((&rec[510..512], &rec[1022..1024]), (&b"xy"[..], &b"zw"[..]));
+        // Cut short by the end of an image, with the array past the end.
+        rec[4..6].copy_from_slice(&200u16.to_le_bytes());
+        assert!(!apply_usa_fixup(&mut rec[..100]));
+
+        // A volume on a disk with 4096-byte sectors.
+        let mut img = ntfs_with_bitmap(false);
+        img[11..13].copy_from_slice(&4096u16.to_le_bytes());
+        img[13] = 1;
+        img[40..48].copy_from_slice(&64u64.to_le_bytes());
+        let (_, entries) = scan_image(img);
+        assert_eq!(entries[0].health, FileHealth::Intact);
+    }
+
+    #[test]
+    fn nonsense_in_records_ends_in_an_answer() {
+        // A compression unit of 2^70 clusters.
+        for unit in [9u8, 30, 63, 70, 255] {
+            let mut data = make_nonres_data(&[0x11, 1, 10], 4096);
+            data[12] = ATTR_FLAG_COMPRESSED as u8;
+            data[34] = unit;
+            let rec = make_mft_record(2, 0, &data);
+            assert!(parse_unnamed_data_spec(&rec, 9, 64, None).is_none());
+        }
+        // An $MFT of 2^60 bytes that is one hole behind its first clusters.
+        let mut img = ntfs_with_bitmap(false);
+        let runs = [0x11, 3, 2, 0x07, 0, 0, 0, 0, 0, 0, 1];
+        let rec = make_mft_record(1, FLAG_IN_USE, &make_nonres_data(&runs, 1 << 60));
+        img[2 * 4096..2 * 4096 + 1024].copy_from_slice(&rec);
+        let (_, entries) = scan_image(img);
+        assert_eq!(entries.len(), 1);
+        // An attribute list too short to have a header, at the end of record 0.
+        let mut mft0 = make_mft_record(1, FLAG_IN_USE, &[]);
+        mft0[20..22].copy_from_slice(&1008u16.to_le_bytes());
+        mft0[1008..1012].copy_from_slice(&ATTR_ATTRIBUTE_LIST.to_le_bytes());
+        mft0[1012..1016].copy_from_slice(&16u32.to_le_bytes());
+        mft0[1016] = 0;
+        let img = ntfs_with_bitmap(false);
+        let info = parse_boot_sector(&img[..512]).unwrap();
+        extend_mft_runs(&MemDevice(img), &info, &mft0, &mut vec![(Some(2), 3)]);
+    }
+
+    #[test]
+    fn lznt1_chunks_are_4096_bytes_and_packed_on_their_own() {
+        // A stored chunk of 3 bytes, then one with "ab" and 8 bytes from it.
+        let data = [
+            0x02, 0x30, b'x', b'y', b'z', 0x04, 0xB0, 0b100, b'a', b'b', 0x05, 0x10,
+        ];
+        let out = lznt1_decompress(&data, 8192).unwrap();
+        assert_eq!(&out[..4], b"xyz\0");
+        assert_eq!(&out[4096..], b"ababababab");
+        // Reaching back into the chunk before.
+        let data = [0x02, 0x30, b'x', b'y', b'z', 0x02, 0xB0, 0b1, 0x05, 0x10];
+        assert!(lznt1_decompress(&data, 8192).is_none());
+        // Anything at all: no panic, and never too much.
+        let mut x = 1u32;
+        for round in 0..4000 {
+            let junk: Vec<u8> = (0..round % 700)
+                .map(|_| {
+                    x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (x >> 24) as u8
+                })
+                .collect();
+            for want in [100, 65_536, 1 << 20] {
+                assert!(lznt1_decompress(&junk, want).is_none_or(|o| o.len() <= want));
+            }
+        }
+    }
+
+    #[test]
+    fn a_name_without_a_dot_has_no_extension() {
+        let mut img = ntfs_with_bitmap(false);
+        let mut attrs = make_fn_attr("README", 5, 5);
+        attrs.extend(make_nonres_data(&[0x11, 1, 10], 20));
+        let at = 2 * 4096 + 9 * 1024;
+        img[at..at + 1024].copy_from_slice(&make_mft_record(2, 0, &attrs));
+        let (_, entries) = scan_image(img);
+        assert_eq!(
+            (entries[0].rel_path.as_str(), entries[0].ext.as_str()),
+            ("README", "")
+        );
     }
 
     #[test]

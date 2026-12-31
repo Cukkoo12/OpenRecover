@@ -79,7 +79,7 @@ fn old_cluster_size(dev: &dyn BlockDevice, found: &[Old], current: u64) -> (u64,
     let samples: Vec<(String, u64)> = found
         .iter()
         .filter_map(|o| {
-            let ext = o.meta.name.rsplit('.').next()?.to_ascii_lowercase();
+            let ext = o.meta.name.rsplit_once('.')?.1.to_ascii_lowercase();
             starts_like(&ext, &[])?;
             let data = o.data.as_ref().filter(|d| !d.compressed)?;
             Some((ext, data.runs.first()?.0?))
@@ -206,7 +206,7 @@ fn read_record(slot: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let mut rec = slot.get(..size)?.to_vec();
-    apply_usa_fixup(&mut rec, 512).then_some(rec)
+    apply_usa_fixup(&mut rec).then_some(rec)
 }
 
 /// Lists files described by records left over from an earlier file system on
@@ -277,6 +277,7 @@ pub fn scan_with(
             continue;
         }
         let first = data.runs.first().and_then(|r| r.0);
+        let cut = data.is_cut(cluster);
         // The same record can be left in more than one place.
         if !seen.insert((o.number, o.meta.seq, data.size, o.meta.name.clone(), first)) {
             continue;
@@ -305,14 +306,13 @@ pub fn scan_with(
             let end = data
                 .runs
                 .iter()
-                .filter_map(|&(lcn, n)| Some(lcn? + n))
+                .filter_map(|&(lcn, n)| Some(lcn?.saturating_add(n)))
                 .max();
             let outside = end.is_some_and(|e| e.saturating_mul(cluster) > total);
             let reused = alloc.as_ref().is_some_and(|map| {
                 data.runs.iter().any(|&(lcn, n)| {
                     lcn.is_some_and(|l| {
-                        // Looking at the first clusters of a run is enough.
-                        (0..n.min(4096)).any(|i| map.is_used((l + i).saturating_mul(cluster)))
+                        map.any_used(l.saturating_mul(cluster), n.saturating_mul(cluster))
                     })
                 })
             });
@@ -331,6 +331,8 @@ pub fn scan_with(
                 .is_ok_and(|b| !b.is_empty() && b.iter().all(|&x| x == 0))
             {
                 FileHealth::LikelyTrimmedZero
+            } else if cut {
+                FileHealth::PartialOrCorrupted
             } else {
                 FileHealth::Intact
             };

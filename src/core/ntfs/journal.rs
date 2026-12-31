@@ -320,7 +320,7 @@ pub(super) fn names(
             let mut at = 0;
             while at < len && done < total && !cancel.load(Ordering::Relaxed) {
                 let want = (len - at).min(1 << 20) as usize;
-                if let Ok(buf) = dev.read_at(start + at, want) {
+                if let Ok(buf) = dev.read_at(start.saturating_add(at), want) {
                     usn_deletions(&buf, records, &mut out);
                 }
                 at += want as u64;
@@ -339,7 +339,7 @@ pub(super) fn names(
                 break;
             };
             for page in buf.as_chunks_mut::<4096>().0 {
-                if fixup_with_signature(page, info.sector_size as usize, b"RCRD") {
+                if fixup_with_signature(page, b"RCRD") {
                     log_page_names(page, records, &mut out);
                 }
             }

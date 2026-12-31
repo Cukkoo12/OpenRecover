@@ -170,11 +170,13 @@ fn stream_extents(
                             raw.extend_from_slice(&part);
                         }
                     }
-                    let decompressed = lznt1_decompress(&raw, compression_unit_bytes as usize)
+                    let mut unit = lznt1_decompress(&raw, compression_unit_bytes as usize)
                         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "LZNT1 error"))?;
-                    let take = need.min(decompressed.len());
-                    sink(&decompressed[..take])?;
-                    *written_so_far += take;
+                    // One that ends early is zeros from there; the next unit
+                    // keeps its place.
+                    unit.resize(need, 0);
+                    sink(&unit)?;
+                    *written_so_far += need;
                 } else {
                     for &(off_opt, cnt) in cu_runs {
                         if *written_so_far >= want_total {
@@ -186,18 +188,22 @@ fn stream_extents(
                             let part = dev.read_at(unit_idx * unit_bytes, take)?;
                             sink(&part)?;
                             *written_so_far += part.len();
+                            if part.len() < take {
+                                return Ok(false);
+                            }
                         }
                     }
                 }
                 Ok(*written_so_far < want_total)
             };
 
-        for &(off_opt, mut cnt) in runs {
+        for &(mut off_opt, mut cnt) in runs {
             while cnt > 0 && written < want_total {
                 let take = cnt.min(cur_cu_rem);
                 cur_cu_runs.push((off_opt, take));
                 cur_cu_rem -= take;
                 cnt -= take;
+                off_opt = off_opt.map(|o| o + take);
                 if cur_cu_rem == 0 {
                     let cont = flush_cu(&cur_cu_runs, &mut written)?;
                     cur_cu_runs.clear();
@@ -682,6 +688,30 @@ mod tests {
                 compression_unit_bytes: 0,
             },
         }
+    }
+
+    #[test]
+    fn compressed_files_with_runs_longer_than_a_unit_come_back_whole() {
+        // Units of 4 clusters of 512 bytes: three stored as they are in one run,
+        // one packed (a cluster and a hole) that ends early, and one more stored.
+        let mut data: Vec<u8> = (0..32 * 512).map(|i| (i / 512) as u8 + 1).collect();
+        data[12 * 512..12 * 512 + 7].copy_from_slice(&[0x02, 0x30, b'x', b'y', b'z', 0, 0]);
+        let runs = vec![(Some(0), 12), (Some(12), 1), (None, 3), (Some(20), 4)];
+        let mut want = data[..12 * 512].to_vec();
+        want.extend(b"xyz");
+        want.resize(16 * 512, 0);
+        want.extend(&data[20 * 512..23 * 512 + 100]);
+        let mut e = entry(1, "packed.bin", 0, want.len() as u64);
+        e.payload = FilePayload::Extents {
+            runs,
+            unit_bytes: 512,
+            file_size: want.len() as u64,
+            compressed: true,
+            compression_unit_bytes: 2048,
+        };
+        let readable = data.len();
+        let got = read_entry_bytes(&MemDev { data, readable }, &e, 1 << 20).unwrap();
+        assert!(got == want);
     }
 
     fn temp_dir(tag: &str) -> PathBuf {
